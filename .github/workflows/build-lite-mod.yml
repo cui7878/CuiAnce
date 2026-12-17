@@ -104,7 +104,8 @@ jobs:
       - name: Publish IPA to release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
+          GH_REPO: cui7878/CuiAnce
+        run: |          
           set -euo pipefail
           gh release delete hexpinyin-lite-mod-1 --yes --cleanup-tag 2>/dev/null || true
           gh release create hexpinyin-lite-mod-1 \
