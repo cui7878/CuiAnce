@@ -1,0 +1,62 @@
+diff --git a/ios/HEXShared/FullKeyboard/BilingualCandidates.swift b/ios/HEXShared/FullKeyboard/BilingualCandidates.swift
+index 87f2a6c..c67dc6f 100644
+--- a/ios/HEXShared/FullKeyboard/BilingualCandidates.swift
++++ b/ios/HEXShared/FullKeyboard/BilingualCandidates.swift
+@@ -147,14 +147,15 @@ final class BilingualTranslator {
+         default:
+             return .unavailable
+         }
++        // hex-mod: TranslationSession(installedSource:) 需 iOS 26+。
++        guard #available(iOS 26.0, *) else { return .unavailable }
+         do {
+             let session = TranslationSession(installedSource: source, target: target)
+             let requests = missing.map { TranslationSession.Request(sourceText: $0) }
+-            let responses = try await session.translate(batch: requests)
+             var fresh: [String: String] = [:]
+-            for response in responses {
++            for try await response in try await session.translate(batch: requests) {
+                 let word = response.sourceText
+-                let text = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
++                let text = response.targetText.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+                 guard !text.isEmpty else { continue }
+                 fresh[word] = text
+                 result[word] = text
+diff --git a/ios/HEXShared/FullKeyboard/TranslatePanelView.swift b/ios/HEXShared/FullKeyboard/TranslatePanelView.swift
+index 72461f7..ac54c60 100644
+--- a/ios/HEXShared/FullKeyboard/TranslatePanelView.swift
++++ b/ios/HEXShared/FullKeyboard/TranslatePanelView.swift
+@@ -161,13 +161,17 @@ final class TranslatePanelView: UIView {
+             statusLabel.text = String(localized: "语言包状态未知，请稍后重试。")
+             return
+         }
++        // hex-mod: TranslationSession(installedSource:) 需 iOS 26+；低版本给出提示。
++        guard #available(iOS 26.0, *) else {
++            statusLabel.text = String(localized: "离线翻译需要 iOS 26 或更新版本。")
++            return
++        }
+         do {
+             let session = TranslationSession(installedSource: sourceLanguage, target: targetLanguage)
+-            let responses = try await session.translate(batch: [
+-                TranslationSession.Request(sourceText: sourceText)
+-            ])
++            let response = try await session.translate(sourceText)
+             guard !Task.isCancelled else { return }
+-            guard let text = responses.first?.targetText, !text.isEmpty else {
++            let text = response.targetText
++            guard !text.isEmpty else {
+                 statusLabel.text = String(localized: "翻译失败，请重试。")
+                 return
+             }
+diff --git a/ios/HEXShared/ZhASR/ZhASRByteLevelDecoder.swift b/ios/HEXShared/ZhASR/ZhASRByteLevelDecoder.swift
+index a86a30a..a056bb3 100644
+--- a/ios/HEXShared/ZhASR/ZhASRByteLevelDecoder.swift
++++ b/ios/HEXShared/ZhASR/ZhASRByteLevelDecoder.swift
+@@ -132,7 +132,7 @@ final class ByteLevelDecoder {
+     private func makeRepetitionExemptSet() -> Set<Int32> {
+         let patterns = Self.repetitionPrefixes
+         var result: Set<Int32> = []
+-        vocabulary.withUnsafeBytes { bytes in
++        vocabulary.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in // hex-mod: 消歧义（新工具链）
+             for id in 0..<Self.vocabularySize where offsets[id] != 0 {
+                 let span = offsets[id]
+                 var cursor = Int(span >> 32) + 1

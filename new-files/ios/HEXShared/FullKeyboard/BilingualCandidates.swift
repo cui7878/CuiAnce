@@ -147,14 +147,15 @@ final class BilingualTranslator {
         default:
             return .unavailable
         }
+        // hex-mod: TranslationSession(installedSource:) 需 iOS 26+。
+        guard #available(iOS 26.0, *) else { return .unavailable }
         do {
             let session = TranslationSession(installedSource: source, target: target)
             let requests = missing.map { TranslationSession.Request(sourceText: $0) }
-            let responses = try await session.translate(batch: requests)
             var fresh: [String: String] = [:]
-            for response in responses {
+            for try await response in try await session.translate(batch: requests) {
                 let word = response.sourceText
-                let text = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let text = response.targetText.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
                 guard !text.isEmpty else { continue }
                 fresh[word] = text
                 result[word] = text

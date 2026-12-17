@@ -161,13 +161,17 @@ final class TranslatePanelView: UIView {
             statusLabel.text = String(localized: "语言包状态未知，请稍后重试。")
             return
         }
+        // hex-mod: TranslationSession(installedSource:) 需 iOS 26+；低版本给出提示。
+        guard #available(iOS 26.0, *) else {
+            statusLabel.text = String(localized: "离线翻译需要 iOS 26 或更新版本。")
+            return
+        }
         do {
             let session = TranslationSession(installedSource: sourceLanguage, target: targetLanguage)
-            let responses = try await session.translate(batch: [
-                TranslationSession.Request(sourceText: sourceText)
-            ])
+            let response = try await session.translate(sourceText)
             guard !Task.isCancelled else { return }
-            guard let text = responses.first?.targetText, !text.isEmpty else {
+            let text = response.targetText
+            guard !text.isEmpty else {
                 statusLabel.text = String(localized: "翻译失败，请重试。")
                 return
             }
