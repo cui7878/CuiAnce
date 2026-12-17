@@ -1,0 +1,283 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index 8d5f366..4747db6 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -356,6 +356,8 @@ struct ContentView: View {
+             PrivacySettingsPage()
+         case .experiments:
+             ExperimentsSettingsPage()
++        case .transfer: // hex-mod
++            FileTransferSettingsPage()
+         }
+     }
+ 
+diff --git a/ios/HEXMobile/Settings/FileTransferSettingsPage.swift b/ios/HEXMobile/Settings/FileTransferSettingsPage.swift
+new file mode 100644
+index 0000000..1ea19a0
+--- /dev/null
++++ b/ios/HEXMobile/Settings/FileTransferSettingsPage.swift
+@@ -0,0 +1,236 @@
++import SwiftUI
++import UniformTypeIdentifiers
++
++// hex-mod: 文件传输页（主 App 侧）。键盘扩展只能读剪贴板，任意文件走主 App：
++// 在这里选文件发电脑；电脑发来的文件在这里拉取、保存并分享。
++// 传输通道与键盘跨屏一致：局域网直连（默认）/ 远程中继（可选），令牌鉴权。
++struct FileTransferSettingsPage: View {
++    @State private var mode = CrossDeviceSettingsStore.shared.mode
++    @State private var pcAddress = CrossDeviceSettingsStore.shared.pcAddress
++    @State private var token = CrossDeviceSettingsStore.shared.token
++    @State private var relayURL = CrossDeviceSettingsStore.shared.relayURL
++    @State private var autoSend = CrossDeviceSettingsStore.shared.autoSend
++    @State private var importing = false
++    @State private var sending = false
++    @State private var sendProgress = 0.0
++    @State private var status = ""
++    @State private var remoteFiles: [CrossDeviceRemoteFile] = []
++    @State private var downloadedURL: URL?
++    @State private var showingShare = false
++
++    private let client = CrossDeviceClient()
++
++    var body: some View {
++        SettingsPageScaffold(title: "文件传输") {
++            SettingsSectionHeader(title: String(localized: "连接电脑"))
++
++            SettingsCard {
++                Picker(String(localized: "传输模式"), selection: $mode) {
++                    ForEach(CrossDeviceSettingsStore.Mode.allCases, id: \.self) { item in
++                        Text(item.title).tag(item)
++                    }
++                }
++                .pickerStyle(.segmented)
++                .padding(.horizontal, 16)
++                .padding(.vertical, 10)
++                .onChange(of: mode) { _, value in
++                    CrossDeviceSettingsStore.shared.setMode(value)
++                }
++
++                SettingsDivider()
++
++                TextField(String(localized: "电脑地址（如 192.168.1.10）"), text: $pcAddress)
++                    .textInputAutocapitalization(.never)
++                    .autocorrectionDisabled()
++                    .padding(.horizontal, 16)
++                    .frame(minHeight: 50)
++                    .onSubmit { CrossDeviceSettingsStore.shared.setPCAddress(pcAddress) }
++
++                SettingsDivider()
++
++                TextField(String(localized: "令牌（电脑端程序显示）"), text: $token)
++                    .textInputAutocapitalization(.never)
++                    .autocorrectionDisabled()
++                    .padding(.horizontal, 16)
++                    .frame(minHeight: 50)
++                    .onSubmit { CrossDeviceSettingsStore.shared.setToken(token) }
++
++                SettingsDivider()
++
++                TextField(String(localized: "中继地址"), text: $relayURL)
++                    .textInputAutocapitalization(.never)
++                    .autocorrectionDisabled()
++                    .padding(.horizontal, 16)
++                    .frame(minHeight: 50)
++                    .onSubmit { CrossDeviceSettingsStore.shared.setRelayURL(relayURL) }
++
++                SettingsDivider()
++
++                SettingsToggleRow(
++                    title: String(localized: "跨屏模式"),
++                    detail: String(localized: "键盘上屏文本自动同步到电脑"),
++                    isOn: $autoSend
++                )
++                .onChange(of: autoSend) { _, value in
++                    CrossDeviceSettingsStore.shared.setAutoSend(value)
++                }
++            }
++
++            SettingsSectionHeader(title: String(localized: "发送文件到电脑"))
++
++            SettingsCard {
++                Button {
++                    saveFields()
++                    importing = true
++                } label: {
++                    Text(String(localized: "选择文件发送（上限 50MB）"))
++                        .font(.system(size: 15))
++                        .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
++                        .padding(.horizontal, 16)
++                }
++                .disabled(sending)
++
++                if sending {
++                    SettingsDivider()
++                    ProgressView(value: sendProgress)
++                        .padding(.horizontal, 16)
++                        .padding(.vertical, 10)
++                }
++
++                if !status.isEmpty {
++                    SettingsDivider()
++                    Text(status)
++                        .font(.system(size: 13))
++                        .foregroundStyle(HexTheme.textMuted)
++                        .padding(.horizontal, 16)
++                        .padding(.vertical, 10)
++                }
++            }
++
++            SettingsSectionHeader(title: String(localized: "电脑发来的文件"))
++
++            SettingsCard {
++                Button {
++                    saveFields()
++                    Task { await refreshRemoteFiles() }
++                } label: {
++                    Text(String(localized: "刷新列表"))
++                        .font(.system(size: 15))
++                        .frame(maxWidth: .infinity, minHeight: 50, alignment: .leading)
++                        .padding(.horizontal, 16)
++                }
++
++                ForEach(remoteFiles) { file in
++                    SettingsDivider()
++                    Button {
++                        Task { await download(file) }
++                    } label: {
++                        HStack {
++                            Text(file.name)
++                                .font(.system(size: 15))
++                                .lineLimit(1)
++                            Spacer()
++                            Text(ByteCountFormatter.string(fromByteCount: Int64(file.size), countStyle: .file))
++                                .font(.system(size: 13))
++                                .foregroundStyle(HexTheme.textMuted)
++                        }
++                        .padding(.horizontal, 16)
++                        .frame(minHeight: 50)
++                    }
++                }
++
++                if remoteFiles.isEmpty {
++                    SettingsDivider()
++                    Text(String(localized: "暂无。把文件放进电脑的发送文件夹后点刷新。"))
++                        .font(.system(size: 13))
++                        .foregroundStyle(HexTheme.textMuted)
++                        .padding(.horizontal, 16)
++                        .padding(.vertical, 10)
++                }
++            }
++
++            Text(String(localized: "局域网直连时文件只在手机与电脑之间传输，不经任何服务器；远程中继开启时文件经中继暂存、取后即删。键盘里只能发送剪贴板图片，任意文件在此页发送。"))
++                .font(.system(size: 12))
++                .foregroundStyle(HexTheme.textMuted)
++                .padding(.horizontal, 16)
++        }
++        .fileImporter(isPresented: $importing, allowedContentTypes: [.item]) { result in
++            switch result {
++            case .success(let url):
++                Task { await send(url) }
++            case .failure:
++                status = String(localized: "未选择文件。")
++            }
++        }
++        .sheet(isPresented: $showingShare) {
++            if let downloadedURL {
++                ShareSheet(items: [downloadedURL])
++            }
++        }
++    }
++
++    private func saveFields() {
++        CrossDeviceSettingsStore.shared.setPCAddress(pcAddress)
++        CrossDeviceSettingsStore.shared.setToken(token)
++        CrossDeviceSettingsStore.shared.setRelayURL(relayURL)
++    }
++
++    private func send(_ url: URL) async {
++        let scoped = url.startAccessingSecurityScopedResource()
++        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
++        guard let data = try? Data(contentsOf: url) else {
++            status = String(localized: "读取文件失败。")
++            return
++        }
++        guard data.count <= CrossDeviceClient.maxFileBytes else {
++            status = String(localized: "文件超过 50MB 上限。")
++            return
++        }
++        sending = true
++        sendProgress = 0
++        status = String(localized: "发送中…")
++        let ok = await client.sendFile(data: data, name: url.lastPathComponent) { fraction in
++            sendProgress = fraction
++        }
++        sending = false
++        status = ok
++            ? String(localized: "已发到电脑（桌面 HexTransfer 文件夹）。")
++            : String(localized: "发送失败：检查电脑端程序、地址与令牌。")
++    }
++
++    private func refreshRemoteFiles() async {
++        remoteFiles = await client.listPCFiles()
++        status = remoteFiles.isEmpty ? String(localized: "没有可拉取的文件。") : ""
++    }
++
++    private func download(_ file: CrossDeviceRemoteFile) async {
++        status = String(localized: "下载中…")
++        guard let data = await client.downloadPCFile(file) else {
++            status = String(localized: "下载失败，请重试。")
++            return
++        }
++        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
++            .appendingPathComponent("HexTransfer", isDirectory: true)
++        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        let target = folder.appendingPathComponent(file.name)
++        do {
++            try data.write(to: target, options: .atomic)
++            downloadedURL = target
++            status = String(localized: "已保存，点分享可存入「文件」App。")
++            showingShare = true
++            await refreshRemoteFiles()
++        } catch {
++            status = String(localized: "保存失败。")
++        }
++    }
++}
++
++private struct ShareSheet: UIViewControllerRepresentable {
++    let items: [Any]
++
++    func makeUIViewController(context: Context) -> UIActivityViewController {
++        UIActivityViewController(activityItems: items, applicationActivities: nil)
++    }
++
++    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
++}
+diff --git a/ios/HEXMobile/SettingsComponents.swift b/ios/HEXMobile/SettingsComponents.swift
+index 6a6996c..dbafe08 100644
+--- a/ios/HEXMobile/SettingsComponents.swift
++++ b/ios/HEXMobile/SettingsComponents.swift
+@@ -6,6 +6,7 @@ enum SettingsPage: String, Hashable, CaseIterable {
+     case keyboard
+     case privacy
+     case experiments
++    case transfer // hex-mod
+ 
+     var title: String {
+         switch self {
+@@ -13,6 +14,7 @@ enum SettingsPage: String, Hashable, CaseIterable {
+         case .keyboard: String(localized: "Keyboard")
+         case .privacy: String(localized: "Privacy")
+         case .experiments: String(localized: "Experiments")
++        case .transfer: String(localized: "文件传输")
+         }
+     }
+ 
+@@ -22,6 +24,7 @@ enum SettingsPage: String, Hashable, CaseIterable {
+         case .keyboard: "keyboard"
+         case .privacy: "lock"
+         case .experiments: "testtube.2"
++        case .transfer: "arrow.left.arrow.right"
+         }
+     }
+ }

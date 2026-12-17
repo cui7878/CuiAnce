@@ -1,0 +1,44 @@
+diff --git a/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift b/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
+index 1cea653..3d554df 100644
+--- a/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
++++ b/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
+@@ -349,7 +349,7 @@ struct ExperimentsSettingsPage: View {
+                     .font(.system(size: 15))
+                 Spacer()
+                 Menu {
+-                    ForEach(BilingualSettingsStore.languages, id: \.code) { language in
++                    ForEach(BilingualSettingsStore.languages) { language in
+                         Button(language.name) {
+                             var current = FullKeyboardSettings()
+                             current.bilingualTargetLanguage = language.code
+diff --git a/ios/HEXShared/FullKeyboard/BilingualCandidates.swift b/ios/HEXShared/FullKeyboard/BilingualCandidates.swift
+index b879f28..87f2a6c 100644
+--- a/ios/HEXShared/FullKeyboard/BilingualCandidates.swift
++++ b/ios/HEXShared/FullKeyboard/BilingualCandidates.swift
+@@ -11,13 +11,19 @@ import Translation
+ final class BilingualSettingsStore {
+     static let shared = BilingualSettingsStore()
+ 
+-    nonisolated static let languages: [(code: String, name: String)] = [
+-        ("en", "English"),
+-        ("ja", "日本語"),
+-        ("ko", "한국어"),
+-        ("fr", "Français"),
+-        ("de", "Deutsch"),
+-        ("es", "Español"),
++    struct LanguageOption: Identifiable, Sendable {
++        let code: String
++        let name: String
++        var id: String { code }
++    }
++
++    nonisolated static let languages: [LanguageOption] = [
++        LanguageOption(code: "en", name: "English"),
++        LanguageOption(code: "ja", name: "日本語"),
++        LanguageOption(code: "ko", name: "한국어"),
++        LanguageOption(code: "fr", name: "Français"),
++        LanguageOption(code: "de", name: "Deutsch"),
++        LanguageOption(code: "es", name: "Español"),
+     ]
+ 
+     private struct File: Codable {

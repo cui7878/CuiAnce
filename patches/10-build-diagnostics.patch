@@ -1,0 +1,27 @@
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index b5e25a4..0e67c08 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -136,13 +136,19 @@ package_variant() {
+   "$scripts/wait-for-xcodebuild.sh"
+   # Remove stale folder references and resource intermediates between variants.
+   rm -rf "$derived/Build"
+-  xcodebuild archive -project HEXMobile.xcodeproj -scheme HEXMobile -configuration Release \
++  # hex-mod: 构建失败时把编译错误以 ::error:: 注解形式输出（CI 日志不可公开下载时靠注解定位）。
++  if ! xcodebuild archive -project HEXMobile.xcodeproj -scheme HEXMobile -configuration Release \
+     -destination 'generic/platform=iOS' -archivePath "$archive" -derivedDataPath "$derived" \
+-    -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates -quiet \
++    -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
+     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+     DEVELOPMENT_TEAM= HEXPY_TEAM_ID= HEXPY_BUNDLE_PREFIX="$bundle_prefix" \
+     PROVISIONING_PROFILE= PROVISIONING_PROFILE_SPECIFIER= BELLHOP_REPORT_KEY= \
+-    HEXPY_SKIP_ZH_ASR="$skip_asr" COMPILER_INDEX_STORE_ENABLE=NO
++    HEXPY_SKIP_ZH_ASR="$skip_asr" COMPILER_INDEX_STORE_ENABLE=NO > "$stage/xcodebuild-$variant.log" 2>&1; then
++    grep -E "error:|BUILD FAILED|The following build commands failed" "$stage/xcodebuild-$variant.log" | head -60 |
++      while IFS= read -r line; do echo "::error::$line"; done
++    tail -n 80 "$stage/xcodebuild-$variant.log"
++    return 1
++  fi
+ 
+   local app="$archive/Products/Applications/HEX.app" keyboard="$archive/Products/Applications/HEX.app/PlugIns/HEXKeyboard.appex"
+   local version

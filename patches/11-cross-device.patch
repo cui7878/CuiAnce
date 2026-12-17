@@ -1,0 +1,962 @@
+diff --git a/ios/HEXShared/FullKeyboard/CrossDevice.swift b/ios/HEXShared/FullKeyboard/CrossDevice.swift
+new file mode 100644
+index 0000000..d886ea3
+--- /dev/null
++++ b/ios/HEXShared/FullKeyboard/CrossDevice.swift
+@@ -0,0 +1,280 @@
++import Foundation
++
++// hex-mod: 跨屏输入与跨设备传输（文本/剪贴板/文件）。
++// 通道两种：
++// - 局域网直连（默认）：手机直连电脑端接收程序（pc-receiver），零服务器；
++//   手机与电脑须在同一 Wi-Fi。
++// - 远程中继（可选，手动开启才用）：经哨兵中继（relay/）转发，文本只存
++//   最新一条，文件暂存、取后即删。
++// 两端都用令牌鉴权（X-Hex-Token）。令牌与地址存键盘扩展自己的容器
++// （Library/CrossDevice.json，全能签环境实际生效），同时写 App Group
++// （正规签名时主 App 与键盘互通；全能签下两边各填一次）。
++// 键盘内网络请求需要完全访问；失败静默，绝不阻塞打字。
++@MainActor
++final class CrossDeviceSettingsStore {
++    static let shared = CrossDeviceSettingsStore()
++
++    enum Mode: String, CaseIterable {
++        case lan
++        case relay
++
++        var title: String {
++            switch self {
++            case .lan: return String(localized: "局域网直连")
++            case .relay: return String(localized: "远程中继")
++            }
++        }
++    }
++
++    private struct File: Codable {
++        var mode: String = Mode.lan.rawValue
++        var pcAddress: String = ""
++        var token: String = ""
++        var relayURL: String = "https://sr.xolny.com/relay-hexpinyin"
++        var autoSend: Bool = false
++    }
++
++    private var file = File()
++    private var loaded = false
++    private var fileExisted = false
++
++    private var fileURL: URL? {
++        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("CrossDevice.json")
++    }
++
++    private var groupDefaults: UserDefaults? {
++        UserDefaults(suiteName: KeyboardBridge.appGroup)
++    }
++
++    var mode: Mode {
++        loadIfNeeded()
++        return Mode(rawValue: file.mode) ?? .lan
++    }
++
++    var pcAddress: String { loadIfNeeded(); return file.pcAddress }
++    var token: String { loadIfNeeded(); return file.token }
++    var relayURL: String { loadIfNeeded(); return file.relayURL }
++    var autoSend: Bool { loadIfNeeded(); return file.autoSend }
++
++    /// 配置是否够用（局域网要地址+令牌，中继要令牌）。
++    var isConfigured: Bool {
++        switch mode {
++        case .lan: return !pcAddress.trimmingCharacters(in: .whitespaces).isEmpty && !token.isEmpty
++        case .relay: return !token.isEmpty && !relayURL.isEmpty
++        }
++    }
++
++    func setMode(_ mode: Mode) { loadIfNeeded(); file.mode = mode.rawValue; save() }
++    func setPCAddress(_ value: String) { loadIfNeeded(); file.pcAddress = value; save() }
++    func setToken(_ value: String) { loadIfNeeded(); file.token = value; save() }
++    func setRelayURL(_ value: String) { loadIfNeeded(); file.relayURL = value; save() }
++    func setAutoSend(_ value: Bool) { loadIfNeeded(); file.autoSend = value; save() }
++
++    private func loadIfNeeded() {
++        guard !loaded else { return }
++        loaded = true
++        if let url = fileURL, let data = try? Data(contentsOf: url),
++           let decoded = try? JSONDecoder().decode(File.self, from: data) {
++            file = decoded
++            fileExisted = true
++            return
++        }
++        // 扩展侧无配置文件时回退 App Group（主 App 填的设置，正规签名时可用）。
++        if let defaults = groupDefaults {
++            if let mode = defaults.string(forKey: "crossdevice.mode") { file.mode = mode }
++            if let address = defaults.string(forKey: "crossdevice.pcAddress") { file.pcAddress = address }
++            if let token = defaults.string(forKey: "crossdevice.token") { file.token = token }
++            if let relay = defaults.string(forKey: "crossdevice.relayURL") { file.relayURL = relay }
++            file.autoSend = defaults.bool(forKey: "crossdevice.autoSend")
++        }
++    }
++
++    private func save() {
++        fileExisted = true
++        if let url = fileURL, let data = try? JSONEncoder().encode(file) {
++            try? data.write(to: url, options: .atomic)
++        }
++        if let defaults = groupDefaults {
++            defaults.set(file.mode, forKey: "crossdevice.mode")
++            defaults.set(file.pcAddress, forKey: "crossdevice.pcAddress")
++            defaults.set(file.token, forKey: "crossdevice.token")
++            defaults.set(file.relayURL, forKey: "crossdevice.relayURL")
++            defaults.set(file.autoSend, forKey: "crossdevice.autoSend")
++        }
++    }
++}
++
++struct CrossDeviceRemoteFile: Identifiable, Equatable {
++    let id: String
++    let name: String
++    let size: Int
++}
++
++@MainActor
++final class CrossDeviceClient {
++    static let maxFileBytes = 50 * 1024 * 1024
++    private static let chunkBytes = 1024 * 1024
++
++    private var settings: CrossDeviceSettingsStore { CrossDeviceSettingsStore.shared }
++
++    private var lanBase: String {
++        var address = settings.pcAddress.trimmingCharacters(in: .whitespaces)
++        if !address.hasPrefix("http://"), !address.hasPrefix("https://") {
++            address = "http://" + address
++        }
++        if let url = URL(string: address), url.port == nil {
++            address += ":8765"
++        }
++        return address.hasSuffix("/") ? String(address.dropLast()) : address
++    }
++
++    private var relayBase: String {
++        let url = settings.relayURL.trimmingCharacters(in: .whitespaces)
++        return url.hasSuffix("/") ? String(url.dropLast()) : url
++    }
++
++    private func request(_ urlString: String, method: String = "GET", timeout: TimeInterval = 10) -> URLRequest? {
++        guard let url = URL(string: urlString) else { return nil }
++        var request = URLRequest(url: url)
++        request.httpMethod = method
++        request.timeoutInterval = timeout
++        request.setValue(settings.token, forHTTPHeaderField: "X-Hex-Token")
++        return request
++    }
++
++    private func perform(_ request: URLRequest) async -> (Data, Int)? {
++        do {
++            let (data, response) = try await URLSession.shared.data(for: request)
++            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
++            return (data, code)
++        } catch {
++            return nil
++        }
++    }
++
++    // MARK: 文本
++
++    /// 把文本发到电脑（kind: input=跨屏输入，clipboard=剪贴板同步）。
++    @discardableResult
++    func sendText(_ text: String, kind: String = "input") async -> Bool {
++        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !trimmed.isEmpty, settings.isConfigured else { return false }
++        let body = (try? JSONSerialization.data(withJSONObject: ["text": text, "kind": kind])) ?? Data()
++        let path = settings.mode == .lan ? "\(lanBase)/send" : "\(relayBase)/phone"
++        guard var request = request(path, method: "POST") else { return false }
++        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
++        request.httpBody = body
++        guard let (_, code) = await perform(request) else { return false }
++        return (200..<300).contains(code)
++    }
++
++    /// 拉取电脑剪贴板文本。
++    func fetchPCClipboard() async -> String? {
++        guard settings.isConfigured else { return nil }
++        let path = settings.mode == .lan ? "\(lanBase)/clipboard" : "\(relayBase)/pc"
++        guard let request = request(path) else { return nil }
++        guard let (data, code) = await perform(request), (200..<300).contains(code),
++              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++              let text = object["text"] as? String, !text.isEmpty else { return nil }
++        return text
++    }
++
++    // MARK: 文件
++
++    /// 发文件到电脑。局域网单次上传带进度；中继 1MB 分片、逐片报进度。
++    @discardableResult
++    func sendFile(data: Data, name: String, progress: @escaping @MainActor (Double) -> Void) async -> Bool {
++        guard settings.isConfigured, data.count <= Self.maxFileBytes else { return false }
++        switch settings.mode {
++        case .lan:
++            let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "file"
++            guard var request = request("\(lanBase)/file?name=\(encoded)", method: "POST", timeout: 120) else {
++                return false
++            }
++            request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
++            return await upload(request: request, data: data, progress: progress)
++        case .relay:
++            let id = UUID().uuidString
++            let total = max(1, (data.count + Self.chunkBytes - 1) / Self.chunkBytes)
++            let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "file"
++            for index in 0..<total {
++                let start = index * Self.chunkBytes
++                let chunk = data.subdata(in: start..<min(start + Self.chunkBytes, data.count))
++                let path = "\(relayBase)/file-chunk?dir=phone&id=\(id)&index=\(index)&total=\(total)&name=\(encoded)"
++                guard var request = request(path, method: "POST", timeout: 60) else { return false }
++                request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
++                guard await upload(request: request, data: chunk, progress: { _ in }) else { return false }
++                progress(Double(index + 1) / Double(total))
++            }
++            guard let done = request("\(relayBase)/file-done?dir=phone&id=\(id)", method: "POST") else {
++                return false
++            }
++            guard let (_, code) = await perform(done) else { return false }
++            return (200..<300).contains(code)
++        }
++    }
++
++    /// 电脑发来的文件列表（主 App 接收页用）。
++    func listPCFiles() async -> [CrossDeviceRemoteFile] {
++        guard settings.isConfigured else { return [] }
++        let path = settings.mode == .lan ? "\(lanBase)/files" : "\(relayBase)/file-list?dir=pc"
++        guard let request = request(path) else { return [] }
++        guard let (data, code) = await perform(request), (200..<300).contains(code),
++              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
++              let files = object["files"] as? [[String: Any]] else { return [] }
++        return files.compactMap { item in
++            guard let name = item["name"] as? String else { return nil }
++            let id = (item["id"] as? String) ?? name
++            let size = (item["size"] as? NSNumber)?.intValue ?? 0
++            return CrossDeviceRemoteFile(id: id, name: name, size: size)
++        }
++    }
++
++    /// 下载电脑发来的文件（中继模式取后即删）。
++    func downloadPCFile(_ file: CrossDeviceRemoteFile) async -> Data? {
++        guard settings.isConfigured else { return nil }
++        let path: String
++        switch settings.mode {
++        case .lan:
++            let encoded = file.name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? file.name
++            path = "\(lanBase)/download?name=\(encoded)"
++        case .relay:
++            path = "\(relayBase)/file?dir=pc&id=\(file.id)"
++        }
++        guard let request = request(path, timeout: 120) else { return nil }
++        guard let (data, code) = await perform(request), (200..<300).contains(code) else { return nil }
++        return data
++    }
++
++    private func upload(request: URLRequest, data: Data,
++                        progress: @escaping @MainActor (Double) -> Void) async -> Bool {
++        let delegate = UploadProgressDelegate(progress: progress)
++        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
++        defer { session.finishTasksAndInvalidate() }
++        do {
++            let (_, response) = try await session.upload(for: request, from: data)
++            let code = (response as? HTTPURLResponse)?.statusCode ?? 0
++            return (200..<300).contains(code)
++        } catch {
++            return false
++        }
++    }
++}
++
++private final class UploadProgressDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
++    private let progress: @MainActor (Double) -> Void
++
++    init(progress: @escaping @MainActor (Double) -> Void) {
++        self.progress = progress
++    }
++
++    func urlSession(_ session: URLSession, task: URLSessionTask,
++                    didSendBodyData bytesSent: Int64, totalBytesSent: Int64,
++                    totalBytesExpectedToSend: Int64) {
++        guard totalBytesExpectedToSend > 0 else { return }
++        let fraction = Double(totalBytesSent) / Double(totalBytesExpectedToSend)
++        let report = progress
++        Task { @MainActor in report(fraction) }
++    }
++}
+diff --git a/ios/HEXShared/FullKeyboard/ToolbarTools.swift b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+index 90a037d..1846d24 100644
+--- a/ios/HEXShared/FullKeyboard/ToolbarTools.swift
++++ b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+@@ -8,6 +8,7 @@ enum ToolbarTool: String, CaseIterable {
+     case clipboard
+     case translate
+     case calculator
++    case sendToPC
+     case hideKeyboard
+ 
+     var title: String {
+@@ -15,6 +16,7 @@ enum ToolbarTool: String, CaseIterable {
+         case .clipboard: return String(localized: "剪贴板历史")
+         case .translate: return String(localized: "离线翻译")
+         case .calculator: return String(localized: "计算器")
++        case .sendToPC: return String(localized: "发送到电脑")
+         case .hideKeyboard: return String(localized: "收起键盘")
+         }
+     }
+@@ -24,12 +26,13 @@ enum ToolbarTool: String, CaseIterable {
+         case .clipboard: return "list.clipboard"
+         case .translate: return "character.bubble"
+         case .calculator: return "plus.forwardslash.minus"
++        case .sendToPC: return "desktopcomputer"
+         case .hideKeyboard: return "keyboard.chevron.compact.down"
+         }
+     }
+ 
+-    /// 剪贴板读取需要完全访问；其余工具不需要。
+-    var needsFullAccess: Bool { self == .clipboard }
++    /// 剪贴板读取与联网发送需要完全访问；其余工具不需要。
++    var needsFullAccess: Bool { self == .clipboard || self == .sendToPC }
+ }
+ 
+ @MainActor
+@@ -103,7 +106,7 @@ final class ToolbarToolStore {
+ 
+ // hex-mod: 工具栏编辑面板。每行一个工具：开关决定显示与否，上下箭头排序。
+ @MainActor
+-final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
++final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
+     var onChange: (() -> Void)?
+     var onClose: (() -> Void)?
+ 
+@@ -173,14 +176,24 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+ 
+     @objc private func doneTapped() { onClose?() }
+ 
+-    func numberOfSections(in tableView: UITableView) -> Int { 2 }
++    func numberOfSections(in tableView: UITableView) -> Int { 4 }
+ 
+     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+-        section == 0 ? String(localized: "工具按钮") : String(localized: "双语候选")
++        switch section {
++        case 0: return String(localized: "工具按钮")
++        case 1: return String(localized: "双语候选")
++        case 2: return String(localized: "跨屏与跨设备传输")
++        default: return String(localized: "折叠与布局")
++        }
+     }
+ 
+     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+-        section == 0 ? tools.count : 2
++        switch section {
++        case 0: return tools.count
++        case 1: return 2
++        case 2: return 5
++        default: return 3
++        }
+     }
+ 
+     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+@@ -229,6 +242,14 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+             }
+             return cell
+         }
++        // hex-mod: 跨屏区——模式、电脑地址、令牌、中继地址、自动同步开关。
++        if indexPath.section == 2 {
++            return crossDeviceCell(cell, row: indexPath.row)
++        }
++        // hex-mod: 折叠区——自动切换、布局锁定、宽度阈值。
++        if indexPath.section == 3 {
++            return foldCell(cell, row: indexPath.row)
++        }
+         let tool = tools[indexPath.row]
+         var content = cell.defaultContentConfiguration()
+         content.text = tool.title
+@@ -267,6 +288,173 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+         return cell
+     }
+ 
++    // hex-mod
++    private func crossDeviceCell(_ cell: UITableViewCell, row: Int) -> UITableViewCell {
++        var content = cell.defaultContentConfiguration()
++        cell.selectionStyle = .none
++        cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISwitch || $0 is UIButton || $0 is UITextField || $0 is UISegmentedControl }
++            .forEach { $0.removeFromSuperview() }
++        let store = CrossDeviceSettingsStore.shared
++        switch row {
++        case 0:
++            content.text = String(localized: "传输模式")
++            content.secondaryText = String(localized: "局域网直连零服务器；远程中继需手动开启")
++            cell.contentConfiguration = content
++            let segmented = UISegmentedControl(items: CrossDeviceSettingsStore.Mode.allCases.map(\.title))
++            segmented.selectedSegmentIndex = CrossDeviceSettingsStore.Mode.allCases.firstIndex(of: store.mode) ?? 0
++            segmented.addTarget(self, action: #selector(crossModeChanged(_:)), for: .valueChanged)
++            segmented.translatesAutoresizingMaskIntoConstraints = false
++            cell.contentView.addSubview(segmented)
++            NSLayoutConstraint.activate([
++                segmented.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++                segmented.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++            ])
++        case 1, 2, 3:
++            let titles = [String(localized: "电脑地址"), String(localized: "令牌"), String(localized: "中继地址")]
++            let values = [store.pcAddress, store.token, store.relayURL]
++            let placeholders = ["192.168.1.10", String(localized: "电脑端程序显示的令牌"), "https://sr.xolny.com/relay-…"]
++            content.text = titles[row - 1]
++            cell.contentConfiguration = content
++            let field = UITextField()
++            field.text = values[row - 1]
++            field.placeholder = placeholders[row - 1]
++            field.font = .systemFont(ofSize: 13)
++            field.textAlignment = .right
++            field.autocapitalizationType = .none
++            field.autocorrectionType = .no
++            field.tag = row
++            field.delegate = self
++            field.addTarget(self, action: #selector(crossFieldEnded(_:)), for: .editingDidEnd)
++            field.translatesAutoresizingMaskIntoConstraints = false
++            cell.contentView.addSubview(field)
++            NSLayoutConstraint.activate([
++                field.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++                field.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++                field.widthAnchor.constraint(equalToConstant: 170),
++            ])
++        default:
++            content.text = String(localized: "跨屏模式")
++            content.secondaryText = String(localized: "上屏文本自动同步到电脑")
++            content.image = UIImage(systemName: "desktopcomputer")
++            cell.contentConfiguration = content
++            let toggle = UISwitch()
++            toggle.isOn = store.autoSend
++            toggle.addTarget(self, action: #selector(crossAutoSendToggled(_:)), for: .valueChanged)
++            toggle.translatesAutoresizingMaskIntoConstraints = false
++            cell.contentView.addSubview(toggle)
++            NSLayoutConstraint.activate([
++                toggle.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++                toggle.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++            ])
++        }
++        return cell
++    }
++
++    @objc private func crossModeChanged(_ sender: UISegmentedControl) {
++        let modes = CrossDeviceSettingsStore.Mode.allCases
++        guard modes.indices.contains(sender.selectedSegmentIndex) else { return }
++        CrossDeviceSettingsStore.shared.setMode(modes[sender.selectedSegmentIndex])
++        onChange?()
++    }
++
++    @objc private func crossFieldEnded(_ sender: UITextField) {
++        let value = (sender.text ?? "").trimmingCharacters(in: .whitespaces)
++        switch sender.tag {
++        case 1: CrossDeviceSettingsStore.shared.setPCAddress(value)
++        case 2: CrossDeviceSettingsStore.shared.setToken(value)
++        default: CrossDeviceSettingsStore.shared.setRelayURL(value)
++        }
++        onChange?()
++    }
++
++    @objc private func crossAutoSendToggled(_ sender: UISwitch) {
++        CrossDeviceSettingsStore.shared.setAutoSend(sender.isOn)
++        onChange?()
++    }
++
++    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
++        textField.resignFirstResponder()
++        return true
++    }
++
++    // hex-mod
++    private func foldCell(_ cell: UITableViewCell, row: Int) -> UITableViewCell {
++        var content = cell.defaultContentConfiguration()
++        cell.selectionStyle = .none
++        cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISwitch || $0 is UIButton || $0 is UISegmentedControl || $0 is UIStepper || $0 is UILabel }
++            .forEach { $0.removeFromSuperview() }
++        let store = FoldLayoutSettingsStore.shared
++        switch row {
++        case 0:
++            content.text = String(localized: "折叠自动切换")
++            content.secondaryText = String(localized: "折叠用九宫格，展开用全键盘")
++            cell.contentConfiguration = content
++            let toggle = UISwitch()
++            toggle.isOn = store.autoSwitch
++            toggle.addTarget(self, action: #selector(foldAutoToggled(_:)), for: .valueChanged)
++            toggle.translatesAutoresizingMaskIntoConstraints = false
++            cell.contentView.addSubview(toggle)
++            NSLayoutConstraint.activate([
++                toggle.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++                toggle.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++            ])
++        case 1:
++            content.text = String(localized: "布局锁定")
++            cell.contentConfiguration = content
++            let segmented = UISegmentedControl(items: FoldLayoutSettingsStore.Lock.allCases.map(\.title))
++            segmented.selectedSegmentIndex = FoldLayoutSettingsStore.Lock.allCases.firstIndex(of: store.lock) ?? 0
++            segmented.addTarget(self, action: #selector(foldLockChanged(_:)), for: .valueChanged)
++            segmented.translatesAutoresizingMaskIntoConstraints = false
++            cell.contentView.addSubview(segmented)
++            NSLayoutConstraint.activate([
++                segmented.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++                segmented.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++            ])
++        default:
++            content.text = String(localized: "折叠宽度阈值")
++            cell.contentConfiguration = content
++            let label = UILabel()
++            label.text = "\(Int(store.widthThreshold))pt"
++            label.font = .systemFont(ofSize: 13)
++            label.textColor = .secondaryLabel
++            let stepper = UIStepper()
++            stepper.minimumValue = 440
++            stepper.maximumValue = 680
++            stepper.stepValue = 20
++            stepper.value = Double(store.widthThreshold)
++            stepper.addTarget(self, action: #selector(foldThresholdChanged(_:)), for: .valueChanged)
++            let stack = UIStackView(arrangedSubviews: [label, stepper])
++            stack.axis = .horizontal
++            stack.spacing = 10
++            stack.alignment = .center
++            stack.translatesAutoresizingMaskIntoConstraints = false
++            cell.contentView.addSubview(stack)
++            NSLayoutConstraint.activate([
++                stack.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++                stack.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++            ])
++        }
++        return cell
++    }
++
++    @objc private func foldAutoToggled(_ sender: UISwitch) {
++        FoldLayoutSettingsStore.shared.setAutoSwitch(sender.isOn)
++        onChange?()
++    }
++
++    @objc private func foldLockChanged(_ sender: UISegmentedControl) {
++        let locks = FoldLayoutSettingsStore.Lock.allCases
++        guard locks.indices.contains(sender.selectedSegmentIndex) else { return }
++        FoldLayoutSettingsStore.shared.setLock(locks[sender.selectedSegmentIndex])
++        onChange?()
++    }
++
++    @objc private func foldThresholdChanged(_ sender: UIStepper) {
++        FoldLayoutSettingsStore.shared.setWidthThreshold(CGFloat(sender.value))
++        reload()
++        onChange?()
++    }
++
+     @objc private func bilingualToggled(_ sender: UISwitch) {
+         BilingualSettingsStore.shared.setEnabled(sender.isOn)
+         onChange?()
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift
+index 4b56bf8..86fac27 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift
+@@ -86,8 +86,23 @@ extension FullKeyboardView {
+     }
+ 
+     func pickPinyinCandidate(_ action: PinyinCandidateAction, revision: UInt64) {
++        // hex-mod: 跨屏模式开着时，先记下将上屏的文本，上屏成功后同步发电脑。
++        let committed = crossScreenCommittedText(for: action)
+         guard engine.choosePinyinCandidate(action, revision: revision) else { return }
+         plane.swipe?.pinyinWork.cancel()
+         keyFeedback()
++        if let committed { crossScreenAutoSend(committed) }
++    }
++
++    // hex-mod: 候选将上屏的文本（raw=拼音原文，native/mixed=候选词）。
++    private func crossScreenCommittedText(for action: PinyinCandidateAction) -> String? {
++        guard CrossDeviceSettingsStore.shared.autoSend,
++              let state = engine.pinyin.candidates else { return nil }
++        if case .raw = action { return state.rawInput }
++        for position in 0..<state.itemCount {
++            let item = state.item(at: position)
++            if item.action == action { return item.text }
++        }
++        return nil
+     }
+ }
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 044cfc2..fff1f3f 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -161,6 +161,10 @@ final class FullKeyboardView: UIView {
+     var toolbarEditPanel: ToolbarEditPanelView?
+     var calculatorPanel: CalculatorPanelView?
+     var translatePanel: TranslatePanelView?
++    // hex-mod: 九宫格（折叠自动切换）。面板常驻，宽度/锁定决定显隐。
++    private var t9Panel: T9PanelView?
++    private var t9Digits = ""
++    private var t9Active = false
+     // hex-mod: 当前输入框算式候选（显示文本与算式原文），点选时整段替换。
+     private var calcSuggestion: KeyboardSuggestion?
+     private var calcExpression: String?
+@@ -169,6 +173,10 @@ final class FullKeyboardView: UIView {
+     private var bilingualTask: Task<Void, Never>?
+     private var bilingualWordsKey = ""
+     private var bilingualPackMissing = false
++    // hex-mod: 跨屏发送的一过性状态提示（候选栏中部短暂显示）。
++    private var crossDeviceStatus: String?
++    private var crossDeviceStatusTask: Task<Void, Never>?
++    private let crossDeviceClient = CrossDeviceClient()
+     var emojiSearchField: EmojiSearchField?
+     var emojiResults: EmojiRowView?
+     var emojiResultEntries: [Int] = []
+@@ -239,6 +247,7 @@ final class FullKeyboardView: UIView {
+                 self.recordEmojiUse(suggestion.replacement)
+             }
+             self.engine.acceptSuggestion(suggestion)
++            self.crossScreenAutoSend(suggestion.replacement) // hex-mod
+         }
+         stripView.onHoldSuggestion = { [weak self] suggestion in
+             guard let self, !self.engine.consumeCustomKeyMarkBeforeAction(), !self.engine.isPinyinMode else { return } // hex-pinyin
+@@ -252,6 +261,7 @@ final class FullKeyboardView: UIView {
+             guard let self, self.engine.commitPinyinTranslation(text, revision: revision) else { return }
+             self.plane.swipe?.pinyinWork.cancel()
+             self.keyFeedback()
++            self.crossScreenAutoSend(text)
+         }
+         stripView.onEditTools = { [weak self] in self?.openToolbarEditPanel() }
+         stripView.onOpenHexFromHint = { [weak self] in // hex-pinyin
+@@ -953,6 +963,8 @@ final class FullKeyboardView: UIView {
+         toolbarEditPanel?.frame = clipboardHistoryPanelFrame // hex-mod
+         calculatorPanel?.frame = clipboardHistoryPanelFrame // hex-mod
+         translatePanel?.frame = clipboardHistoryPanelFrame // hex-mod
++        updateFoldLayout() // hex-mod
++        t9Panel?.frame = clipboardHistoryPanelFrame // hex-mod
+         stripView.pinyinCandidateRowHeight = layout.pinyinCandidateStripFrame.height // hex-pinyin
+         selectionStrip.frame = stripView.frame
+         stripView.slotFrames = layout.stripSlotFrames.map { $0.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY) }
+@@ -1097,7 +1109,7 @@ final class FullKeyboardView: UIView {
+         }
+         // Without Full Access the strip suggests and corrects like any keyboard's; what
+         // dictation needs shows only once the Hex key is tapped (`showFullAccessHint`).
+-        let status = model.failureMessage
++        let status = crossDeviceStatus ?? model.failureMessage // hex-mod
+         var clipboardOffer = clipboard.offer(
+             textContentType: engine.target.textContentType,
+             keyboardType: engine.target.keyboardType,
+@@ -1233,6 +1245,38 @@ final class FullKeyboardView: UIView {
+             self.engine.target.insertText(text)
+             self.engine.textDidChange()
+             self.refreshStrip()
++            self.crossScreenAutoSend(text) // hex-mod
++        }
++        panel.onSendToPC = { [weak self] text in // hex-mod
++            guard let self else { return }
++            self.showCrossDeviceStatus(String(localized: "发送中…"))
++            Task { [weak self] in
++                let ok = await self?.crossDeviceClient.sendText(text, kind: "clipboard") ?? false
++                self?.showCrossDeviceStatus(ok ? String(localized: "已发到电脑") : String(localized: "发送失败，检查电脑端程序"))
++            }
++        }
++        panel.onFetchPCClipboard = { [weak self] done in // hex-mod
++            Task { [weak self] in
++                let text = await self?.crossDeviceClient.fetchPCClipboard()
++                done(text)
++            }
++        }
++        panel.onSendClipboardImage = { [weak self] progress, done in // hex-mod
++            guard let self else { done(false); return }
++            guard let image = UIPasteboard.general.image, let data = image.pngData() else {
++                done(false)
++                return
++            }
++            guard data.count <= CrossDeviceClient.maxFileBytes else {
++                self.showCrossDeviceStatus(String(localized: "图片超过 50MB 上限"))
++                done(false)
++                return
++            }
++            Task { [weak self] in
++                let ok = await self?.crossDeviceClient.sendFile(
++                    data: data, name: "clipboard-image.png", progress: progress) ?? false
++                done(ok)
++            }
+         }
+         panel.onClose = { [weak self] in self?.closeClipboardHistoryPanel() }
+         panel.frame = clipboardHistoryPanelFrame
+@@ -1245,7 +1289,7 @@ final class FullKeyboardView: UIView {
+         guard let panel = clipboardHistoryPanel else { return }
+         panel.removeFromSuperview()
+         clipboardHistoryPanel = nil
+-        plane.isHidden = false
++        syncPlaneVisibility() // hex-mod
+     }
+ 
+     // hex-mod: 工具栏动作分发。
+@@ -1257,11 +1301,59 @@ final class FullKeyboardView: UIView {
+             if translatePanel != nil { closeTranslatePanel() } else { openTranslatePanel() }
+         case .calculator:
+             if calculatorPanel != nil { closeCalculatorPanel() } else { openCalculatorPanel() }
++        case .sendToPC:
++            sendCurrentTextToPC()
+         case .hideKeyboard:
+             hostController?.dismissKeyboard()
+         }
+     }
+ 
++    // hex-mod: 「发送到电脑」——选中文本优先，否则发光标前文本。
++    private func sendCurrentTextToPC() {
++        keyFeedback()
++        guard model.hasFullAccess else {
++            showCrossDeviceStatus(String(localized: "跨屏发送需要完全访问"))
++            return
++        }
++        guard CrossDeviceSettingsStore.shared.isConfigured else {
++            showCrossDeviceStatus(String(localized: "先在长按工具栏里填电脑地址和令牌"))
++            openToolbarEditPanel()
++            return
++        }
++        let selected = engine.target.selectedText ?? ""
++        let text = selected.isEmpty ? (engine.target.documentContextBeforeInput ?? "") : selected
++        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
++            showCrossDeviceStatus(String(localized: "没有可发送的文本"))
++            return
++        }
++        showCrossDeviceStatus(String(localized: "发送中…"))
++        Task { [weak self] in
++            let ok = await self?.crossDeviceClient.sendText(text, kind: "input") ?? false
++            self?.showCrossDeviceStatus(ok ? String(localized: "已发到电脑") : String(localized: "发送失败，检查电脑端程序"))
++        }
++    }
++
++    // hex-mod: 跨屏模式自动同步（每次上屏后调用，失败静默）。
++    func crossScreenAutoSend(_ text: String) {
++        let store = CrossDeviceSettingsStore.shared
++        guard store.autoSend, store.isConfigured, model.hasFullAccess else { return }
++        Task { [weak self] in
++            _ = await self?.crossDeviceClient.sendText(text, kind: "input")
++        }
++    }
++
++    private func showCrossDeviceStatus(_ text: String) {
++        crossDeviceStatus = text
++        crossDeviceStatusTask?.cancel()
++        refreshStrip()
++        crossDeviceStatusTask = Task { [weak self] in
++            try? await Task.sleep(nanoseconds: 2_500_000_000)
++            guard !Task.isCancelled else { return }
++            self?.crossDeviceStatus = nil
++            self?.refreshStrip()
++        }
++    }
++
+     func closeAllToolPanels() {
+         closeClipboardHistoryPanel()
+         closeToolbarEditPanel()
+@@ -1269,6 +1361,146 @@ final class FullKeyboardView: UIView {
+         closeTranslatePanel()
+     }
+ 
++    // hex-mod: 工具面板或九宫格任一在场时键区隐藏。
++    private func syncPlaneVisibility() {
++        let toolPanelOpen = clipboardHistoryPanel != nil || toolbarEditPanel != nil
++            || calculatorPanel != nil || translatePanel != nil
++        plane.isHidden = toolPanelOpen || t9Active
++        t9Panel?.isHidden = !t9Active || toolPanelOpen
++    }
++
++    // hex-mod: 折叠/展开判定（宽度阈值）与九宫格显隐；切换不丢组字。
++    private func updateFoldLayout() {
++        let shouldUseT9 = FoldLayoutSettingsStore.shared.usesT9(width: bounds.width)
++        if shouldUseT9 == t9Active {
++            if t9Active { syncPlaneVisibility() }
++            return
++        }
++        if shouldUseT9 {
++            t9Active = true
++            ensureT9Panel()
++        } else {
++            // 切回全键盘：未确认的数字先按最佳切分喂成拼音，组字不断。
++            feedT9DigitsIfNeeded()
++            t9Active = false
++        }
++        syncPlaneVisibility()
++    }
++
++    private func ensureT9Panel() {
++        if t9Panel == nil {
++            let panel = T9PanelView()
++            panel.onDigit = { [weak self] digit in self?.t9Digit(digit) }
++            panel.onSyllable = { [weak self] syllable in self?.t9PickSyllable(syllable) }
++            panel.onSpace = { [weak self] in self?.t9Space() }
++            panel.onDelete = { [weak self] in self?.t9Delete() }
++            panel.onReturn = { [weak self] in self?.t9Return() }
++            panel.onPunctuation = { [weak self] punctuation in self?.t9Punctuation(punctuation) }
++            panel.onSwitchToFull = { [weak self] in
++                FoldLayoutSettingsStore.shared.setLock(.full)
++                self?.updateFoldLayout()
++            }
++            panel.frame = clipboardHistoryPanelFrame
++            insertSubview(panel, aboveSubview: plane)
++            t9Panel = panel
++        }
++        refreshT9Panel()
++    }
++
++    private func refreshT9Panel() {
++        t9Panel?.update(digits: t9Digits,
++                        syllableOptions: T9Syllables.firstSyllableOptions(for: t9Digits))
++    }
++
++    private func t9Digit(_ digit: String) {
++        keyFeedback()
++        if digit == "重输" {
++            t9Digits = ""
++        } else if digit == "'" {
++            // 分词：确认当前最佳首音节。
++            if let first = T9Syllables.firstSyllableOptions(for: t9Digits).first {
++                t9PickSyllable(first)
++                return
++            }
++        } else {
++            t9Digits += digit
++        }
++        refreshT9Panel()
++    }
++
++    private func t9PickSyllable(_ syllable: String) {
++        keyFeedback()
++        for letter in syllable {
++            _ = engine.typePinyinLetter(String(letter))
++        }
++        t9Digits = String(t9Digits.dropFirst(T9Syllables.code(for: syllable).count))
++        refreshT9Panel()
++        refreshStrip()
++    }
++
++    private func feedT9DigitsIfNeeded() {
++        guard !t9Digits.isEmpty else { return }
++        if let segmentation = T9Syllables.bestSegmentation(for: t9Digits) {
++            for syllable in segmentation {
++                for letter in syllable { _ = engine.typePinyinLetter(String(letter)) }
++            }
++        }
++        t9Digits = ""
++        refreshT9Panel()
++        refreshStrip()
++    }
++
++    private func t9Space() {
++        keyFeedback()
++        feedT9DigitsIfNeeded()
++        if engine.pinyin.candidates != nil {
++            if engine.commitPinyinFirstCandidate() {
++                plane.swipe?.pinyinWork.cancel()
++            }
++        } else {
++            engine.target.insertText(" ")
++            engine.textDidChange()
++        }
++        refreshStrip()
++    }
++
++    private func t9Delete() {
++        keyFeedback()
++        if !t9Digits.isEmpty {
++            t9Digits.removeLast()
++            refreshT9Panel()
++            return
++        }
++        if engine.pinyin.candidates != nil {
++            _ = engine.deletePinyinBackward()
++        } else {
++            engine.target.deleteBackward()
++            engine.textDidChange()
++        }
++        refreshStrip()
++    }
++
++    private func t9Return() {
++        keyFeedback()
++        feedT9DigitsIfNeeded()
++        if engine.commitPinyinRaw() {
++            refreshStrip()
++            return
++        }
++        engine.target.insertText("\n")
++        engine.textDidChange()
++        refreshStrip()
++    }
++
++    private func t9Punctuation(_ punctuation: String) {
++        keyFeedback()
++        feedT9DigitsIfNeeded()
++        _ = engine.commitPinyinFirstCandidate()
++        engine.target.insertText(punctuation)
++        engine.textDidChange()
++        refreshStrip()
++    }
++
+     private func insertFromPanel(_ text: String) {
+         keyFeedback()
+         engine.commitKeyboardComposition()
+@@ -1276,6 +1508,7 @@ final class FullKeyboardView: UIView {
+         engine.target.insertText(text)
+         engine.textDidChange()
+         refreshStrip()
++        crossScreenAutoSend(text) // hex-mod
+     }
+ 
+     func openToolbarEditPanel() {
+@@ -1283,7 +1516,11 @@ final class FullKeyboardView: UIView {
+         keyFeedback()
+         closeAllToolPanels()
+         let panel = ToolbarEditPanelView()
+-        panel.onChange = { [weak self] in self?.stripView.refreshTools() }
++        panel.onChange = { [weak self] in // hex-mod
++            self?.stripView.refreshTools()
++            self?.updateFoldLayout()
++            self?.setNeedsLayout()
++        }
+         panel.onClose = { [weak self] in self?.closeToolbarEditPanel() }
+         panel.frame = clipboardHistoryPanelFrame
+         addSubview(panel)
+@@ -1295,7 +1532,7 @@ final class FullKeyboardView: UIView {
+         guard let panel = toolbarEditPanel else { return }
+         panel.removeFromSuperview()
+         toolbarEditPanel = nil
+-        plane.isHidden = false
++        syncPlaneVisibility() // hex-mod
+     }
+ 
+     func openCalculatorPanel() {
+@@ -1319,7 +1556,7 @@ final class FullKeyboardView: UIView {
+         guard let panel = calculatorPanel else { return }
+         panel.removeFromSuperview()
+         calculatorPanel = nil
+-        plane.isHidden = false
++        syncPlaneVisibility() // hex-mod
+     }
+ 
+     func openTranslatePanel() {
+@@ -1352,7 +1589,7 @@ final class FullKeyboardView: UIView {
+         panel.cancel()
+         panel.removeFromSuperview()
+         translatePanel = nil
+-        plane.isHidden = false
++        syncPlaneVisibility() // hex-mod
+     }
+ 
+     /// 翻译原文：选中文本 > 剪贴板（完全访问）> 光标前最后一句。
+@@ -1383,6 +1620,7 @@ final class FullKeyboardView: UIView {
+         engine.target.insertText(suggestion.replacement)
+         engine.textDidChange()
+         refreshStrip()
++        crossScreenAutoSend(suggestion.replacement) // hex-mod
+         return true
+     }
+ 
+diff --git a/ios/project.yml b/ios/project.yml
+index c43362f..72024b4 100644
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -56,6 +56,10 @@ targets:
+         CFBundleShortVersionString: $(MARKETING_VERSION)
+         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+         CADisableMinimumFrameDurationOnPhone: true
++        # hex-mod: 跨屏局域网直连（http 到电脑端接收程序）与本地网络权限说明。
++        NSAppTransportSecurity:
++          NSAllowsLocalNetworking: true
++        NSLocalNetworkUsageDescription: Hex 跨屏与文件传输需要连接同一 Wi-Fi 下的电脑端接收程序。
+         CFBundleURLTypes:
+           - CFBundleTypeRole: Editor
+             CFBundleURLName: anomaly.hex.mobile.keyboard-session

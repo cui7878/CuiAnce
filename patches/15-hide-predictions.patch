@@ -1,0 +1,17 @@
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index fff1f3f..7d5b087 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -1133,6 +1133,12 @@ final class FullKeyboardView: UIView {
+         if hidesWordSuggestions {
+             suggestions = suggestions.filter { $0.kind == .revert }
+         }
++        // hex-mod: 未开始输入（无组字、无当前词）时候选栏不显示预测/联想词，
++        // 开始输入后才出现，清空后收起；九宫格态同理（组字走拼音候选）。
++        if engine.pinyin.candidates == nil,
++           AutocorrectEngine.currentToken(in: engine.target.documentContextBeforeInput) == nil {
++            suggestions = []
++        }
+         // hex-mod: 输入框算式候选。光标前文本末尾构成合法算式时，候选栏中位
+         // 显示「算式=结果」，点选整段替换为「算式=结果」；组字中不出现。
+         calcSuggestion = nil
