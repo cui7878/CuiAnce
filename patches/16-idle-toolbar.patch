@@ -1,0 +1,128 @@
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+index 17ecb2d..e3ed41b 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -166,6 +166,8 @@ final class KeyboardStripView: UIView {
+     private var toolButtons: [ToolbarTool: UIButton] = [:]
+     private var toolsFullAccess = false
+     private var toolsSuppressed = true
++    // hex-mod: 空闲态（无组字、无候选、无提示）时按设置显示工具栏或留白。
++    private var stripIdle = true
+     /// Between slots 0 and 1, slots 1 and 2, and beside the Hex key.
+     private let dividers: [CALayer] = [CALayer(), CALayer(), CALayer()]
+ 
+@@ -350,6 +352,7 @@ final class KeyboardStripView: UIView {
+         show(undoChip, showsUndo && !showsHint)
+         // hex-mod: 提示/通知占条时工具按钮让位。
+         toolsSuppressed = showsHint
++        stripIdle = suggestions.isEmpty && statusText == nil && !showsHint && !showsUndo && !showsClipboard
+         refreshToolButtons()
+         let showsClipboard = showsClipboard
+         var paste = pasteControl.configuration
+@@ -472,13 +475,16 @@ final class KeyboardStripView: UIView {
+ 
+     private func refreshToolButtons() {
+         let visible = ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess)
++        // hex-mod: 空闲留白模式下工具按钮也隐藏。
++        let idleBlank = stripIdle && !ToolbarToolStore.shared.idleShowsToolbar
+         for (tool, button) in toolButtons {
+-            show(button, visible.contains(tool) && !toolsSuppressed)
++            show(button, visible.contains(tool) && !toolsSuppressed && !idleBlank)
+         }
+     }
+ 
+     private var visibleToolCount: Int {
+-        ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess).count
++        if stripIdle && !ToolbarToolStore.shared.idleShowsToolbar { return 0 }
++        return ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess).count
+     }
+ 
+     @objc private func handleNextKeyboard() {
+diff --git a/ios/HEXShared/FullKeyboard/ToolbarTools.swift b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+index 1846d24..596cf22 100644
+--- a/ios/HEXShared/FullKeyboard/ToolbarTools.swift
++++ b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+@@ -42,6 +42,8 @@ final class ToolbarToolStore {
+     private struct File: Codable {
+         var order: [String] = ToolbarTool.allCases.map(\.rawValue)
+         var enabled: [String] = ToolbarTool.allCases.map(\.rawValue)
++        // hex-mod: 空闲态（未输入）候选行显示工具栏还是留白，默认工具栏。
++        var idleShowsToolbar: Bool = true
+     }
+ 
+     private var file = File()
+@@ -70,6 +72,17 @@ final class ToolbarToolStore {
+         orderedTools.filter { isEnabled($0) && (!$0.needsFullAccess || hasFullAccess) }
+     }
+ 
++    var idleShowsToolbar: Bool {
++        loadIfNeeded()
++        return file.idleShowsToolbar
++    }
++
++    func setIdleShowsToolbar(_ value: Bool) {
++        loadIfNeeded()
++        file.idleShowsToolbar = value
++        save()
++    }
++
+     func setEnabled(_ tool: ToolbarTool, _ enabled: Bool) {
+         loadIfNeeded()
+         if enabled {
+@@ -189,7 +202,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+ 
+     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+         switch section {
+-        case 0: return tools.count
++        case 0: return tools.count + 1 // hex-mod: 末行是空闲显示设置
+         case 1: return 2
+         case 2: return 5
+         default: return 3
+@@ -250,6 +263,26 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+         if indexPath.section == 3 {
+             return foldCell(cell, row: indexPath.row)
+         }
++        // hex-mod: 空闲显示行（工具栏/留白）。
++        if indexPath.row == tools.count {
++            var idleContent = cell.defaultContentConfiguration()
++            idleContent.text = String(localized: "空闲时显示")
++            idleContent.secondaryText = String(localized: "未输入时候选行显示工具栏或留白")
++            cell.contentConfiguration = idleContent
++            cell.selectionStyle = .none
++            cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISegmentedControl }
++                .forEach { $0.removeFromSuperview() }
++            let segmented = UISegmentedControl(items: [String(localized: "工具栏"), String(localized: "留白")])
++            segmented.selectedSegmentIndex = ToolbarToolStore.shared.idleShowsToolbar ? 0 : 1
++            segmented.addTarget(self, action: #selector(idleModeChanged(_:)), for: .valueChanged)
++            segmented.translatesAutoresizingMaskIntoConstraints = false
++            cell.contentView.addSubview(segmented)
++            NSLayoutConstraint.activate([
++                segmented.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++                segmented.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++            ])
++            return cell
++        }
+         let tool = tools[indexPath.row]
+         var content = cell.defaultContentConfiguration()
+         content.text = tool.title
+@@ -279,7 +312,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+         stack.spacing = 12
+         stack.alignment = .center
+         stack.translatesAutoresizingMaskIntoConstraints = false
+-        cell.contentView.subviews.filter { $0 is UIStackView }.forEach { $0.removeFromSuperview() }
++        cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISegmentedControl }.forEach { $0.removeFromSuperview() }
+         cell.contentView.addSubview(stack)
+         NSLayoutConstraint.activate([
+             stack.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+@@ -455,6 +488,11 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+         onChange?()
+     }
+ 
++    @objc private func idleModeChanged(_ sender: UISegmentedControl) {
++        ToolbarToolStore.shared.setIdleShowsToolbar(sender.selectedSegmentIndex == 0)
++        onChange?()
++    }
++
+     @objc private func bilingualToggled(_ sender: UISwitch) {
+         BilingualSettingsStore.shared.setEnabled(sender.isOn)
+         onChange?()

@@ -11,13 +11,19 @@ import Translation
 final class BilingualSettingsStore {
     static let shared = BilingualSettingsStore()
 
-    nonisolated static let languages: [(code: String, name: String)] = [
-        ("en", "English"),
-        ("ja", "日本語"),
-        ("ko", "한국어"),
-        ("fr", "Français"),
-        ("de", "Deutsch"),
-        ("es", "Español"),
+    struct LanguageOption: Identifiable, Sendable {
+        let code: String
+        let name: String
+        var id: String { code }
+    }
+
+    nonisolated static let languages: [LanguageOption] = [
+        LanguageOption(code: "en", name: "English"),
+        LanguageOption(code: "ja", name: "日本語"),
+        LanguageOption(code: "ko", name: "한국어"),
+        LanguageOption(code: "fr", name: "Français"),
+        LanguageOption(code: "de", name: "Deutsch"),
+        LanguageOption(code: "es", name: "Español"),
     ]
 
     private struct File: Codable {

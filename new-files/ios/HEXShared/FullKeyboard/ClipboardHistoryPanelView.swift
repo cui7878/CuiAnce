@@ -6,6 +6,13 @@ import UIKit
 final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
     var onPick: ((String) -> Void)?
     var onClose: (() -> Void)?
+    // hex-mod: 跨设备——发一条到电脑、拉电脑剪贴板、发剪贴板图片（带进度）。
+    var onSendToPC: ((String) -> Void)?
+    var onFetchPCClipboard: ((@escaping @MainActor (String?) -> Void) -> Void)?
+    var onSendClipboardImage: ((@escaping @MainActor (Double) -> Void, @escaping @MainActor (Bool) -> Void) -> Void)?
+
+    private let statusLabel = UILabel()
+    private var pcClipboardText: String?
 
     private let table = UITableView(frame: .zero, style: .plain)
     private let emptyLabel = UILabel()
@@ -28,6 +35,24 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
         done.setTitle(String(localized: "完成"), for: .normal)
         done.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         done.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
+
+        // hex-mod: 跨设备入口行（电脑剪贴板 / 发剪贴板图片到电脑）。
+        let pcButton = UIButton(type: .system)
+        pcButton.setTitle(String(localized: "电脑剪贴板"), for: .normal)
+        pcButton.addTarget(self, action: #selector(fetchPCClipboard), for: .touchUpInside)
+        let imageButton = UIButton(type: .system)
+        imageButton.setTitle(String(localized: "发图片到电脑"), for: .normal)
+        imageButton.addTarget(self, action: #selector(sendClipboardImage), for: .touchUpInside)
+        let crossRow = UIStackView(arrangedSubviews: [pcButton, imageButton])
+        crossRow.axis = .horizontal
+        crossRow.spacing = 16
+        crossRow.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(crossRow)
+
+        statusLabel.font = .systemFont(ofSize: 12)
+        statusLabel.textColor = .secondaryLabel
+        statusLabel.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(statusLabel)
 
         let header = UIStackView(arrangedSubviews: [title, UIView(), clear, done])
         header.axis = .horizontal
@@ -57,7 +82,12 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
             header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             header.heightAnchor.constraint(equalToConstant: 32),
-            table.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
+            crossRow.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 2),
+            crossRow.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            statusLabel.topAnchor.constraint(equalTo: crossRow.bottomAnchor, constant: 2),
+            statusLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            statusLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            table.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
             table.leadingAnchor.constraint(equalTo: leadingAnchor),
             table.trailingAnchor.constraint(equalTo: trailingAnchor),
             table.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -86,14 +116,60 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
         reload()
     }
 
+    // hex-mod
+    @objc private func fetchPCClipboard() {
+        statusLabel.text = String(localized: "正在拉取电脑剪贴板…")
+        onFetchPCClipboard? { [weak self] text in
+            guard let self else { return }
+            if let text {
+                self.pcClipboardText = text
+                self.statusLabel.text = String(localized: "已拉取电脑剪贴板，点第一行上屏。")
+                self.table.isHidden = false
+                self.emptyLabel.isHidden = true
+                self.table.reloadData()
+            } else {
+                self.statusLabel.text = String(localized: "拉取失败：检查电脑端程序与令牌。")
+            }
+        }
+    }
+
+    @objc private func sendClipboardImage() {
+        statusLabel.text = String(localized: "正在发送图片…")
+        onSendClipboardImage?({ [weak self] fraction in
+            self?.statusLabel.text = String(localized: "发送中 \(Int(fraction * 100))%")
+        }, { [weak self] ok in
+            self?.statusLabel.text = ok
+                ? String(localized: "图片已发到电脑。")
+                : String(localized: "发送失败：剪贴板里可能没有图片，或电脑端未就绪。")
+        })
+    }
+
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        entries.count
+        entries.count + (pcClipboardText == nil ? 0 : 1)
+    }
+
+    func tableView(_ tableView: UITableView, trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath)
+        -> UISwipeActionsConfiguration? {
+        let row = indexPath.row - (pcClipboardText == nil ? 0 : 1)
+        guard entries.indices.contains(row) else { return nil }
+        let send = UIContextualAction(style: .normal, title: String(localized: "发电脑")) { [weak self] _, _, done in
+            if let self { self.onSendToPC?(self.entries[row].text) }
+            done(true)
+        }
+        send.backgroundColor = .systemBlue
+        return UISwipeActionsConfiguration(actions: [send])
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "entry", for: indexPath)
         var content = cell.defaultContentConfiguration()
-        content.text = entries[indexPath.row].text
+        // hex-mod: 第一行是刚拉取的电脑剪贴板。
+        if indexPath.row == 0, let pcClipboardText {
+            content.text = pcClipboardText
+            content.secondaryText = String(localized: "来自电脑剪贴板")
+        } else {
+            content.text = entries[indexPath.row - (pcClipboardText == nil ? 0 : 1)].text
+        }
         content.textProperties.numberOfLines = 2
         content.textProperties.font = .systemFont(ofSize: 14)
         cell.contentConfiguration = content
@@ -102,7 +178,11 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: false)
-        onPick?(entries[indexPath.row].text)
+        if indexPath.row == 0, let pcClipboardText {
+            onPick?(pcClipboardText)
+            return
+        }
+        onPick?(entries[indexPath.row - (pcClipboardText == nil ? 0 : 1)].text)
     }
 
     func tableView(
@@ -111,7 +191,9 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
         forRowAt indexPath: IndexPath
     ) {
         guard editingStyle == .delete else { return }
-        ClipboardHistoryStore.shared.remove(entries[indexPath.row])
+        let row = indexPath.row - (pcClipboardText == nil ? 0 : 1)
+        guard entries.indices.contains(row) else { return }
+        ClipboardHistoryStore.shared.remove(entries[row])
         reload()
     }
 }

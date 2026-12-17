@@ -8,6 +8,7 @@ enum ToolbarTool: String, CaseIterable {
     case clipboard
     case translate
     case calculator
+    case sendToPC
     case hideKeyboard
 
     var title: String {
@@ -15,6 +16,7 @@ enum ToolbarTool: String, CaseIterable {
         case .clipboard: return String(localized: "剪贴板历史")
         case .translate: return String(localized: "离线翻译")
         case .calculator: return String(localized: "计算器")
+        case .sendToPC: return String(localized: "发送到电脑")
         case .hideKeyboard: return String(localized: "收起键盘")
         }
     }
@@ -24,12 +26,13 @@ enum ToolbarTool: String, CaseIterable {
         case .clipboard: return "list.clipboard"
         case .translate: return "character.bubble"
         case .calculator: return "plus.forwardslash.minus"
+        case .sendToPC: return "desktopcomputer"
         case .hideKeyboard: return "keyboard.chevron.compact.down"
         }
     }
 
-    /// 剪贴板读取需要完全访问；其余工具不需要。
-    var needsFullAccess: Bool { self == .clipboard }
+    /// 剪贴板读取与联网发送需要完全访问；其余工具不需要。
+    var needsFullAccess: Bool { self == .clipboard || self == .sendToPC }
 }
 
 @MainActor
@@ -39,6 +42,8 @@ final class ToolbarToolStore {
     private struct File: Codable {
         var order: [String] = ToolbarTool.allCases.map(\.rawValue)
         var enabled: [String] = ToolbarTool.allCases.map(\.rawValue)
+        // hex-mod: 空闲态（未输入）候选行显示工具栏还是留白，默认工具栏。
+        var idleShowsToolbar: Bool = true
     }
 
     private var file = File()
@@ -65,6 +70,17 @@ final class ToolbarToolStore {
     /// 工具栏上实际显示的工具（已启用且满足权限条件）。
     func visibleTools(hasFullAccess: Bool) -> [ToolbarTool] {
         orderedTools.filter { isEnabled($0) && (!$0.needsFullAccess || hasFullAccess) }
+    }
+
+    var idleShowsToolbar: Bool {
+        loadIfNeeded()
+        return file.idleShowsToolbar
+    }
+
+    func setIdleShowsToolbar(_ value: Bool) {
+        loadIfNeeded()
+        file.idleShowsToolbar = value
+        save()
     }
 
     func setEnabled(_ tool: ToolbarTool, _ enabled: Bool) {
@@ -103,7 +119,7 @@ final class ToolbarToolStore {
 
 // hex-mod: 工具栏编辑面板。每行一个工具：开关决定显示与否，上下箭头排序。
 @MainActor
-final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
+final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
     var onChange: (() -> Void)?
     var onClose: (() -> Void)?
 
@@ -173,12 +189,100 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     @objc private func doneTapped() { onClose?() }
 
+    func numberOfSections(in tableView: UITableView) -> Int { 4 }
+
+    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+        switch section {
+        case 0: return String(localized: "工具按钮")
+        case 1: return String(localized: "双语候选")
+        case 2: return String(localized: "跨屏与跨设备传输")
+        default: return String(localized: "折叠与布局")
+        }
+    }
+
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        tools.count
+        switch section {
+        case 0: return tools.count + 1 // hex-mod: 末行是空闲显示设置
+        case 1: return 2
+        case 2: return 5
+        default: return 3
+        }
     }
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "tool", for: indexPath)
+        // hex-mod: 双语候选区——开关与目标语言。
+        if indexPath.section == 1 {
+            var content = cell.defaultContentConfiguration()
+            cell.selectionStyle = .none
+            cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISwitch || $0 is UIButton }
+                .forEach { $0.removeFromSuperview() }
+            if indexPath.row == 0 {
+                content.text = String(localized: "双语候选")
+                content.secondaryText = String(localized: "候选下显示译文，点译文上屏")
+                content.image = UIImage(systemName: "character.bubble")
+                cell.contentConfiguration = content
+                let toggle = UISwitch()
+                toggle.isOn = BilingualSettingsStore.shared.enabled
+                toggle.addTarget(self, action: #selector(bilingualToggled(_:)), for: .valueChanged)
+                toggle.translatesAutoresizingMaskIntoConstraints = false
+                cell.contentView.addSubview(toggle)
+                NSLayoutConstraint.activate([
+                    toggle.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                    toggle.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
+                ])
+            } else {
+                content.text = String(localized: "目标语言")
+                cell.contentConfiguration = content
+                let current = BilingualSettingsStore.shared.targetLanguage
+                let button = UIButton(type: .system)
+                button.setTitle(BilingualSettingsStore.languages.first { $0.code == current }?.name ?? current,
+                                for: .normal)
+                button.menu = UIMenu(children: BilingualSettingsStore.languages.map { language in
+                    UIAction(title: language.name, state: language.code == current ? .on : .off) { [weak self] _ in
+                        BilingualSettingsStore.shared.setTargetLanguage(language.code)
+                        self?.reload()
+                        self?.onChange?()
+                    }
+                })
+                button.showsMenuAsPrimaryAction = true
+                button.translatesAutoresizingMaskIntoConstraints = false
+                cell.contentView.addSubview(button)
+                NSLayoutConstraint.activate([
+                    button.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                    button.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
+                ])
+            }
+            return cell
+        }
+        // hex-mod: 跨屏区——模式、电脑地址、令牌、中继地址、自动同步开关。
+        if indexPath.section == 2 {
+            return crossDeviceCell(cell, row: indexPath.row)
+        }
+        // hex-mod: 折叠区——自动切换、布局锁定、宽度阈值。
+        if indexPath.section == 3 {
+            return foldCell(cell, row: indexPath.row)
+        }
+        // hex-mod: 空闲显示行（工具栏/留白）。
+        if indexPath.row == tools.count {
+            var idleContent = cell.defaultContentConfiguration()
+            idleContent.text = String(localized: "空闲时显示")
+            idleContent.secondaryText = String(localized: "未输入时候选行显示工具栏或留白")
+            cell.contentConfiguration = idleContent
+            cell.selectionStyle = .none
+            cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISegmentedControl }
+                .forEach { $0.removeFromSuperview() }
+            let segmented = UISegmentedControl(items: [String(localized: "工具栏"), String(localized: "留白")])
+            segmented.selectedSegmentIndex = ToolbarToolStore.shared.idleShowsToolbar ? 0 : 1
+            segmented.addTarget(self, action: #selector(idleModeChanged(_:)), for: .valueChanged)
+            segmented.translatesAutoresizingMaskIntoConstraints = false
+            cell.contentView.addSubview(segmented)
+            NSLayoutConstraint.activate([
+                segmented.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                segmented.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
+            ])
+            return cell
+        }
         let tool = tools[indexPath.row]
         var content = cell.defaultContentConfiguration()
         content.text = tool.title
@@ -208,13 +312,190 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         stack.spacing = 12
         stack.alignment = .center
         stack.translatesAutoresizingMaskIntoConstraints = false
-        cell.contentView.subviews.filter { $0 is UIStackView }.forEach { $0.removeFromSuperview() }
+        cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISegmentedControl }.forEach { $0.removeFromSuperview() }
         cell.contentView.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
             stack.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
         ])
         return cell
+    }
+
+    // hex-mod
+    private func crossDeviceCell(_ cell: UITableViewCell, row: Int) -> UITableViewCell {
+        var content = cell.defaultContentConfiguration()
+        cell.selectionStyle = .none
+        cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISwitch || $0 is UIButton || $0 is UITextField || $0 is UISegmentedControl }
+            .forEach { $0.removeFromSuperview() }
+        let store = CrossDeviceSettingsStore.shared
+        switch row {
+        case 0:
+            content.text = String(localized: "传输模式")
+            content.secondaryText = String(localized: "局域网直连零服务器；远程中继需手动开启")
+            cell.contentConfiguration = content
+            let segmented = UISegmentedControl(items: CrossDeviceSettingsStore.Mode.allCases.map(\.title))
+            segmented.selectedSegmentIndex = CrossDeviceSettingsStore.Mode.allCases.firstIndex(of: store.mode) ?? 0
+            segmented.addTarget(self, action: #selector(crossModeChanged(_:)), for: .valueChanged)
+            segmented.translatesAutoresizingMaskIntoConstraints = false
+            cell.contentView.addSubview(segmented)
+            NSLayoutConstraint.activate([
+                segmented.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                segmented.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
+            ])
+        case 1, 2, 3:
+            let titles = [String(localized: "电脑地址"), String(localized: "令牌"), String(localized: "中继地址")]
+            let values = [store.pcAddress, store.token, store.relayURL]
+            let placeholders = ["192.168.1.10", String(localized: "电脑端程序显示的令牌"), "https://sr.xolny.com/relay-…"]
+            content.text = titles[row - 1]
+            cell.contentConfiguration = content
+            let field = UITextField()
+            field.text = values[row - 1]
+            field.placeholder = placeholders[row - 1]
+            field.font = .systemFont(ofSize: 13)
+            field.textAlignment = .right
+            field.autocapitalizationType = .none
+            field.autocorrectionType = .no
+            field.tag = row
+            field.delegate = self
+            field.addTarget(self, action: #selector(crossFieldEnded(_:)), for: .editingDidEnd)
+            field.translatesAutoresizingMaskIntoConstraints = false
+            cell.contentView.addSubview(field)
+            NSLayoutConstraint.activate([
+                field.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                field.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
+                field.widthAnchor.constraint(equalToConstant: 170),
+            ])
+        default:
+            content.text = String(localized: "跨屏模式")
+            content.secondaryText = String(localized: "上屏文本自动同步到电脑")
+            content.image = UIImage(systemName: "desktopcomputer")
+            cell.contentConfiguration = content
+            let toggle = UISwitch()
+            toggle.isOn = store.autoSend
+            toggle.addTarget(self, action: #selector(crossAutoSendToggled(_:)), for: .valueChanged)
+            toggle.translatesAutoresizingMaskIntoConstraints = false
+            cell.contentView.addSubview(toggle)
+            NSLayoutConstraint.activate([
+                toggle.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                toggle.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
+            ])
+        }
+        return cell
+    }
+
+    @objc private func crossModeChanged(_ sender: UISegmentedControl) {
+        let modes = CrossDeviceSettingsStore.Mode.allCases
+        guard modes.indices.contains(sender.selectedSegmentIndex) else { return }
+        CrossDeviceSettingsStore.shared.setMode(modes[sender.selectedSegmentIndex])
+        onChange?()
+    }
+
+    @objc private func crossFieldEnded(_ sender: UITextField) {
+        let value = (sender.text ?? "").trimmingCharacters(in: .whitespaces)
+        switch sender.tag {
+        case 1: CrossDeviceSettingsStore.shared.setPCAddress(value)
+        case 2: CrossDeviceSettingsStore.shared.setToken(value)
+        default: CrossDeviceSettingsStore.shared.setRelayURL(value)
+        }
+        onChange?()
+    }
+
+    @objc private func crossAutoSendToggled(_ sender: UISwitch) {
+        CrossDeviceSettingsStore.shared.setAutoSend(sender.isOn)
+        onChange?()
+    }
+
+    func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        textField.resignFirstResponder()
+        return true
+    }
+
+    // hex-mod
+    private func foldCell(_ cell: UITableViewCell, row: Int) -> UITableViewCell {
+        var content = cell.defaultContentConfiguration()
+        cell.selectionStyle = .none
+        cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISwitch || $0 is UIButton || $0 is UISegmentedControl || $0 is UIStepper || $0 is UILabel }
+            .forEach { $0.removeFromSuperview() }
+        let store = FoldLayoutSettingsStore.shared
+        switch row {
+        case 0:
+            content.text = String(localized: "折叠自动切换")
+            content.secondaryText = String(localized: "折叠用九宫格，展开用全键盘")
+            cell.contentConfiguration = content
+            let toggle = UISwitch()
+            toggle.isOn = store.autoSwitch
+            toggle.addTarget(self, action: #selector(foldAutoToggled(_:)), for: .valueChanged)
+            toggle.translatesAutoresizingMaskIntoConstraints = false
+            cell.contentView.addSubview(toggle)
+            NSLayoutConstraint.activate([
+                toggle.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                toggle.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
+            ])
+        case 1:
+            content.text = String(localized: "布局锁定")
+            cell.contentConfiguration = content
+            let segmented = UISegmentedControl(items: FoldLayoutSettingsStore.Lock.allCases.map(\.title))
+            segmented.selectedSegmentIndex = FoldLayoutSettingsStore.Lock.allCases.firstIndex(of: store.lock) ?? 0
+            segmented.addTarget(self, action: #selector(foldLockChanged(_:)), for: .valueChanged)
+            segmented.translatesAutoresizingMaskIntoConstraints = false
+            cell.contentView.addSubview(segmented)
+            NSLayoutConstraint.activate([
+                segmented.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                segmented.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
+            ])
+        default:
+            content.text = String(localized: "折叠宽度阈值")
+            cell.contentConfiguration = content
+            let label = UILabel()
+            label.text = "\(Int(store.widthThreshold))pt"
+            label.font = .systemFont(ofSize: 13)
+            label.textColor = .secondaryLabel
+            let stepper = UIStepper()
+            stepper.minimumValue = 440
+            stepper.maximumValue = 680
+            stepper.stepValue = 20
+            stepper.value = Double(store.widthThreshold)
+            stepper.addTarget(self, action: #selector(foldThresholdChanged(_:)), for: .valueChanged)
+            let stack = UIStackView(arrangedSubviews: [label, stepper])
+            stack.axis = .horizontal
+            stack.spacing = 10
+            stack.alignment = .center
+            stack.translatesAutoresizingMaskIntoConstraints = false
+            cell.contentView.addSubview(stack)
+            NSLayoutConstraint.activate([
+                stack.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
+                stack.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
+            ])
+        }
+        return cell
+    }
+
+    @objc private func foldAutoToggled(_ sender: UISwitch) {
+        FoldLayoutSettingsStore.shared.setAutoSwitch(sender.isOn)
+        onChange?()
+    }
+
+    @objc private func foldLockChanged(_ sender: UISegmentedControl) {
+        let locks = FoldLayoutSettingsStore.Lock.allCases
+        guard locks.indices.contains(sender.selectedSegmentIndex) else { return }
+        FoldLayoutSettingsStore.shared.setLock(locks[sender.selectedSegmentIndex])
+        onChange?()
+    }
+
+    @objc private func foldThresholdChanged(_ sender: UIStepper) {
+        FoldLayoutSettingsStore.shared.setWidthThreshold(CGFloat(sender.value))
+        reload()
+        onChange?()
+    }
+
+    @objc private func idleModeChanged(_ sender: UISegmentedControl) {
+        ToolbarToolStore.shared.setIdleShowsToolbar(sender.selectedSegmentIndex == 0)
+        onChange?()
+    }
+
+    @objc private func bilingualToggled(_ sender: UISwitch) {
+        BilingualSettingsStore.shared.setEnabled(sender.isOn)
+        onChange?()
     }
 
     @objc private func toggled(_ sender: UISwitch) {
