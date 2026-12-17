@@ -1,0 +1,69 @@
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+index 81433c4..d40f0f2 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+@@ -269,6 +269,8 @@ final class FullKeyboardEngine {
+     var onEdit: (() -> Void)?
+     /// Called when an accent cell ticks, for selection haptics.
+     var onSelectionStep: (() -> Void)?
++    /// hex-mod: 触控板光标每移动一个字符调用一次，给逐格震动反馈。
++    var onCursorStep: (() -> Void)?
+     /// Called just before the return key types its line break, so a send can be noticed.
+     var onReturn: (() -> Void)?
+     /// Called when the emoji key is let go.
+@@ -801,8 +803,10 @@ final class FullKeyboardEngine {
+     }
+ 
+     /// The trackpad moved the cursor `offset` UTF-16 units: what the keys knew of the text
+-    /// by the old cursor no longer holds. No haptic per character, as on Apple's.
++    /// by the old cursor no longer holds.
++    /// hex-mod: 光标每移动一格触发一次震动（上游原为无震动）。
+     func trackpadMovedCursor(by offset: Int) {
++        for _ in 0..<abs(offset) { onCursorStep?() }
+         commitKeyboardComposition() // hex-pinyin
+         guard pinyinGestureIsCurrent() else { return } // hex-pinyin
+         forgetTypingContext()
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index fb365ce..c4955d6 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -120,6 +120,8 @@ final class FullKeyboardView: UIView {
+         }
+     }
+     private let selectionHaptics = UISelectionFeedbackGenerator()
++    // hex-mod: 光标逐格移动的中等强度震动（比选区 tick 明显）。
++    private let cursorHaptics = UIImpactFeedbackGenerator(style: .medium)
+     let clipboard = KeyboardClipboardTracker()
+     /// What the strip's Paste chip offers now.
+     var stripOffer: KeyboardClipboardOffer?
+@@ -306,6 +308,7 @@ final class FullKeyboardView: UIView {
+         plane.onKeyDown = { [weak self] _ in self?.keyFeedback() }
+         plane.onAccentMenuOpened = { [weak self] in self?.selectionFeedback() }
+         engine.onSelectionStep = { [weak self] in self?.selectionFeedback() }
++        engine.onCursorStep = { [weak self] in self?.cursorStepFeedback() } // hex-mod
+         engine.onChange = { [weak self] in self?.engineChanged() }
+         engine.onPinyinPunctuationDocumentChange = { [weak self] in // hex-pinyin
+             guard let self else { return }
+@@ -831,6 +834,7 @@ final class FullKeyboardView: UIView {
+         if allowsHaptics() {
+             keyTicks.prepare()
+             selectionHaptics.prepare()
++            cursorHaptics.prepare() // hex-mod
+         }
+     }
+ 
+@@ -1301,6 +1305,14 @@ final class FullKeyboardView: UIView {
+         }
+     }
+ 
++    // hex-mod: 触控板光标每移动一格一次中等强度震动。
++    func cursorStepFeedback() {
++        if allowsHaptics() {
++            cursorHaptics.impactOccurred(intensity: 1)
++            cursorHaptics.prepare()
++        }
++    }
++
+     /// A tap or still hold on the Hex key, or a hold on the bar where no word is (`from`).
+     func hexKeyHeld(from source: String = "hex_key") {
+         engine.flushCustomKeyMark() // hex-pinyin

@@ -1,0 +1,658 @@
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+index 8f6ec31..62d787e 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -100,8 +100,9 @@ final class KeyboardStripView: UIView {
+     var onHoldSuggestion: ((KeyboardSuggestion) -> Void)?
+     var onUndoDictation: (() -> Void)?
+     var onPaste: (() -> Void)?
+-    // hex-mod: 工具栏剪贴板历史按钮。
+-    var onClipboardHistory: (() -> Void)?
++    // hex-mod: 工具栏按钮（剪贴板/翻译/计算器/收起键盘）与长按编辑入口。
++    var onToolAction: ((ToolbarTool) -> Void)?
++    var onEditTools: (() -> Void)?
+     var onNextKeyboard: (() -> Void)?
+     /// Code from Messages' touches where it opens iOS's keyboard list (`.code(opensList: true)`).
+     var onKeyboardListTouch: ((UIButton, UIEvent) -> Void)?
+@@ -149,9 +150,10 @@ final class KeyboardStripView: UIView {
+     /// (`KeyboardClipboardTracker`).
+     private let pasteControl = StripChip()
+     private let nextKeyboardChip = UIButton(type: .custom)
+-    // hex-mod
+-    private let clipboardHistoryButton = UIButton(type: .custom)
+-    private var showsClipboardHistory = false
++    // hex-mod: 可定制工具栏按钮（ToolbarToolStore 决定顺序与显隐）。
++    private var toolButtons: [ToolbarTool: UIButton] = [:]
++    private var toolsFullAccess = false
++    private var toolsSuppressed = true
+     /// Between slots 0 and 1, slots 1 and 2, and beside the Hex key.
+     private let dividers: [CALayer] = [CALayer(), CALayer(), CALayer()]
+ 
+@@ -205,18 +207,27 @@ final class KeyboardStripView: UIView {
+         addSubview(pasteControl)
+         addSubview(undoChip)
+ 
+-        // hex-mod: 剪贴板历史入口，工具栏左端常驻（拼音组字/提示态隐藏）。
+-        var history = UIButton.Configuration.plain()
+-        history.image = UIImage(
+-            systemName: "list.clipboard",
+-            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+-        )
+-        history.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6)
+-        clipboardHistoryButton.configuration = history
+-        clipboardHistoryButton.accessibilityLabel = String(localized: "剪贴板历史")
+-        clipboardHistoryButton.isHidden = true
+-        clipboardHistoryButton.addTarget(self, action: #selector(handleClipboardHistory), for: .touchUpInside)
+-        addSubview(clipboardHistoryButton)
++        // hex-mod: 工具栏按钮左端常驻（拼音组字/提示态隐藏），长按进编辑模式。
++        for (index, tool) in ToolbarTool.allCases.enumerated() {
++            var config = UIButton.Configuration.plain()
++            config.image = UIImage(
++                systemName: tool.symbolName,
++                withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
++            )
++            config.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6)
++            let button = UIButton(type: .custom)
++            button.configuration = config
++            button.accessibilityLabel = tool.title
++            button.isHidden = true
++            button.tag = index
++            button.addTarget(self, action: #selector(handleToolButton(_:)), for: .touchUpInside)
++            button.addGestureRecognizer(UILongPressGestureRecognizer(
++                target: self, action: #selector(handleToolLongPress(_:))))
++            toolButtons[tool] = button
++            addSubview(button)
++        }
++        addGestureRecognizer(UILongPressGestureRecognizer(
++            target: self, action: #selector(handleToolLongPress(_:))))
+ 
+         var next = UIButton.Configuration.plain()
+         next.image = UIImage(
+@@ -279,7 +290,7 @@ final class KeyboardStripView: UIView {
+             || statusText != self.statusText || clipboard != self.clipboard
+             || fullAccessHint != showsFullAccessHint || notice != self.notice
+             || candidates != pinyinCandidates || pinyinPanelExpanded != self.pinyinPanelExpanded // hex-pinyin
+-            || clipboardHistory != showsClipboardHistory // hex-mod
++            || clipboardHistory != toolsFullAccess // hex-mod
+         guard changed else { return }
+         currentSuggestions = suggestions
+         self.showsUndo = showsUndo
+@@ -287,7 +298,7 @@ final class KeyboardStripView: UIView {
+         self.clipboard = clipboard
+         showsFullAccessHint = fullAccessHint
+         self.notice = notice
+-        showsClipboardHistory = clipboardHistory // hex-mod
++        toolsFullAccess = clipboardHistory // hex-mod
+         // hex-pinyin: the composing strip takes priority even if its candidate list is empty.
+         let wasComposing = pinyinCandidates != nil
+         pinyinCandidates = candidates
+@@ -300,7 +311,8 @@ final class KeyboardStripView: UIView {
+             candidateScroll.update(candidates, palette: palette)
+             pinyinPanelToggle.isHidden = !candidates.hasMoreItems // hex-pinyin
+             pinyinPanelToggle.update(expanded: pinyinPanelExpanded, palette: palette)
+-            let inactive = [statusLabel, undoChip, pasteControl, nextKeyboardChip, fullAccessHintView, noticeView, clipboardHistoryButton] // hex-mod
++            toolsSuppressed = true // hex-mod
++            let inactive = [statusLabel, undoChip, pasteControl, nextKeyboardChip, fullAccessHintView, noticeView] + Array(toolButtons.values) // hex-mod
+             for view in inactive.compactMap({ $0 }) {
+                 view.layer.removeAllAnimations()
+                 view.isHidden = true
+@@ -324,8 +336,9 @@ final class KeyboardStripView: UIView {
+         if let noticeView { show(noticeView, notice != nil && !fullAccessHint) }
+         let showsHint = fullAccessHint || notice != nil
+         show(undoChip, showsUndo && !showsHint)
+-        // hex-mod: 提示/通知占条时历史按钮让位。
+-        show(clipboardHistoryButton, showsClipboardHistory && !showsHint)
++        // hex-mod: 提示/通知占条时工具按钮让位。
++        toolsSuppressed = showsHint
++        refreshToolButtons()
+         let showsClipboard = showsClipboard
+         var paste = pasteControl.configuration
+         let pasteTitle = clipboard == .dictation ? String(localized: "Paste dictation") : String(localized: "Paste")
+@@ -429,8 +442,31 @@ final class KeyboardStripView: UIView {
+     }
+ 
+     // hex-mod
+-    @objc private func handleClipboardHistory() {
+-        onClipboardHistory?()
++    @objc private func handleToolButton(_ sender: UIButton) {
++        guard ToolbarTool.allCases.indices.contains(sender.tag) else { return }
++        onToolAction?(ToolbarTool.allCases[sender.tag])
++    }
++
++    @objc private func handleToolLongPress(_ recognizer: UILongPressGestureRecognizer) {
++        guard recognizer.state == .began else { return }
++        onEditTools?()
++    }
++
++    /// 工具配置变化后刷新按钮显隐与布局（编辑面板回调）。
++    func refreshTools() {
++        refreshToolButtons()
++        setNeedsLayout()
++    }
++
++    private func refreshToolButtons() {
++        let visible = ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess)
++        for (tool, button) in toolButtons {
++            show(button, visible.contains(tool) && !toolsSuppressed)
++        }
++    }
++
++    private var visibleToolCount: Int {
++        ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess).count
+     }
+ 
+     @objc private func handleNextKeyboard() {
+@@ -476,9 +512,11 @@ final class KeyboardStripView: UIView {
+         }
+         statusLabel.textColor = palette.textMuted
+         // hex-mod
+-        var history = clipboardHistoryButton.configuration
+-        history?.baseForegroundColor = palette.stripText
+-        clipboardHistoryButton.configuration = history
++        for button in toolButtons.values {
++            var config = button.configuration
++            config?.baseForegroundColor = palette.stripText
++            button.configuration = config
++        }
+         var paste = pasteControl.configuration
+         paste?.baseForegroundColor = palette.stripText
+         pasteControl.configuration = paste
+@@ -554,9 +592,13 @@ final class KeyboardStripView: UIView {
+             button.inSystemPlatter = inSystemPlatter
+             button.frame = slots[idx]
+         }
+-        // hex-mod: 历史按钮占左端 40pt，建议槽整体右移并等比收窄。
+-        if showsClipboardHistory, pinyinCandidates == nil, !clipboardHistoryButton.isHidden {
+-            place(clipboardHistoryButton, CGRect(x: 2, y: chipY, width: 38, height: chipH))
++        // hex-mod: 工具按钮占左端（每个 40pt），建议槽整体右移并等比收窄。
++        if pinyinCandidates == nil {
++            let visible = ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess)
++            for (index, tool) in visible.enumerated() {
++                guard let button = toolButtons[tool], !button.isHidden else { continue }
++                place(button, CGRect(x: 2 + CGFloat(index) * 40, y: chipY, width: 38, height: chipH))
++            }
+         }
+         updateDividers(animated: false)
+     }
+@@ -583,9 +625,9 @@ final class KeyboardStripView: UIView {
+             let slotW = bounds.width / 3
+             base = (0..<3).map { CGRect(x: CGFloat($0) * slotW, y: 0, width: slotW, height: bounds.height) }
+         }
+-        // hex-mod: 历史按钮可见时给左端留 40pt。
+-        guard showsClipboardHistory, pinyinCandidates == nil, bounds.width > 120 else { return base }
+-        let inset: CGFloat = 40
++        // hex-mod: 工具按钮可见时给左端留位（每个 40pt）。
++        guard pinyinCandidates == nil, bounds.width > 120, visibleToolCount > 0 else { return base }
++        let inset: CGFloat = CGFloat(visibleToolCount) * 40
+         let scale = (bounds.width - inset) / bounds.width
+         return base.map {
+             CGRect(x: inset + $0.minX * scale, y: $0.minY, width: $0.width * scale, height: $0.height)
+diff --git a/ios/HEXShared/FullKeyboard/ToolbarTools.swift b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+new file mode 100644
+index 0000000..098f81c
+--- /dev/null
++++ b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+@@ -0,0 +1,236 @@
++import UIKit
++
++// hex-mod: 可定制工具栏。工具按钮（剪贴板/翻译/计算器/收起键盘）的顺序与
++// 启用状态存键盘扩展自己的容器（Library/ToolbarTools.json），不依赖 App Group。
++// 长按工具栏进入编辑面板：开关增删、上下箭头排序，改动即时生效并落盘。
++@MainActor
++enum ToolbarTool: String, CaseIterable {
++    case clipboard
++    case translate
++    case calculator
++    case hideKeyboard
++
++    var title: String {
++        switch self {
++        case .clipboard: return String(localized: "剪贴板历史")
++        case .translate: return String(localized: "离线翻译")
++        case .calculator: return String(localized: "计算器")
++        case .hideKeyboard: return String(localized: "收起键盘")
++        }
++    }
++
++    var symbolName: String {
++        switch self {
++        case .clipboard: return "list.clipboard"
++        case .translate: return "character.bubble"
++        case .calculator: return "plus.forwardslash.minus"
++        case .hideKeyboard: return "keyboard.chevron.compact.down"
++        }
++    }
++
++    /// 剪贴板读取需要完全访问；其余工具不需要。
++    var needsFullAccess: Bool { self == .clipboard }
++}
++
++@MainActor
++final class ToolbarToolStore {
++    static let shared = ToolbarToolStore()
++
++    private struct File: Codable {
++        var order: [String] = ToolbarTool.allCases.map(\.rawValue)
++        var enabled: [String] = ToolbarTool.allCases.map(\.rawValue)
++    }
++
++    private var file = File()
++    private var loaded = false
++
++    private var fileURL: URL? {
++        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("ToolbarTools.json")
++    }
++
++    /// 按保存顺序排列的全部工具（新工具自动补到末尾）。
++    var orderedTools: [ToolbarTool] {
++        loadIfNeeded()
++        var tools = file.order.compactMap(ToolbarTool.init(rawValue:))
++        for tool in ToolbarTool.allCases where !tools.contains(tool) { tools.append(tool) }
++        return tools
++    }
++
++    func isEnabled(_ tool: ToolbarTool) -> Bool {
++        loadIfNeeded()
++        return file.enabled.contains(tool.rawValue)
++    }
++
++    /// 工具栏上实际显示的工具（已启用且满足权限条件）。
++    func visibleTools(hasFullAccess: Bool) -> [ToolbarTool] {
++        orderedTools.filter { isEnabled($0) && (!$0.needsFullAccess || hasFullAccess) }
++    }
++
++    func setEnabled(_ tool: ToolbarTool, _ enabled: Bool) {
++        loadIfNeeded()
++        if enabled {
++            if !file.enabled.contains(tool.rawValue) { file.enabled.append(tool.rawValue) }
++        } else {
++            file.enabled.removeAll { $0 == tool.rawValue }
++        }
++        save()
++    }
++
++    func move(_ tool: ToolbarTool, by delta: Int) {
++        var tools = orderedTools
++        guard let index = tools.firstIndex(of: tool) else { return }
++        let target = index + delta
++        guard tools.indices.contains(target) else { return }
++        tools.swapAt(index, target)
++        file.order = tools.map(\.rawValue)
++        save()
++    }
++
++    private func loadIfNeeded() {
++        guard !loaded else { return }
++        loaded = true
++        guard let url = fileURL, let data = try? Data(contentsOf: url),
++              let decoded = try? JSONDecoder().decode(File.self, from: data) else { return }
++        file = decoded
++    }
++
++    private func save() {
++        guard let url = fileURL, let data = try? JSONEncoder().encode(file) else { return }
++        try? data.write(to: url, options: .atomic)
++    }
++}
++
++// hex-mod: 工具栏编辑面板。每行一个工具：开关决定显示与否，上下箭头排序。
++@MainActor
++final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDelegate {
++    var onChange: (() -> Void)?
++    var onClose: (() -> Void)?
++
++    private let table = UITableView(frame: .zero, style: .plain)
++    private var tools: [ToolbarTool] = []
++
++    override init(frame: CGRect) {
++        super.init(frame: frame)
++        backgroundColor = .systemBackground
++
++        let title = UILabel()
++        title.text = String(localized: "工具栏定制")
++        title.font = .systemFont(ofSize: 15, weight: .semibold)
++        title.textColor = .label
++
++        let done = UIButton(type: .system)
++        done.setTitle(String(localized: "完成"), for: .normal)
++        done.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
++        done.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
++
++        let header = UIStackView(arrangedSubviews: [title, UIView(), done])
++        header.axis = .horizontal
++        header.spacing = 16
++        header.alignment = .center
++        header.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(header)
++
++        let hint = UILabel()
++        hint.text = String(localized: "开关决定按钮是否显示，箭头调整顺序。长按工具栏可再次打开这里。")
++        hint.font = .systemFont(ofSize: 12)
++        hint.textColor = .secondaryLabel
++        hint.numberOfLines = 0
++        hint.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(hint)
++
++        table.dataSource = self
++        table.delegate = self
++        table.rowHeight = 52
++        table.separatorInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
++        table.register(UITableViewCell.self, forCellReuseIdentifier: "tool")
++        table.translatesAutoresizingMaskIntoConstraints = false
++        addSubview(table)
++
++        NSLayoutConstraint.activate([
++            header.topAnchor.constraint(equalTo: topAnchor, constant: 8),
++            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
++            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
++            header.heightAnchor.constraint(equalToConstant: 32),
++            hint.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 2),
++            hint.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
++            hint.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
++            table.topAnchor.constraint(equalTo: hint.bottomAnchor, constant: 4),
++            table.leadingAnchor.constraint(equalTo: leadingAnchor),
++            table.trailingAnchor.constraint(equalTo: trailingAnchor),
++            table.bottomAnchor.constraint(equalTo: bottomAnchor),
++        ])
++        reload()
++    }
++
++    @available(*, unavailable)
++    required init?(coder: NSCoder) { fatalError() }
++
++    func reload() {
++        tools = ToolbarToolStore.shared.orderedTools
++        table.reloadData()
++    }
++
++    @objc private func doneTapped() { onClose?() }
++
++    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
++        tools.count
++    }
++
++    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
++        let cell = tableView.dequeueReusableCell(withIdentifier: "tool", for: indexPath)
++        let tool = tools[indexPath.row]
++        var content = cell.defaultContentConfiguration()
++        content.text = tool.title
++        content.image = UIImage(systemName: tool.symbolName)
++        cell.contentConfiguration = content
++        cell.selectionStyle = .none
++
++        let up = UIButton(type: .system)
++        up.setImage(UIImage(systemName: "chevron.up"), for: .normal)
++        up.tag = indexPath.row
++        up.isEnabled = indexPath.row > 0
++        up.addTarget(self, action: #selector(moveUp(_:)), for: .touchUpInside)
++
++        let down = UIButton(type: .system)
++        down.setImage(UIImage(systemName: "chevron.down"), for: .normal)
++        down.tag = indexPath.row
++        down.isEnabled = indexPath.row < tools.count - 1
++        down.addTarget(self, action: #selector(moveDown(_:)), for: .touchUpInside)
++
++        let toggle = UISwitch()
++        toggle.isOn = ToolbarToolStore.shared.isEnabled(tool)
++        toggle.tag = indexPath.row
++        toggle.addTarget(self, action: #selector(toggled(_:)), for: .valueChanged)
++
++        let stack = UIStackView(arrangedSubviews: [up, down, toggle])
++        stack.axis = .horizontal
++        stack.spacing = 12
++        stack.alignment = .center
++        stack.translatesAutoresizingMaskIntoConstraints = false
++        cell.contentView.subviews.filter { $0 is UIStackView }.forEach { $0.removeFromSuperview() }
++        cell.contentView.addSubview(stack)
++        NSLayoutConstraint.activate([
++            stack.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++            stack.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++        ])
++        return cell
++    }
++
++    @objc private func toggled(_ sender: UISwitch) {
++        ToolbarToolStore.shared.setEnabled(tools[sender.tag], sender.isOn)
++        onChange?()
++    }
++
++    @objc private func moveUp(_ sender: UIButton) {
++        ToolbarToolStore.shared.move(tools[sender.tag], by: -1)
++        reload()
++        onChange?()
++    }
++
++    @objc private func moveDown(_ sender: UIButton) {
++        ToolbarToolStore.shared.move(tools[sender.tag], by: 1)
++        reload()
++        onChange?()
++    }
++}
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index c4955d6..f7364aa 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -157,6 +157,13 @@ final class FullKeyboardView: UIView {
+     }
+     // hex-mod: 剪贴板历史面板。
+     var clipboardHistoryPanel: ClipboardHistoryPanelView?
++    // hex-mod: 工具栏编辑/计算器/翻译面板。
++    var toolbarEditPanel: ToolbarEditPanelView?
++    var calculatorPanel: CalculatorPanelView?
++    var translatePanel: TranslatePanelView?
++    // hex-mod: 当前输入框算式候选（显示文本与算式原文），点选时整段替换。
++    private var calcSuggestion: KeyboardSuggestion?
++    private var calcExpression: String?
+     var emojiSearchField: EmojiSearchField?
+     var emojiResults: EmojiRowView?
+     var emojiResultEntries: [Int] = []
+@@ -217,7 +224,10 @@ final class FullKeyboardView: UIView {
+             _ = self.engine.togglePinyinCandidatePanel(revision: revision)
+         }
+         stripView.onSelectSuggestion = { [weak self] suggestion in
+-            guard let self, !self.engine.consumeCustomKeyMarkBeforeAction(), !self.engine.isPinyinMode else { return } // hex-pinyin
++            guard let self, !self.engine.consumeCustomKeyMarkBeforeAction() else { return } // hex-pinyin
++            // hex-mod: 算式候选优先处理（拼音模式下普通候选被禁，算式候选除外）。
++            if self.acceptCalcSuggestion(suggestion) { return }
++            guard !self.engine.isPinyinMode else { return } // hex-pinyin
+             self.keyFeedback()
+             if suggestion.kind == .emoji {
+                 if self.acceptEmojiShortcode(suggestion) { return }
+@@ -231,8 +241,9 @@ final class FullKeyboardView: UIView {
+         }
+         stripView.onUndoDictation = { [weak self] in self?.undoDictation() }
+         stripView.onPaste = { [weak self] in self?.pasteFromClipboard() }
+-        // hex-mod
+-        stripView.onClipboardHistory = { [weak self] in self?.toggleClipboardHistoryPanel() }
++        // hex-mod: 工具栏按钮与长按编辑。
++        stripView.onToolAction = { [weak self] tool in self?.toolAction(tool) }
++        stripView.onEditTools = { [weak self] in self?.openToolbarEditPanel() }
+         stripView.onOpenHexFromHint = { [weak self] in // hex-pinyin
+             guard let self, !self.engine.consumeCustomKeyMarkBeforeAction() else { return } // hex-pinyin
+             self.openSetupFromHint() // hex-pinyin
+@@ -822,7 +833,7 @@ final class FullKeyboardView: UIView {
+     func prepareForField() {
+         stripView.appearing = true
+         closeEmojiPanel()
+-        closeClipboardHistoryPanel() // hex-mod
++        closeAllToolPanels() // hex-mod
+         refreshLanguageSignals()
+         syncSettings()
+         plane.cancelAllTouches()
+@@ -918,6 +929,9 @@ final class FullKeyboardView: UIView {
+         stripView.frame = layout.stripFrame.offsetBy(dx: 0, dy: lift)
+         // hex-mod: 面板跟随布局。
+         clipboardHistoryPanel?.frame = clipboardHistoryPanelFrame
++        toolbarEditPanel?.frame = clipboardHistoryPanelFrame // hex-mod
++        calculatorPanel?.frame = clipboardHistoryPanelFrame // hex-mod
++        translatePanel?.frame = clipboardHistoryPanelFrame // hex-mod
+         stripView.pinyinCandidateRowHeight = layout.pinyinCandidateStripFrame.height // hex-pinyin
+         selectionStrip.frame = stripView.frame
+         stripView.slotFrames = layout.stripSlotFrames.map { $0.offsetBy(dx: -layout.stripFrame.minX, dy: -layout.stripFrame.minY) }
+@@ -1086,6 +1100,20 @@ final class FullKeyboardView: UIView {
+         if hidesWordSuggestions {
+             suggestions = suggestions.filter { $0.kind == .revert }
+         }
++        // hex-mod: 输入框算式候选。光标前文本末尾构成合法算式时，候选栏中位
++        // 显示「算式=结果」，点选整段替换为「算式=结果」；组字中不出现。
++        calcSuggestion = nil
++        calcExpression = nil
++        if engine.pinyin.candidates == nil, (engine.target.selectedText ?? "").isEmpty,
++           let before = engine.target.documentContextBeforeInput,
++           let calc = CalculatorEngine.trailingExpression(in: before) {
++            let display = "\(calc.expression)=\(calc.result)"
++            let suggestion = KeyboardSuggestion(
++                displayText: display, replacement: display, kind: .primary(autoReplace: false))
++            calcSuggestion = suggestion
++            calcExpression = calc.expression
++            suggestions = [suggestion] + suggestions.filter { $0.kind == .keepLiteral }
++        }
+         // hex-pinyin: keep the real candidate strip visible while the panel is open.
+         stripView.update(
+             suggestions: suggestions,
+@@ -1140,6 +1168,144 @@ final class FullKeyboardView: UIView {
+         plane.isHidden = false
+     }
+ 
++    // hex-mod: 工具栏动作分发。
++    func toolAction(_ tool: ToolbarTool) {
++        switch tool {
++        case .clipboard:
++            toggleClipboardHistoryPanel()
++        case .translate:
++            if translatePanel != nil { closeTranslatePanel() } else { openTranslatePanel() }
++        case .calculator:
++            if calculatorPanel != nil { closeCalculatorPanel() } else { openCalculatorPanel() }
++        case .hideKeyboard:
++            hostController?.dismissKeyboard()
++        }
++    }
++
++    func closeAllToolPanels() {
++        closeClipboardHistoryPanel()
++        closeToolbarEditPanel()
++        closeCalculatorPanel()
++        closeTranslatePanel()
++    }
++
++    private func insertFromPanel(_ text: String) {
++        keyFeedback()
++        engine.commitKeyboardComposition()
++        engine.forgetTextAroundKeys()
++        engine.target.insertText(text)
++        engine.textDidChange()
++        refreshStrip()
++    }
++
++    func openToolbarEditPanel() {
++        guard !showsRecording, emojiPanel == nil else { return }
++        keyFeedback()
++        closeAllToolPanels()
++        let panel = ToolbarEditPanelView()
++        panel.onChange = { [weak self] in self?.stripView.refreshTools() }
++        panel.onClose = { [weak self] in self?.closeToolbarEditPanel() }
++        panel.frame = clipboardHistoryPanelFrame
++        addSubview(panel)
++        toolbarEditPanel = panel
++        plane.isHidden = true
++    }
++
++    func closeToolbarEditPanel() {
++        guard let panel = toolbarEditPanel else { return }
++        panel.removeFromSuperview()
++        toolbarEditPanel = nil
++        plane.isHidden = false
++    }
++
++    func openCalculatorPanel() {
++        guard !showsRecording, emojiPanel == nil else { return }
++        keyFeedback()
++        closeAllToolPanels()
++        let panel = CalculatorPanelView()
++        panel.onInsert = { [weak self] result in
++            guard let self else { return }
++            self.closeCalculatorPanel()
++            self.insertFromPanel(result)
++        }
++        panel.onClose = { [weak self] in self?.closeCalculatorPanel() }
++        panel.frame = clipboardHistoryPanelFrame
++        addSubview(panel)
++        calculatorPanel = panel
++        plane.isHidden = true
++    }
++
++    func closeCalculatorPanel() {
++        guard let panel = calculatorPanel else { return }
++        panel.removeFromSuperview()
++        calculatorPanel = nil
++        plane.isHidden = false
++    }
++
++    func openTranslatePanel() {
++        guard !showsRecording, emojiPanel == nil else { return }
++        keyFeedback()
++        closeAllToolPanels()
++        let panel = TranslatePanelView()
++        panel.onInsert = { [weak self] text in
++            guard let self else { return }
++            self.closeTranslatePanel()
++            self.insertFromPanel(text)
++        }
++        panel.onReplace = { [weak self] text in
++            // 选中文本时 insertText 直接替换选区。
++            guard let self else { return }
++            self.closeTranslatePanel()
++            self.insertFromPanel(text)
++        }
++        panel.onClose = { [weak self] in self?.closeTranslatePanel() }
++        panel.frame = clipboardHistoryPanelFrame
++        addSubview(panel)
++        translatePanel = panel
++        plane.isHidden = true
++        let (source, kind) = translateSource()
++        panel.start(source: source, kind: kind)
++    }
++
++    func closeTranslatePanel() {
++        guard let panel = translatePanel else { return }
++        panel.cancel()
++        panel.removeFromSuperview()
++        translatePanel = nil
++        plane.isHidden = false
++    }
++
++    /// 翻译原文：选中文本 > 剪贴板（完全访问）> 光标前最后一句。
++    private func translateSource() -> (String, TranslatePanelView.SourceKind) {
++        if let selected = engine.target.selectedText,
++           !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++            return (selected, .selection)
++        }
++        if model.hasFullAccess, let clip = KeyboardClipboardTracker.read(.general),
++           !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
++            return (clip, .clipboard)
++        }
++        let before = engine.target.documentContextBeforeInput ?? ""
++        let sentence = before.split(whereSeparator: { ".。!！?？\n".contains($0) }).last.map(String.init) ?? before
++        return (sentence.trimmingCharacters(in: .whitespacesAndNewlines), .context)
++    }
++
++    /// 算式候选点选：删掉输入框里的算式，插入「算式=结果」。
++    func acceptCalcSuggestion(_ suggestion: KeyboardSuggestion) -> Bool {
++        guard let calcSuggestion, suggestion == calcSuggestion, let expr = calcExpression,
++              let before = engine.target.documentContextBeforeInput,
++              CalculatorEngine.trailingExpression(in: before)?.expression == expr
++        else { return false }
++        keyFeedback()
++        engine.commitKeyboardComposition()
++        engine.forgetTextAroundKeys()
++        for _ in 0..<expr.utf16.count { engine.target.deleteBackward() }
++        engine.target.insertText(suggestion.replacement)
++        engine.textDidChange()
++        refreshStrip()
++        return true
++    }
++
+     private var clipboardHistoryPanelFrame: CGRect {
+         CGRect(
+             x: 0,
