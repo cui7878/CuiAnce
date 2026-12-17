@@ -1,0 +1,30 @@
+--- a/ios/HEXKeyboard/Pinyin/RimePinyinEngine.swift
++++ b/ios/HEXKeyboard/Pinyin/RimePinyinEngine.swift
+@@
+     private static func openBundledSession(permanentFailure: inout Bool) -> OpaquePointer? {
+         guard let shared = bundledShared else {
+             permanentFailure = true
+             return nil
+         }
+         let files = FileManager.default
+-        let user = files.containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup)?
++        // hex-mod: App Group 容器不可用时（全能签企业签名），用户词库改存键盘扩展
++        // 自己的 Library/Rime，保证常用词学习仍能持久化；词库本体本就内嵌在
++        // appex 的 shared/ 目录，不依赖共享容器。
++        let groupUser = files.containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup)?
+             .appendingPathComponent("Library/Rime", isDirectory: true)
++        let localUser = files.urls(for: .libraryDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("Rime", isDirectory: true)
++        let user = [groupUser, localUser].compactMap { $0 }.first {
++            hexrime_accepts_user_dir($0.path)
++                && (try? files.createDirectory(at: $0, withIntermediateDirectories: true)) != nil
++                && files.isWritableFile(atPath: $0.path)
++        }
+-        guard let user, hexrime_accepts_user_dir(user.path),
+-              (try? files.createDirectory(at: user, withIntermediateDirectories: true)) != nil,
+-              files.isWritableFile(atPath: user.path)
+-        else { return hexrime_start_with_status(shared.path, nil, &permanentFailure) }
++        guard let user else { return hexrime_start_with_status(shared.path, nil, &permanentFailure) }
+ 
+         return hexrime_start_with_status(shared.path, user.path, &permanentFailure)
+     }
