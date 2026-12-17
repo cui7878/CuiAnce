@@ -1,0 +1,237 @@
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@
+     var onUndoDictation: (() -> Void)?
+     var onPaste: (() -> Void)?
++    // hex-mod: 工具栏剪贴板历史按钮。
++    var onClipboardHistory: (() -> Void)?
+     var onNextKeyboard: (() -> Void)?
+@@
+     private let pasteControl = StripChip()
+     private let nextKeyboardChip = UIButton(type: .custom)
++    // hex-mod
++    private let clipboardHistoryButton = UIButton(type: .custom)
++    private var showsClipboardHistory = false
+     /// Between slots 0 and 1, slots 1 and 2, and beside the Hex key.
+     private let dividers: [CALayer] = [CALayer(), CALayer(), CALayer()]
+@@
+         pasteControl.configuration = paste
+         pasteControl.isHidden = true
+         pasteControl.addTarget(self, action: #selector(handlePaste), for: .touchUpInside)
+         addSubview(pasteControl)
+         addSubview(undoChip)
++
++        // hex-mod: 剪贴板历史入口，工具栏左端常驻（拼音组字/提示态隐藏）。
++        var history = UIButton.Configuration.plain()
++        history.image = UIImage(
++            systemName: "list.clipboard",
++            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
++        )
++        history.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6)
++        clipboardHistoryButton.configuration = history
++        clipboardHistoryButton.accessibilityLabel = String(localized: "剪贴板历史")
++        clipboardHistoryButton.isHidden = true
++        clipboardHistoryButton.addTarget(self, action: #selector(handleClipboardHistory), for: .touchUpInside)
++        addSubview(clipboardHistoryButton)
+@@
+     func update(
+         suggestions: [KeyboardSuggestion],
+         showsUndo: Bool,
+         statusText: String?,
+         clipboard: KeyboardClipboardOffer? = nil,
+         fullAccessHint: Bool = false,
+         notice: KeyboardStripNotice? = nil,
+         candidates: PinyinCandidates? = nil,
+-        pinyinPanelExpanded: Bool = false
++        pinyinPanelExpanded: Bool = false,
++        // hex-mod: 完全访问可用时显示剪贴板历史按钮。
++        clipboardHistory: Bool = false
+     ) {
+         let changed = suggestions != currentSuggestions || showsUndo != self.showsUndo
+             || statusText != self.statusText || clipboard != self.clipboard
+             || fullAccessHint != showsFullAccessHint || notice != self.notice
+             || candidates != pinyinCandidates || pinyinPanelExpanded != self.pinyinPanelExpanded // hex-pinyin
++            || clipboardHistory != showsClipboardHistory // hex-mod
+         guard changed else { return }
+         currentSuggestions = suggestions
+         self.showsUndo = showsUndo
+         self.statusText = statusText
+         self.clipboard = clipboard
+         showsFullAccessHint = fullAccessHint
+         self.notice = notice
++        showsClipboardHistory = clipboardHistory // hex-mod
+         // hex-pinyin: the composing strip takes priority even if its candidate list is empty.
+         let wasComposing = pinyinCandidates != nil
+         pinyinCandidates = candidates
+         self.pinyinPanelExpanded = pinyinPanelExpanded
+         if let candidates {
+             if !wasComposing {
+                 addSubview(candidateScroll)
+                 addSubview(pinyinPanelToggle)
+             }
+             candidateScroll.update(candidates, palette: palette)
+             pinyinPanelToggle.isHidden = !candidates.hasMoreItems // hex-pinyin
+             pinyinPanelToggle.update(expanded: pinyinPanelExpanded, palette: palette)
+-            let inactive = [statusLabel, undoChip, pasteControl, nextKeyboardChip, fullAccessHintView, noticeView]
++            let inactive = [statusLabel, undoChip, pasteControl, nextKeyboardChip, fullAccessHintView, noticeView, clipboardHistoryButton] // hex-mod
+             for view in inactive.compactMap({ $0 }) {
+                 view.layer.removeAllAnimations()
+                 view.isHidden = true
+             }
+@@
+         let showsHint = fullAccessHint || notice != nil
+         show(undoChip, showsUndo && !showsHint)
++        // hex-mod: 提示/通知占条时历史按钮让位。
++        show(clipboardHistoryButton, showsClipboardHistory && !showsHint)
+         let showsClipboard = showsClipboard
+@@
+     @objc private func handlePaste() {
+         onPaste?()
+     }
++
++    // hex-mod
++    @objc private func handleClipboardHistory() {
++        onClipboardHistory?()
++    }
+@@
+     private func applyPalette() {
+         // hex-pinyin
+         if let pinyinCandidates {
+             candidateScroll.update(pinyinCandidates, palette: palette)
+             pinyinPanelToggle.update(expanded: pinyinPanelExpanded, palette: palette)
+         }
+         statusLabel.textColor = palette.textMuted
++        // hex-mod
++        var history = clipboardHistoryButton.configuration
++        history?.baseForegroundColor = palette.stripText
++        clipboardHistoryButton.configuration = history
+         var paste = pasteControl.configuration
+@@
+         let slots = currentSlotFrames
+         for (idx, button) in slotButtons.enumerated() {
+             button.inSystemPlatter = inSystemPlatter
+             button.frame = slots[idx]
+         }
++        // hex-mod: 历史按钮占左端 40pt，建议槽整体右移并等比收窄。
++        if showsClipboardHistory, pinyinCandidates == nil, !clipboardHistoryButton.isHidden {
++            place(clipboardHistoryButton, CGRect(x: 2, y: chipY, width: 38, height: chipH))
++        }
+         updateDividers(animated: false)
+     }
+@@
+     private var currentSlotFrames: [CGRect] {
+-        if let slotFrames, slotFrames.count == 3 { return slotFrames }
+-        let slotW = bounds.width / 3
+-        return (0..<3).map { CGRect(x: CGFloat($0) * slotW, y: 0, width: slotW, height: bounds.height) }
++        let base: [CGRect]
++        if let slotFrames, slotFrames.count == 3 {
++            base = slotFrames
++        } else {
++            let slotW = bounds.width / 3
++            base = (0..<3).map { CGRect(x: CGFloat($0) * slotW, y: 0, width: slotW, height: bounds.height) }
++        }
++        // hex-mod: 历史按钮可见时给左端留 40pt。
++        guard showsClipboardHistory, pinyinCandidates == nil, bounds.width > 120 else { return base }
++        let inset: CGFloat = 40
++        let scale = (bounds.width - inset) / bounds.width
++        return base.map {
++            CGRect(x: inset + $0.minX * scale, y: $0.minY, width: $0.width * scale, height: $0.height)
++        }
+     }
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@
+     var emojiPanel: EmojiPanelView? {
+         didSet { engine.hasEmojiPanel = emojiPanel != nil } // hex-pinyin
+     }
++    // hex-mod: 剪贴板历史面板。
++    var clipboardHistoryPanel: ClipboardHistoryPanelView?
+@@
+         stripView.onUndoDictation = { [weak self] in self?.undoDictation() }
+         stripView.onPaste = { [weak self] in self?.pasteFromClipboard() }
++        // hex-mod
++        stripView.onClipboardHistory = { [weak self] in self?.toggleClipboardHistoryPanel() }
+         stripView.onOpenHexFromHint = { [weak self] in // hex-pinyin
+@@
+     /// The keyboard came on screen for a (possibly new) field.
+     func prepareForField() {
+         stripView.appearing = true
+         closeEmojiPanel()
++        closeClipboardHistoryPanel() // hex-mod
+         refreshLanguageSignals()
+@@
+     /// The keyboard is on screen: from here the strip's words roll as they change.
+     func keyboardDidAppear() {
+         pinyinKeyboardWillAppear() // hex-pinyin
+         stripView.appearing = false
++        // hex-mod: 键盘打开时采集新复制内容进历史（仅 changeCount 变化时读一次）。
++        ClipboardHistoryStore.shared.collect(hasFullAccess: model.hasFullAccess)
+     }
+@@
+         stripView.update(
+             suggestions: suggestions,
+             showsUndo: lastDictation != nil,
+             statusText: status,
+             clipboard: clipboardOffer,
+             fullAccessHint: showsFullAccessHint && !model.hasFullAccess,
+             notice: allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? modelNotice,
+             candidates: engine.pinyin.candidates,
+-            pinyinPanelExpanded: engine.isPinyinPanelExpanded
++            pinyinPanelExpanded: engine.isPinyinPanelExpanded,
++            // hex-mod: 有完全访问才有剪贴板历史入口。
++            clipboardHistory: model.hasFullAccess
+         )
+         syncPinyinCandidatePanel() // hex-pinyin
+     }
++
++    // hex-mod: 剪贴板历史面板开关与上屏。
++    func toggleClipboardHistoryPanel() {
++        if clipboardHistoryPanel != nil {
++            closeClipboardHistoryPanel()
++        } else {
++            openClipboardHistoryPanel()
++        }
++    }
++
++    func openClipboardHistoryPanel() {
++        guard model.hasFullAccess, !showsRecording, emojiPanel == nil else { return }
++        keyFeedback()
++        ClipboardHistoryStore.shared.collect(hasFullAccess: true)
++        let panel = ClipboardHistoryPanelView()
++        panel.onPick = { [weak self] text in
++            guard let self else { return }
++            self.keyFeedback()
++            self.closeClipboardHistoryPanel()
++            self.engine.commitKeyboardComposition()
++            self.engine.forgetTextAroundKeys()
++            self.engine.target.insertText(text)
++            self.engine.textDidChange()
++            self.refreshStrip()
++        }
++        panel.onClose = { [weak self] in self?.closeClipboardHistoryPanel() }
++        panel.frame = clipboardHistoryPanelFrame
++        addSubview(panel)
++        clipboardHistoryPanel = panel
++        plane.isHidden = true
++    }
++
++    func closeClipboardHistoryPanel() {
++        guard let panel = clipboardHistoryPanel else { return }
++        panel.removeFromSuperview()
++        clipboardHistoryPanel = nil
++        plane.isHidden = false
++    }
++
++    private var clipboardHistoryPanelFrame: CGRect {
++        CGRect(
++            x: 0,
++            y: stripView.frame.maxY,
++            width: bounds.width,
++            height: max(0, bounds.height - stripView.frame.maxY)
++        )
++    }
+@@
+         stripView.frame = layout.stripFrame.offsetBy(dx: 0, dy: lift)
++        // hex-mod: 面板跟随布局。
++        clipboardHistoryPanel?.frame = clipboardHistoryPanelFrame
+         stripView.pinyinCandidateRowHeight = layout.pinyinCandidateStripFrame.height // hex-pinyin
