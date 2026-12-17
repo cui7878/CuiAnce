@@ -1,0 +1,668 @@
+diff --git a/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift b/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
+index 4c77378..1cea653 100644
+--- a/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
++++ b/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
+@@ -335,6 +335,39 @@ struct ExperimentsSettingsPage: View {
+ 
+             SettingsDivider()
+ 
++            // hex-mod: 双语候选开关与目标语言（全能签环境请用键盘内长按工具栏的开关）。
++            SettingsToggleRow(
++                title: String(localized: "双语候选"),
++                detail: String(localized: "中文候选下显示外语译文，点译文直接上屏"),
++                isOn: keyboardBinding(\.bilingualCandidates)
++            )
++
++            SettingsDivider()
++
++            HStack {
++                Text(String(localized: "双语候选目标语言"))
++                    .font(.system(size: 15))
++                Spacer()
++                Menu {
++                    ForEach(BilingualSettingsStore.languages, id: \.code) { language in
++                        Button(language.name) {
++                            var current = FullKeyboardSettings()
++                            current.bilingualTargetLanguage = language.code
++                            revision += 1
++                        }
++                    }
++                } label: {
++                    Text(BilingualSettingsStore.languages.first {
++                        $0.code == FullKeyboardSettings().bilingualTargetLanguage
++                    }?.name ?? "English")
++                    .font(.system(size: 15))
++                }
++            }
++            .padding(.horizontal, 16)
++            .frame(minHeight: 50)
++
++            SettingsDivider()
++
+             SettingsToggleRow(
+                 title: String(localized: "Delete swiped words letter by letter"),
+                 isOn: keyboardBinding(\.deletesSwipedWordsLetterByLetter)
+diff --git a/ios/HEXShared/FullKeyboard/BilingualCandidates.swift b/ios/HEXShared/FullKeyboard/BilingualCandidates.swift
+new file mode 100644
+index 0000000..b879f28
+--- /dev/null
++++ b/ios/HEXShared/FullKeyboard/BilingualCandidates.swift
+@@ -0,0 +1,162 @@
++import Foundation
++import Translation
++
++// hex-mod: 双语候选。中文组字时候选词下显示目标语言译文（第二层），
++// 点译文直接把译文上屏，边打字边学外语。
++// 开关与目标语言：键盘侧存扩展自己的容器（Library/BilingualCandidates.json，
++// 全能签环境实际生效）；扩展侧无文件时回退 App Group 的 FullKeyboardSettings
++// （主 App「实验」页同名开关，正规签名时可用）。
++// 翻译走 iOS 原生 Translation 框架端侧语言包，结果按「语言|词」缓存落盘。
++@MainActor
++final class BilingualSettingsStore {
++    static let shared = BilingualSettingsStore()
++
++    nonisolated static let languages: [(code: String, name: String)] = [
++        ("en", "English"),
++        ("ja", "日本語"),
++        ("ko", "한국어"),
++        ("fr", "Français"),
++        ("de", "Deutsch"),
++        ("es", "Español"),
++    ]
++
++    private struct File: Codable {
++        var enabled: Bool = false
++        var targetLanguage: String = "en"
++        var packNoticeDismissed: Bool = false
++        var cache: [String: String] = [:]
++        var cacheOrder: [String] = []
++    }
++
++    private var file = File()
++    private var loaded = false
++    private var fileExisted = false
++
++    private var fileURL: URL? {
++        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("BilingualCandidates.json")
++    }
++
++    var enabled: Bool {
++        loadIfNeeded()
++        if fileExisted { return file.enabled }
++        return FullKeyboardSettings().bilingualCandidates
++    }
++
++    var targetLanguage: String {
++        loadIfNeeded()
++        if fileExisted { return file.targetLanguage }
++        return FullKeyboardSettings().bilingualTargetLanguage
++    }
++
++    var packNoticeDismissed: Bool {
++        loadIfNeeded()
++        return file.packNoticeDismissed
++    }
++
++    func setEnabled(_ enabled: Bool) {
++        loadIfNeeded()
++        file.enabled = enabled
++        fileExisted = true
++        save()
++    }
++
++    func setTargetLanguage(_ code: String) {
++        loadIfNeeded()
++        file.targetLanguage = code
++        fileExisted = true
++        save()
++    }
++
++    func dismissPackNotice() {
++        loadIfNeeded()
++        file.packNoticeDismissed = true
++        fileExisted = true
++        save()
++    }
++
++    func cached(_ word: String, language: String) -> String? {
++        loadIfNeeded()
++        return file.cache["\(language)|\(word)"]
++    }
++
++    func store(_ translations: [String: String], language: String) {
++        loadIfNeeded()
++        for (word, text) in translations {
++            let key = "\(language)|\(word)"
++            if file.cache[key] == nil { file.cacheOrder.append(key) }
++            file.cache[key] = text
++        }
++        while file.cacheOrder.count > 2000 {
++            let old = file.cacheOrder.removeFirst()
++            file.cache.removeValue(forKey: old)
++        }
++        save()
++    }
++
++    private func loadIfNeeded() {
++        guard !loaded else { return }
++        loaded = true
++        guard let url = fileURL, let data = try? Data(contentsOf: url),
++              let decoded = try? JSONDecoder().decode(File.self, from: data) else { return }
++        file = decoded
++        fileExisted = true
++    }
++
++    private func save() {
++        guard let url = fileURL, let data = try? JSONEncoder().encode(file) else { return }
++        try? data.write(to: url, options: .atomic)
++    }
++}
++
++@MainActor
++final class BilingualTranslator {
++    enum Outcome {
++        case translated([String: String])
++        case packMissing
++        case unavailable
++    }
++
++    /// 批量翻译候选词（中文→目标语言）。先查缓存，缺的走端侧语言包。
++    func translate(words: [String], targetLanguage: String) async -> Outcome {
++        let store = BilingualSettingsStore.shared
++        var result: [String: String] = [:]
++        var missing: [String] = []
++        for word in words {
++            if let hit = store.cached(word, language: targetLanguage) {
++                result[word] = hit
++            } else {
++                missing.append(word)
++            }
++        }
++        guard !missing.isEmpty else { return .translated(result) }
++        let source = Locale.Language(identifier: "zh-Hans")
++        let target = Locale.Language(identifier: targetLanguage)
++        let status = await LanguageAvailability().status(from: source, to: target)
++        switch status {
++        case .installed:
++            break
++        case .supported:
++            return .packMissing
++        default:
++            return .unavailable
++        }
++        do {
++            let session = TranslationSession(installedSource: source, target: target)
++            let requests = missing.map { TranslationSession.Request(sourceText: $0) }
++            let responses = try await session.translate(batch: requests)
++            var fresh: [String: String] = [:]
++            for response in responses {
++                let word = response.sourceText
++                let text = response.targetText.trimmingCharacters(in: .whitespacesAndNewlines)
++                guard !text.isEmpty else { continue }
++                fresh[word] = text
++                result[word] = text
++            }
++            if !fresh.isEmpty { store.store(fresh, language: targetLanguage) }
++            return .translated(result)
++        } catch {
++            return .unavailable
++        }
++    }
++}
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
+index bb9dac1..9e980c5 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
+@@ -165,6 +165,19 @@ extension FullKeyboardEngine {
+         return (panel.firstIndex..<panel.nextIndex).contains(index)
+     }
+ 
++    /// hex-mod: 双语候选——以译文替换当前组字上屏（与 mixed 候选同路径）。
++    @discardableResult
++    func commitPinyinTranslation(_ text: String, revision: UInt64) -> Bool {
++        guard !consumeCustomKeyMarkBeforeAction() else { return false }
++        guard !pinyin.isDisappearing, !pinyin.isUpdating,
++              let state = pinyin.candidates, revision == state.revision,
++              let (document, identity) = liveOwnedPinyinDocument(), let engine = pinyin.engine else { return false }
++        let update = pinyin.input.commit(using: engine, conversion: text)
++        let accepted = applyPinyin(update, in: document, identity: identity)?.handled == true
++        if accepted, pinyinRetypeDocument == identity { pinyinRetypeDocument = nil }
++        return accepted
++    }
++
+     private func selectPinyinCandidate(_ index: Int, from state: PinyinCandidates, keepsPanelOpen: Bool) -> Bool {
+         guard state.source == .native,
+               let (document, identity) = ownedPinyinDocument(), let engine = pinyin.engine,
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+index 1339724..a95d896 100644
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -98,6 +98,8 @@ struct FullKeyboardSettings {
+         static let swipeMoreLanguages = "experiments.swipeMoreLanguages"
+         static let swipeDeleteLetterByLetter = "experiments.swipeDeleteLetterByLetter"
+         static let twoThumbSelection = "experiments.twoThumbSelection"
++        static let bilingualCandidates = "experiments.bilingualCandidates" // hex-mod
++        static let bilingualTargetLanguage = "experiments.bilingualTargetLanguage" // hex-mod
+         static let hideWordSuggestions = "experiments.hideWordSuggestions"
+         static let hexKeyOnLeft = "settings.keyboardHexKeyLeft"
+         static let numberRow = "settings.keyboardNumberRow"
+@@ -318,6 +320,19 @@ struct FullKeyboardSettings {
+         nonmutating set { defaults?.set(newValue, forKey: Key.twoThumbSelection) }
+     }
+ 
++    /// hex-mod: 双语候选（主 App 实验页开关；键盘侧另有扩展容器开关，
++    /// 全能签环境以键盘侧为准）。默认关。
++    var bilingualCandidates: Bool {
++        get { defaults?.object(forKey: Key.bilingualCandidates) as? Bool ?? false }
++        nonmutating set { defaults?.set(newValue, forKey: Key.bilingualCandidates) }
++    }
++
++    /// hex-mod: 双语候选目标语言（BCP 47），默认英文。
++    var bilingualTargetLanguage: String {
++        get { defaults?.string(forKey: Key.bilingualTargetLanguage) ?? "en" }
++        nonmutating set { defaults?.set(newValue, forKey: Key.bilingualTargetLanguage) }
++    }
++
+     /// Settings › Experiments › Hide word suggestions: the strip above the keys stops suggesting
+     /// words (typing and next-word suggestions, swipe readings, the finished word's emoji, and
+     /// the chip that keeps what you typed while a correction is still ahead), while the Hex key,
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+index 62d787e..17ecb2d 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -61,11 +61,23 @@ final class KeyboardStripView: UIView {
+     }
+     // hex-pinyin
+     var onSelectPinyinCandidate: ((PinyinCandidateAction, UInt64) -> Void)?
++    // hex-mod: 双语候选译文点选与译文表。
++    var onSelectPinyinTranslation: ((String, UInt64) -> Void)?
++    var candidateTranslations: [String: String] = [:] {
++        didSet {
++            if candidateTranslations != oldValue {
++                candidateScroll.update(pinyinCandidates, palette: palette, translations: candidateTranslations)
++            }
++        }
++    }
+     // hex-pinyin
+     var onLoadMorePinyinBarCandidates: ((UInt64, Int) -> Bool)?
+     private lazy var candidateScroll: PinyinCandidateScrollView = {
+         let scroll = PinyinCandidateScrollView()
+         scroll.onSelect = { [weak self] index, revision in self?.onSelectPinyinCandidate?(index, revision) }
++        scroll.onSelectTranslation = { [weak self] text, revision in // hex-mod
++            self?.onSelectPinyinTranslation?(text, revision)
++        }
+         // hex-pinyin
+         scroll.onLoadMore = { [weak self] revision, cursor in
+             self?.onLoadMorePinyinBarCandidates?(revision, cursor) ?? false
+@@ -308,7 +320,7 @@ final class KeyboardStripView: UIView {
+                 addSubview(candidateScroll)
+                 addSubview(pinyinPanelToggle)
+             }
+-            candidateScroll.update(candidates, palette: palette)
++            candidateScroll.update(candidates, palette: palette, translations: candidateTranslations)
+             pinyinPanelToggle.isHidden = !candidates.hasMoreItems // hex-pinyin
+             pinyinPanelToggle.update(expanded: pinyinPanelExpanded, palette: palette)
+             toolsSuppressed = true // hex-mod
+@@ -324,7 +336,7 @@ final class KeyboardStripView: UIView {
+             return
+         }
+         if wasComposing {
+-            candidateScroll.update(nil, palette: palette)
++            candidateScroll.update(nil, palette: palette, translations: candidateTranslations)
+             candidateScroll.removeFromSuperview()
+             pinyinPanelToggle.removeFromSuperview() // hex-pinyin
+         }
+@@ -507,7 +519,7 @@ final class KeyboardStripView: UIView {
+     private func applyPalette() {
+         // hex-pinyin
+         if let pinyinCandidates {
+-            candidateScroll.update(pinyinCandidates, palette: palette)
++            candidateScroll.update(pinyinCandidates, palette: palette, translations: candidateTranslations)
+             pinyinPanelToggle.update(expanded: pinyinPanelExpanded, palette: palette)
+         }
+         statusLabel.textColor = palette.textMuted
+diff --git a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+index 675a8a3..9431823 100644
+--- a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
++++ b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+@@ -4,6 +4,10 @@ import UIKit
+ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+     var onSelect: ((PinyinCandidateAction, UInt64) -> Void)?
+     var onLoadMore: ((UInt64, Int) -> Bool)?
++    // hex-mod: 双语候选第二层：点候选下半部（译文）时回调译文与 revision。
++    var onSelectTranslation: ((String, UInt64) -> Void)?
++    private var translations: [String: String] = [:]
++    private static let translationFont = UIFont.systemFont(ofSize: 10)
+ 
+     static let pillHeight: CGFloat = 37
+     private static let font = UIFont.systemFont(ofSize: 17)
+@@ -45,24 +49,34 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+     @available(*, unavailable)
+     required init?(coder: NSCoder) { fatalError() }
+ 
+-    func update(_ state: PinyinCandidates?, palette: FullKeyboardPalette) {
++    func update(_ state: PinyinCandidates?, palette: FullKeyboardPalette,
++                translations: [String: String] = [:]) {
+         let revisionChanged = state?.revision != self.state?.revision
+         let paletteChanged = palette != self.palette
++        // hex-mod: 译文变化时重测宽度并重绑可见按钮。
++        let translationsChanged = translations != self.translations
+         rearmPageRequest()
+-        guard state != self.state || paletteChanged else { return }
++        guard state != self.state || paletteChanged || translationsChanged else { return }
+         self.state = state
+         self.palette = palette
+-        if revisionChanged {
++        self.translations = translations
++        if revisionChanged || translationsChanged {
+             visibleButtons.values.forEach(recycle)
+             visibleButtons.removeAll()
+             edges = [Self.inset]
+             delayedRetryPage = nil
+-            setContentOffset(.zero, animated: false)
++            if revisionChanged { setContentOffset(.zero, animated: false) }
+         }
+         if let state {
+             for position in (edges.count - 1)..<state.itemCount {
+                 let text = state.item(at: position).text
+-                let width = ceil((text as NSString).size(withAttributes: [.font: Self.font]).width)
++                var width = ceil((text as NSString).size(withAttributes: [.font: Self.font]).width)
++                if let translation = translations[text] {
++                    // hex-mod: 双行候选取两行较宽者。
++                    let translationWidth = ceil((translation as NSString)
++                        .size(withAttributes: [.font: Self.translationFont]).width)
++                    width = max(width, translationWidth)
++                }
+                 edges.append(edges[edges.count - 1] + width + 2 * Self.textInset + Self.spacing)
+             }
+         } else {
+@@ -138,7 +152,8 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+             } else {
+                 button = reusableButtons.popLast() ?? makeButton()
+                 let item = state.item(at: index)
+-                button.bind(item, revision: state.revision, ink: palette.pinyinCandidateInk)
++                button.bind(item, revision: state.revision, ink: palette.pinyinCandidateInk,
++                            translation: translations[item.text])
+                 visibleButtons[index] = button
+                 addSubview(button)
+                 button.frame = frame(at: index)
+@@ -182,6 +197,11 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+             guard let binding = button?.binding, self?.state?.revision == binding.revision else { return }
+             self?.onSelect?(binding.action, binding.revision)
+         }, for: .primaryActionTriggered)
++        // hex-mod
++        button.onTranslationTap = { [weak self, weak button] translation in
++            guard let binding = button?.binding, self?.state?.revision == binding.revision else { return }
++            self?.onSelectTranslation?(translation, binding.revision)
++        }
+         return button
+     }
+ 
+@@ -237,6 +257,9 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+     final class CandidateButton: UIButton {
+         private(set) var binding: (action: PinyinCandidateAction, revision: UInt64)?
+         private(set) weak var trackingTouch: UITouch?
++        // hex-mod: 双语候选译文与下半部点选回调。
++        private(set) var translation: String?
++        var onTranslationTap: ((String) -> Void)?
+ 
+         override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+             guard binding != nil, super.beginTracking(touch, with: event) else { return false }
+@@ -248,6 +271,12 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+             // A lift belonging to the old binding can arrive after this button is reused.
+             guard let touch = trackingTouch, touches.contains(touch) else { return }
+             trackingTouch = nil
++            // hex-mod: 点在候选下半部（译文行）时上屏译文，不触发中文候选。
++            if let translation, touch.location(in: self).y > bounds.height * 0.55 {
++                cancelTracking(with: event)
++                onTranslationTap?(translation)
++                return
++            }
+             super.touchesEnded(touches, with: event)
+         }
+ 
+@@ -261,15 +290,34 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+             super.cancelTracking(with: event)
+         }
+ 
+-        func bind(_ item: PinyinCandidate, revision: UInt64, ink: UIColor) {
++        func bind(_ item: PinyinCandidate, revision: UInt64, ink: UIColor, translation: String? = nil) {
+             binding = (item.action, revision)
+-            configuration?.title = item.text
++            self.translation = translation
++            if let translation {
++                // hex-mod: 双行候选——上行中文词，下行小字译文。
++                var text = AttributedString(item.text)
++                text.font = UIFont.systemFont(ofSize: 15)
++                text.foregroundColor = ink
++                var sub = AttributedString("\n" + translation)
++                sub.font = PinyinCandidateScrollView.translationFont
++                sub.foregroundColor = ink.withAlphaComponent(0.6)
++                text.append(sub)
++                configuration?.attributedTitle = text
++                configuration?.title = nil
++                titleLabel?.numberOfLines = 2
++                titleLabel?.textAlignment = .center
++            } else {
++                configuration?.attributedTitle = nil
++                configuration?.title = item.text
++                titleLabel?.numberOfLines = 1
++            }
+             configuration?.baseForegroundColor = ink
+             isEnabled = true
+         }
+ 
+         func unbind() {
+             binding = nil
++            translation = nil // hex-mod
+             if let touch = trackingTouch { touchesCancelled([touch], with: nil) }
+             // Cancelling an idle system button still makes its next title fade in.
+             if isTracking { cancelTracking(with: nil) }
+diff --git a/ios/HEXShared/FullKeyboard/ToolbarTools.swift b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+index 098f81c..90a037d 100644
+--- a/ios/HEXShared/FullKeyboard/ToolbarTools.swift
++++ b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+@@ -173,12 +173,62 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+ 
+     @objc private func doneTapped() { onClose?() }
+ 
++    func numberOfSections(in tableView: UITableView) -> Int { 2 }
++
++    func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
++        section == 0 ? String(localized: "工具按钮") : String(localized: "双语候选")
++    }
++
+     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+-        tools.count
++        section == 0 ? tools.count : 2
+     }
+ 
+     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+         let cell = tableView.dequeueReusableCell(withIdentifier: "tool", for: indexPath)
++        // hex-mod: 双语候选区——开关与目标语言。
++        if indexPath.section == 1 {
++            var content = cell.defaultContentConfiguration()
++            cell.selectionStyle = .none
++            cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISwitch || $0 is UIButton }
++                .forEach { $0.removeFromSuperview() }
++            if indexPath.row == 0 {
++                content.text = String(localized: "双语候选")
++                content.secondaryText = String(localized: "候选下显示译文，点译文上屏")
++                content.image = UIImage(systemName: "character.bubble")
++                cell.contentConfiguration = content
++                let toggle = UISwitch()
++                toggle.isOn = BilingualSettingsStore.shared.enabled
++                toggle.addTarget(self, action: #selector(bilingualToggled(_:)), for: .valueChanged)
++                toggle.translatesAutoresizingMaskIntoConstraints = false
++                cell.contentView.addSubview(toggle)
++                NSLayoutConstraint.activate([
++                    toggle.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++                    toggle.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++                ])
++            } else {
++                content.text = String(localized: "目标语言")
++                cell.contentConfiguration = content
++                let current = BilingualSettingsStore.shared.targetLanguage
++                let button = UIButton(type: .system)
++                button.setTitle(BilingualSettingsStore.languages.first { $0.code == current }?.name ?? current,
++                                for: .normal)
++                button.menu = UIMenu(children: BilingualSettingsStore.languages.map { language in
++                    UIAction(title: language.name, state: language.code == current ? .on : .off) { [weak self] _ in
++                        BilingualSettingsStore.shared.setTargetLanguage(language.code)
++                        self?.reload()
++                        self?.onChange?()
++                    }
++                })
++                button.showsMenuAsPrimaryAction = true
++                button.translatesAutoresizingMaskIntoConstraints = false
++                cell.contentView.addSubview(button)
++                NSLayoutConstraint.activate([
++                    button.trailingAnchor.constraint(equalTo: cell.contentView.trailingAnchor, constant: -16),
++                    button.centerYAnchor.constraint(equalTo: cell.contentView.centerYAnchor),
++                ])
++            }
++            return cell
++        }
+         let tool = tools[indexPath.row]
+         var content = cell.defaultContentConfiguration()
+         content.text = tool.title
+@@ -217,6 +267,11 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+         return cell
+     }
+ 
++    @objc private func bilingualToggled(_ sender: UISwitch) {
++        BilingualSettingsStore.shared.setEnabled(sender.isOn)
++        onChange?()
++    }
++
+     @objc private func toggled(_ sender: UISwitch) {
+         ToolbarToolStore.shared.setEnabled(tools[sender.tag], sender.isOn)
+         onChange?()
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index f7364aa..044cfc2 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -164,6 +164,11 @@ final class FullKeyboardView: UIView {
+     // hex-mod: 当前输入框算式候选（显示文本与算式原文），点选时整段替换。
+     private var calcSuggestion: KeyboardSuggestion?
+     private var calcExpression: String?
++    // hex-mod: 双语候选翻译任务与语言包缺失标记。
++    private let bilingualTranslator = BilingualTranslator()
++    private var bilingualTask: Task<Void, Never>?
++    private var bilingualWordsKey = ""
++    private var bilingualPackMissing = false
+     var emojiSearchField: EmojiSearchField?
+     var emojiResults: EmojiRowView?
+     var emojiResultEntries: [Int] = []
+@@ -243,6 +248,11 @@ final class FullKeyboardView: UIView {
+         stripView.onPaste = { [weak self] in self?.pasteFromClipboard() }
+         // hex-mod: 工具栏按钮与长按编辑。
+         stripView.onToolAction = { [weak self] tool in self?.toolAction(tool) }
++        stripView.onSelectPinyinTranslation = { [weak self] text, revision in // hex-mod
++            guard let self, self.engine.commitPinyinTranslation(text, revision: revision) else { return }
++            self.plane.swipe?.pinyinWork.cancel()
++            self.keyFeedback()
++        }
+         stripView.onEditTools = { [weak self] in self?.openToolbarEditPanel() }
+         stripView.onOpenHexFromHint = { [weak self] in // hex-pinyin
+             guard let self, !self.engine.consumeCustomKeyMarkBeforeAction() else { return } // hex-pinyin
+@@ -250,6 +260,12 @@ final class FullKeyboardView: UIView {
+         } // hex-pinyin
+         stripView.onDismissNotice = { [weak self] in // hex-pinyin
+             guard let self, !self.engine.consumeCustomKeyMarkBeforeAction() else { return } // hex-pinyin
++            if self.bilingualNotice != nil { // hex-mod
++                BilingualSettingsStore.shared.dismissPackNotice()
++                self.bilingualPackMissing = false
++                self.refreshStrip()
++                return
++            }
+             self.dismissModelNotice() // hex-pinyin
+         } // hex-pinyin
+         stripView.onOpenNotice = { [weak self] in
+@@ -267,6 +283,11 @@ final class FullKeyboardView: UIView {
+                 self.model.onPasteDictation?()
+                 return self.refreshStrip()
+             }
++            if self.bilingualNotice != nil { // hex-mod
++                BilingualSettingsStore.shared.dismissPackNotice()
++                self.bilingualPackMissing = false
++                return self.refreshStrip()
++            }
+             if self.modelNotice != nil { return self.openHexForModel() }
+             self.model.onOpenURL?(KeyboardLaunchRequest.translationSettings.url)
+         }
+@@ -1121,13 +1142,72 @@ final class FullKeyboardView: UIView {
+             statusText: status,
+             clipboard: clipboardOffer,
+             fullAccessHint: showsFullAccessHint && !model.hasFullAccess,
+-            notice: allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? modelNotice,
++            notice: allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? modelNotice ?? bilingualNotice,
+             candidates: engine.pinyin.candidates,
+             pinyinPanelExpanded: engine.isPinyinPanelExpanded,
+             // hex-mod: 有完全访问才有剪贴板历史入口。
+             clipboardHistory: model.hasFullAccess
+         )
+         syncPinyinCandidatePanel() // hex-pinyin
++        updateBilingualTranslations() // hex-mod
++    }
++
++    // hex-mod: 双语候选——组字时翻译前 12 个候选词，译文显示在候选下行。
++    private func updateBilingualTranslations() {
++        let store = BilingualSettingsStore.shared
++        guard store.enabled, let state = engine.pinyin.candidates else {
++            if !stripView.candidateTranslations.isEmpty { stripView.candidateTranslations = [:] }
++            bilingualTask?.cancel()
++            bilingualWordsKey = ""
++            return
++        }
++        var words: [String] = []
++        for position in 0..<min(state.itemCount, 12) {
++            let item = state.item(at: position)
++            if case .raw = item.action { continue }
++            if item.text.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
++                words.append(item.text)
++            }
++        }
++        let language = store.targetLanguage
++        let key = "\(state.revision)|\(language)|" + words.joined(separator: ",")
++        guard key != bilingualWordsKey else { return }
++        bilingualWordsKey = key
++        // 先显示缓存命中的译文，缺的异步补齐。
++        var cached: [String: String] = [:]
++        for word in words {
++            if let hit = store.cached(word, language: language) { cached[word] = hit }
++        }
++        stripView.candidateTranslations = cached
++        guard cached.count < words.count else { return }
++        bilingualTask?.cancel()
++        bilingualTask = Task { [weak self] in
++            guard let self else { return }
++            let outcome = await self.bilingualTranslator.translate(words: words, targetLanguage: language)
++            guard !Task.isCancelled, self.bilingualWordsKey == key else { return }
++            switch outcome {
++            case .translated(let translations):
++                self.bilingualPackMissing = false
++                self.stripView.candidateTranslations = translations
++            case .packMissing:
++                self.bilingualPackMissing = true
++                self.refreshStrip()
++            case .unavailable:
++                break
++            }
++        }
++    }
++
++    // hex-mod: 语言包未下载时的一次性提示（可关闭，不阻塞输入）。
++    private var bilingualNotice: KeyboardStripNotice? {
++        guard bilingualPackMissing, BilingualSettingsStore.shared.enabled,
++              !BilingualSettingsStore.shared.packNoticeDismissed else { return nil }
++        return KeyboardStripNotice(
++            title: String(localized: "双语候选需要语言包"),
++            detail: String(localized: "在系统「翻译」App 里下载对应语言后即可显示译文"),
++            button: String(localized: "知道了"),
++            dismissible: true
++        )
+     }
+ 
+     // hex-mod: 剪贴板历史面板开关与上屏。
