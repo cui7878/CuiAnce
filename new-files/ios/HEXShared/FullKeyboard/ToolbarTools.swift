@@ -189,14 +189,15 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     @objc private func doneTapped() { onClose?() }
 
-    func numberOfSections(in tableView: UITableView) -> Int { 4 }
+    func numberOfSections(in tableView: UITableView) -> Int { 5 }
 
     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
         switch section {
         case 0: return String(localized: "工具按钮")
         case 1: return String(localized: "双语候选")
         case 2: return String(localized: "跨屏与跨设备传输")
-        default: return String(localized: "折叠与布局")
+        case 3: return String(localized: "折叠与布局")
+        default: return String(localized: "主题")
         }
     }
 
@@ -205,7 +206,8 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         case 0: return tools.count + 1 // hex-mod: 末行是空闲显示设置
         case 1: return 2
         case 2: return 5
-        default: return 3
+        case 3: return 3
+        default: return KeyboardTheme.allCases.count
         }
     }
 
@@ -262,6 +264,10 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         // hex-mod: 折叠区——自动切换、布局锁定、宽度阈值。
         if indexPath.section == 3 {
             return foldCell(cell, row: indexPath.row)
+        }
+        // hex-mod: 主题区——点选即生效（键盘侧选择，全能签环境可用）。
+        if indexPath.section == 4 {
+            return themeCell(cell, row: indexPath.row)
         }
         // hex-mod: 空闲显示行（工具栏/留白）。
         if indexPath.row == tools.count {
@@ -490,6 +496,39 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     @objc private func idleModeChanged(_ sender: UISegmentedControl) {
         ToolbarToolStore.shared.setIdleShowsToolbar(sender.selectedSegmentIndex == 0)
+        onChange?()
+    }
+
+    // hex-mod
+    private func themeCell(_ cell: UITableViewCell, row: Int) -> UITableViewCell {
+        let theme = KeyboardTheme.allCases[row]
+        var content = cell.defaultContentConfiguration()
+        content.text = theme.name
+        if let colors = theme.colors {
+            content.image = Self.swatchImage(color: colors.background)
+            content.imageProperties.cornerRadius = 8
+        }
+        cell.contentConfiguration = content
+        cell.accessoryType = KeyboardThemeStore.shared.effectiveTheme == theme ? .checkmark : .none
+        cell.selectionStyle = .default
+        cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISwitch || $0 is UIButton || $0 is UISegmentedControl || $0 is UIStepper }
+            .forEach { $0.removeFromSuperview() }
+        return cell
+    }
+
+    private static func swatchImage(color: UIColor) -> UIImage {
+        let size = CGSize(width: 24, height: 24)
+        return UIGraphicsImageRenderer(size: size).image { context in
+            color.setFill()
+            context.fill(CGRect(origin: .zero, size: size))
+        }
+    }
+
+    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
+        tableView.deselectRow(at: indexPath, animated: false)
+        guard indexPath.section == 4 else { return }
+        KeyboardThemeStore.shared.select(KeyboardTheme.allCases[indexPath.row])
+        reload()
         onChange?()
     }
 

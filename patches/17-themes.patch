@@ -1,0 +1,245 @@
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+index 4e7206a..feeb5b0 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+@@ -12,6 +12,8 @@ nonisolated enum KeyboardTheme: String, CaseIterable, Sendable {
+     case navy
+     case forest
+     case ember
++    case cocoa // hex-mod: 深棕
++    case inkTeal // hex-mod: 墨青
+ 
+     /// The theme's name, in Settings › Experiments' Theme menu.
+     var name: String {
+@@ -22,6 +24,8 @@ nonisolated enum KeyboardTheme: String, CaseIterable, Sendable {
+         case .navy: String(localized: "Navy")
+         case .forest: String(localized: "Forest")
+         case .ember: String(localized: "Ember")
++        case .cocoa: String(localized: "深棕")
++        case .inkTeal: String(localized: "墨青")
+         }
+     }
+ 
+@@ -34,6 +38,8 @@ nonisolated enum KeyboardTheme: String, CaseIterable, Sendable {
+         case .navy: KeyboardThemeColors.navy
+         case .forest: KeyboardThemeColors.forest
+         case .ember: KeyboardThemeColors.ember
++        case .cocoa: KeyboardThemeColors.cocoa
++        case .inkTeal: KeyboardThemeColors.inkTeal
+         }
+     }
+ }
+@@ -198,6 +204,40 @@ fileprivate extension KeyboardThemeColors {
+         actionPressedFill: 0x186B41
+     )
+ 
++    // hex-mod: 深棕（巧克力深棕 #2D1509 系）：暖棕按键，琥珀色回车键。
++    static let cocoa = KeyboardThemeColors(
++        isDark: true,
++        background: 0x2D1509,
++        keyFill: 0x472613,
++        keyPressedFill: 0x5D3620,
++        keyHeldFill: 0x653B24,
++        functionHeldFill: 0x70432B,
++        spaceHeldFill: 0x4E2B16,
++        keyShadow: nil,
++        popupFill: 0x3E2010,
++        bubbleFill: 0x4A2817,
++        accentSelectFill: 0x6B4129,
++        actionFill: 0xB45309,
++        actionPressedFill: 0x92400E
++    )
++
++    // hex-mod: 墨青（深青灰绿 #384A4A 系）：青灰按键，青色回车键。
++    static let inkTeal = KeyboardThemeColors(
++        isDark: true,
++        background: 0x384A4A,
++        keyFill: 0x4A5E5E,
++        keyPressedFill: 0x5A7070,
++        keyHeldFill: 0x617878,
++        functionHeldFill: 0x6B8585,
++        spaceHeldFill: 0x506565,
++        keyShadow: nil,
++        popupFill: 0x425656,
++        bubbleFill: 0x4E6464,
++        accentSelectFill: 0x67807F,
++        actionFill: 0x1F766E,
++        actionPressedFill: 0x185E57
++    )
++
+     /// Deep red-brown, warm keys, and an orange return key.
+     static let ember = KeyboardThemeColors(
+         isDark: true,
+@@ -215,3 +255,48 @@ fileprivate extension KeyboardThemeColors {
+         actionPressedFill: 0x9A3412
+     )
+ }
++
++
++// hex-mod: 键盘侧主题选择。全能签环境下 App Group 失效，主 App 的主题实验
++// 开关进不了键盘；键盘内长按工具栏的「主题」区可选主题，存扩展容器并
++// 直接生效。未在键盘侧选过时回退主 App 设置（正规签名时）。
++@MainActor
++final class KeyboardThemeStore {
++    static let shared = KeyboardThemeStore()
++
++    private var loaded = false
++    private var selected: KeyboardTheme?
++
++    private var fileURL: URL? {
++        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("KeyboardTheme.json")
++    }
++
++    var effectiveTheme: KeyboardTheme {
++        loadIfNeeded()
++        return selected ?? FullKeyboardSettings().effectiveKeyboardTheme
++    }
++
++    var keyboardSelected: KeyboardTheme? {
++        loadIfNeeded()
++        return selected
++    }
++
++    func select(_ theme: KeyboardTheme) {
++        loadIfNeeded()
++        selected = theme
++        let payload = ["theme": theme.rawValue]
++        if let url = fileURL, let data = try? JSONSerialization.data(withJSONObject: payload) {
++            try? data.write(to: url, options: .atomic)
++        }
++    }
++
++    private func loadIfNeeded() {
++        guard !loaded else { return }
++        loaded = true
++        guard let url = fileURL, let data = try? Data(contentsOf: url),
++              let object = try? JSONSerialization.jsonObject(with: data) as? [String: String],
++              let raw = object["theme"] else { return }
++        selected = KeyboardTheme(rawValue: raw)
++    }
++}
+diff --git a/ios/HEXShared/FullKeyboard/ToolbarTools.swift b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+index 596cf22..d6414f2 100644
+--- a/ios/HEXShared/FullKeyboard/ToolbarTools.swift
++++ b/ios/HEXShared/FullKeyboard/ToolbarTools.swift
+@@ -189,14 +189,15 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+ 
+     @objc private func doneTapped() { onClose?() }
+ 
+-    func numberOfSections(in tableView: UITableView) -> Int { 4 }
++    func numberOfSections(in tableView: UITableView) -> Int { 5 }
+ 
+     func tableView(_ tableView: UITableView, titleForHeaderInSection section: Int) -> String? {
+         switch section {
+         case 0: return String(localized: "工具按钮")
+         case 1: return String(localized: "双语候选")
+         case 2: return String(localized: "跨屏与跨设备传输")
+-        default: return String(localized: "折叠与布局")
++        case 3: return String(localized: "折叠与布局")
++        default: return String(localized: "主题")
+         }
+     }
+ 
+@@ -205,7 +206,8 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+         case 0: return tools.count + 1 // hex-mod: 末行是空闲显示设置
+         case 1: return 2
+         case 2: return 5
+-        default: return 3
++        case 3: return 3
++        default: return KeyboardTheme.allCases.count
+         }
+     }
+ 
+@@ -263,6 +265,10 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+         if indexPath.section == 3 {
+             return foldCell(cell, row: indexPath.row)
+         }
++        // hex-mod: 主题区——点选即生效（键盘侧选择，全能签环境可用）。
++        if indexPath.section == 4 {
++            return themeCell(cell, row: indexPath.row)
++        }
+         // hex-mod: 空闲显示行（工具栏/留白）。
+         if indexPath.row == tools.count {
+             var idleContent = cell.defaultContentConfiguration()
+@@ -493,6 +499,39 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
+         onChange?()
+     }
+ 
++    // hex-mod
++    private func themeCell(_ cell: UITableViewCell, row: Int) -> UITableViewCell {
++        let theme = KeyboardTheme.allCases[row]
++        var content = cell.defaultContentConfiguration()
++        content.text = theme.name
++        if let colors = theme.colors {
++            content.image = Self.swatchImage(color: colors.background)
++            content.imageProperties.cornerRadius = 8
++        }
++        cell.contentConfiguration = content
++        cell.accessoryType = KeyboardThemeStore.shared.effectiveTheme == theme ? .checkmark : .none
++        cell.selectionStyle = .default
++        cell.contentView.subviews.filter { $0 is UIStackView || $0 is UISwitch || $0 is UIButton || $0 is UISegmentedControl || $0 is UIStepper }
++            .forEach { $0.removeFromSuperview() }
++        return cell
++    }
++
++    private static func swatchImage(color: UIColor) -> UIImage {
++        let size = CGSize(width: 24, height: 24)
++        return UIGraphicsImageRenderer(size: size).image { context in
++            color.setFill()
++            context.fill(CGRect(origin: .zero, size: size))
++        }
++    }
++
++    func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
++        tableView.deselectRow(at: indexPath, animated: false)
++        guard indexPath.section == 4 else { return }
++        KeyboardThemeStore.shared.select(KeyboardTheme.allCases[indexPath.row])
++        reload()
++        onChange?()
++    }
++
+     @objc private func bilingualToggled(_ sender: UISwitch) {
+         BilingualSettingsStore.shared.setEnabled(sender.isOn)
+         onChange?()
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 7d5b087..b72093c 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -134,7 +134,7 @@ final class FullKeyboardView: UIView {
+     /// Settings › Experiments › Keyboard themes: Automatic keeps iOS's glass; another theme
+     /// paints the keyboard's own colours. Read again by `syncSettings`, which rebuilds the
+     /// palette when it changes.
+-    private var keyboardTheme = FullKeyboardSettings().effectiveKeyboardTheme
++    private var keyboardTheme = KeyboardThemeStore.shared.effectiveTheme // hex-mod
+     /// A paste iOS asked about or refused: the strip points to the setting that stops it.
+     var showsAllowPasteHint = false
+     var showsModelNotice = false
+@@ -741,7 +741,7 @@ final class FullKeyboardView: UIView {
+             hidesWordSuggestions = hidesSuggestions
+             refreshStrip()
+         }
+-        let theme = FullKeyboardSettings().effectiveKeyboardTheme
++        let theme = KeyboardThemeStore.shared.effectiveTheme // hex-mod
+         if theme != keyboardTheme {
+             keyboardTheme = theme
+             applyAppearance()
+@@ -1523,9 +1523,15 @@ final class FullKeyboardView: UIView {
+         closeAllToolPanels()
+         let panel = ToolbarEditPanelView()
+         panel.onChange = { [weak self] in // hex-mod
+-            self?.stripView.refreshTools()
+-            self?.updateFoldLayout()
+-            self?.setNeedsLayout()
++            guard let self else { return }
++            self.stripView.refreshTools()
++            self.updateFoldLayout()
++            let theme = KeyboardThemeStore.shared.effectiveTheme
++            if theme != self.keyboardTheme {
++                self.keyboardTheme = theme
++                self.applyAppearance()
++            }
++            self.setNeedsLayout()
+         }
+         panel.onClose = { [weak self] in self?.closeToolbarEditPanel() }
+         panel.frame = clipboardHistoryPanelFrame
