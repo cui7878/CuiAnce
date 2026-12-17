@@ -1,0 +1,49 @@
+diff --git a/ios/HEXMobile/Settings/FileTransferSettingsPage.swift b/ios/HEXMobile/Settings/FileTransferSettingsPage.swift
+index 1ea19a0..3705590 100644
+--- a/ios/HEXMobile/Settings/FileTransferSettingsPage.swift
++++ b/ios/HEXMobile/Settings/FileTransferSettingsPage.swift
+@@ -22,7 +22,7 @@ struct FileTransferSettingsPage: View {
+ 
+     var body: some View {
+         SettingsPageScaffold(title: "文件传输") {
+-            SettingsSectionHeader(title: String(localized: "连接电脑"))
++            SettingsSectionHeader(title: "连接电脑")
+ 
+             SettingsCard {
+                 Picker(String(localized: "传输模式"), selection: $mode) {
+@@ -76,7 +76,7 @@ struct FileTransferSettingsPage: View {
+                 }
+             }
+ 
+-            SettingsSectionHeader(title: String(localized: "发送文件到电脑"))
++            SettingsSectionHeader(title: "发送文件到电脑")
+ 
+             SettingsCard {
+                 Button {
+@@ -107,7 +107,7 @@ struct FileTransferSettingsPage: View {
+                 }
+             }
+ 
+-            SettingsSectionHeader(title: String(localized: "电脑发来的文件"))
++            SettingsSectionHeader(title: "电脑发来的文件")
+ 
+             SettingsCard {
+                 Button {
+@@ -164,7 +164,7 @@ struct FileTransferSettingsPage: View {
+         }
+         .sheet(isPresented: $showingShare) {
+             if let downloadedURL {
+-                ShareSheet(items: [downloadedURL])
++                FileShareSheet(items: [downloadedURL])
+             }
+         }
+     }
+@@ -225,7 +225,7 @@ struct FileTransferSettingsPage: View {
+     }
+ }
+ 
+-private struct ShareSheet: UIViewControllerRepresentable {
++private struct FileShareSheet: UIViewControllerRepresentable {
+     let items: [Any]
+ 
+     func makeUIViewController(context: Context) -> UIActivityViewController {
