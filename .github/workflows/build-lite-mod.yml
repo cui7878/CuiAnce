@@ -1,0 +1,113 @@
+name: Build HexPinyin Lite Mod (unsigned IPA)
+
+# 拉上游 tag 源码 → 应用修改补丁 → 备齐 third_party → 只打 Lite 版未签名 IPA。
+# 产物发布到本仓 Release，用全能签企业证书在手机上签名安装。
+
+on:
+  push:
+    branches: [hexpinyin-lite-mod]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-lite:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Checkout mod repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Checkout upstream HexPinyin tag
+        uses: actions/checkout@v4
+        with:
+          repository: kikozheng27-creator/HexPinyin
+          ref: v9.0.0-pinyin.20261204
+          path: hex
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Apply mod patches and new files
+        working-directory: hex
+        run: |
+          set -euo pipefail
+          for p in ../mod/patches/*.patch; do
+            echo "== $p"
+            git apply --whitespace=nowarn "$p"
+          done
+          cp -R ../mod/new-files/ios/. ios/
+          git status --short
+
+      - name: Prepare third_party at locked commits
+        run: |
+          set -euo pipefail
+          mkdir -p third_party
+          while IFS=$'\t' read -r path url commit _rest; do
+            case "$path" in ''|'#'*|asset) continue ;; esac
+            echo "== $path @ $commit"
+            git clone --quiet "$url" "third_party/$path"
+            git -C "third_party/$path" checkout --quiet "$commit"
+          done < hex/pinyin/third-party.lock
+          (cd third_party/librime && bash install-boost.sh)
+          mkdir -p third_party/models/octagram
+          curl -fsSL --retry 3 -o third_party/models/octagram/zh-hans-t-essay-bgw-compact.gram \
+            "https://github.com/lotem/rime-octagram-data/releases/download/20260712/zh-hans-t-essay-bgw-compact.gram"
+          (cd hex && bash pinyin/scripts/check-third-party.sh models/octagram/zh-hans-t-essay-bgw-compact.gram)
+
+      - name: Install build tools and cleanup model
+        run: |
+          set -euo pipefail
+          brew install xcodegen cmake
+          (cd hex && bash ios/scripts/fetch-cleanup-model.sh)
+
+      - name: Build Lite only (skip Qwen3 Full variant)
+        working-directory: hex
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          s = Path("pinyin/scripts/package.sh").read_text()
+          s = s.replace('"$scripts/zh-asr-setup.sh" verify\n', '')
+          s = s.replace('package_variant full "$prefix" 0\n', '')
+          s = s.replace(
+              'python3 -I "$scripts/altstore-source.py" --base-url "$base_url" --output "$stage/altstore-source.json" \\\n  "$stage"/HexPinyin-*-full.ipa "$stage"/HexPinyin-*-lite.ipa\n',
+              '')
+          s = s.replace('mv "$stage/altstore-source.json" "$dist/"\n', '')
+          s = s.replace('cp "$repo/app/AppIcon.icon/Assets/Image.png" "$stage/hex-pinyin-icon.png"\n', '')
+          s = s.replace('mv "$stage"/*.ipa "$stage"/*.sha256 "$stage/hex-pinyin-icon.png" "$dist/"',
+                        'mv "$stage"/*.ipa "$stage"/*.sha256 "$dist/"')
+          Path("pinyin/scripts/package-lite.sh").write_text(s)
+          PY
+          bash pinyin/scripts/package-lite.sh
+          ls -lh ../dist/
+
+      - name: Rename artifact
+        run: |
+          set -euo pipefail
+          cp dist/HexPinyin-*-lite.ipa HexPinyin-Lite-mod.ipa
+          shasum -a 256 HexPinyin-Lite-mod.ipa | tee HexPinyin-Lite-mod.ipa.sha256
+          ls -lh HexPinyin-Lite-mod.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HexPinyin-Lite-mod
+          path: |
+            HexPinyin-Lite-mod.ipa
+            HexPinyin-Lite-mod.ipa.sha256
+          retention-days: 30
+
+      - name: Publish IPA to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release delete hexpinyin-lite-mod-1 --yes --cleanup-tag 2>/dev/null || true
+          gh release create hexpinyin-lite-mod-1 \
+            HexPinyin-Lite-mod.ipa HexPinyin-Lite-mod.ipa.sha256 \
+            --title "HexPinyin Lite Mod (unsigned)" \
+            --notes "Unsigned Lite IPA built from upstream v9.0.0-pinyin.20261204 + mod patches (pinyin default-on, clipboard history). Sign with QuanNengQian enterprise cert before install."
