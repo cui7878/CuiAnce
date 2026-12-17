@@ -1,7 +1,8 @@
+diff --git a/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift b/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
+index 197fd96..646e403 100644
 --- a/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
 +++ b/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
-@@
-     static func isEnabled(in defaults: UserDefaults?) -> Bool {
+@@ -11,7 +11,9 @@ nonisolated enum PinyinKeyboardExperiment {
          #if targetEnvironment(simulator)
          if let snapshotOverride { return snapshotOverride }
          #endif
@@ -10,3 +11,5 @@
 +        // 未写过该键时默认开（开箱可用）；只有明确存了 false 才关。
 +        return defaults?.object(forKey: key) as? Bool ?? true
      }
+ 
+     #if targetEnvironment(simulator)

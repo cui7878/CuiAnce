@@ -1,6 +1,9 @@
+diff --git a/ios/HEXShared/DictationLanguage.swift b/ios/HEXShared/DictationLanguage.swift
+index 9f6cae6..95ef4d6 100644
 --- a/ios/HEXShared/DictationLanguage.swift
 +++ b/ios/HEXShared/DictationLanguage.swift
-@@
+@@ -39,7 +39,8 @@ nonisolated struct LanguageSettings {
+ 
      /// A BCP 47 identifier such as `nb-NO`, or nil for Automatic.
      var dictationLanguage: String? {
 -        get { defaults?.string(forKey: Key.dictation) }
@@ -8,9 +11,8 @@
 +        get { defaults?.string(forKey: Key.dictation) ?? "zh-Hans" }
          nonmutating set { defaults?.set(newValue, forKey: Key.dictation) }
      }
-@@
-             let languages = stored.compactMap(KeyboardLanguage.init(rawValue:))
-                 .filter { seen.insert($0).inserted }
+ 
+@@ -128,9 +129,9 @@ nonisolated struct LanguageSettings {
                  // 한국어 is ignored while its experiment is off, even if it was stored before.
                  .filter { $0 != .korean || koreanEnabled }
                  .filter { $0 != .simplifiedPinyin || pinyinEnabled } // hex-pinyin
@@ -21,8 +23,9 @@
 +            if languages.isEmpty { return [.simplifiedPinyin, .english] }
 +            return languages
          }
-@@
-     /// The language the space bar last switched to, so the keyboard comes back in it.
+         nonmutating set {
+             var seen = Set<KeyboardLanguage>()
+@@ -163,7 +164,8 @@ nonisolated struct LanguageSettings {
      var currentKeyboardLanguage: KeyboardLanguage? {
          get {
              guard let language = defaults?.string(forKey: Key.currentKeyboardLanguage)
@@ -32,6 +35,3 @@
              let koreanEnabled = KoreanKeyboardExperiment.isEnabled(in: defaults)
              if language == .simplifiedPinyin, !PinyinKeyboardExperiment.isEnabled(in: defaults) {
                  return .english // hex-pinyin
-             }
-             return language == .korean && !koreanEnabled ? nil : language
-         }
