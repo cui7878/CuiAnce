@@ -137,6 +137,7 @@ final class CalculatorPanelView: UIView {
     var onInsert: ((String) -> Void)?
     var onClose: (() -> Void)?
 
+    private let style = PanelStyle.current()
     private let expressionLabel = UILabel()
     private let resultLabel = UILabel()
     private var expression = ""
@@ -152,16 +153,17 @@ final class CalculatorPanelView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .systemBackground
+        backgroundColor = style.background // hex-mod v2: 跟随主题
 
         let title = UILabel()
         title.text = String(localized: "计算器")
         title.font = .systemFont(ofSize: 15, weight: .semibold)
-        title.textColor = .label
+        title.textColor = style.text
 
         let done = UIButton(type: .system)
         done.setTitle(String(localized: "完成"), for: .normal)
         done.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        done.tintColor = style.accent
         done.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
 
         let header = UIStackView(arrangedSubviews: [title, UIView(), done])
@@ -171,7 +173,7 @@ final class CalculatorPanelView: UIView {
         addSubview(header)
 
         expressionLabel.font = .systemFont(ofSize: 22)
-        expressionLabel.textColor = .label
+        expressionLabel.textColor = style.text
         expressionLabel.textAlignment = .right
         expressionLabel.adjustsFontSizeToFitWidth = true
         expressionLabel.minimumScaleFactor = 0.5
@@ -179,7 +181,7 @@ final class CalculatorPanelView: UIView {
         addSubview(expressionLabel)
 
         resultLabel.font = .systemFont(ofSize: 16)
-        resultLabel.textColor = .secondaryLabel
+        resultLabel.textColor = style.secondaryText
         resultLabel.textAlignment = .right
         resultLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(resultLabel)
@@ -209,13 +211,13 @@ final class CalculatorPanelView: UIView {
         bottom.translatesAutoresizingMaskIntoConstraints = false
         addSubview(bottom)
         let equals = makeKey("=")
-        equals.backgroundColor = .systemBlue
-        equals.setTitleColor(.white, for: .normal)
+        equals.backgroundColor = style.key
+        equals.setTitleColor(style.accent, for: .normal)
         bottom.addArrangedSubview(equals)
         let insert = UIButton(type: .system)
         insert.setTitle(String(localized: "上屏结果"), for: .normal)
         insert.titleLabel?.font = .systemFont(ofSize: 17, weight: .semibold)
-        insert.backgroundColor = .systemGreen
+        insert.backgroundColor = style.accent
         insert.setTitleColor(.white, for: .normal)
         insert.layer.cornerRadius = 10
         insert.addTarget(self, action: #selector(insertTapped), for: .touchUpInside)
@@ -237,7 +239,8 @@ final class CalculatorPanelView: UIView {
             grid.topAnchor.constraint(equalTo: resultLabel.bottomAnchor, constant: 8),
             grid.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             grid.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
-            bottom.topAnchor.constraint(equalTo: grid.bottomAnchor, constant: 8),
+            // hex-mod v2: 网格底边锚到底部按钮行，行高均分填满，不再塌陷重叠。
+            grid.bottomAnchor.constraint(equalTo: bottom.topAnchor, constant: -8),
             bottom.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
             bottom.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
             bottom.heightAnchor.constraint(equalToConstant: 44),
@@ -253,9 +256,14 @@ final class CalculatorPanelView: UIView {
         let button = UIButton(type: .system)
         button.setTitle(title, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 20)
-        button.backgroundColor = .secondarySystemBackground
-        button.setTitleColor(.label, for: .normal)
+        button.titleLabel?.adjustsFontSizeToFitWidth = true
+        button.titleLabel?.minimumScaleFactor = 0.7
+        button.titleLabel?.lineBreakMode = .byTruncatingTail
+        button.backgroundColor = style.key
+        let operators: Set<String> = ["÷", "×", "-", "+", "%", "C", "⌫", "(", ")"]
+        button.setTitleColor(operators.contains(title) ? style.accent : style.text, for: .normal)
         button.layer.cornerRadius = 10
+        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
         button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
         return button
     }

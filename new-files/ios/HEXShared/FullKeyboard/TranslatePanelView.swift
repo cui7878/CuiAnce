@@ -19,6 +19,7 @@ final class TranslatePanelView: UIView {
     var onReplace: ((String) -> Void)?
     var onClose: (() -> Void)?
 
+    private let style = PanelStyle.current()
     private let sourceLabel = UILabel()
     private let resultLabel = UILabel()
     private let statusLabel = UILabel()
@@ -33,16 +34,17 @@ final class TranslatePanelView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .systemBackground
+        backgroundColor = style.background // hex-mod v2: 跟随主题
 
         let title = UILabel()
         title.text = String(localized: "离线翻译")
         title.font = .systemFont(ofSize: 15, weight: .semibold)
-        title.textColor = .label
+        title.textColor = style.text
 
         let done = UIButton(type: .system)
         done.setTitle(String(localized: "完成"), for: .normal)
         done.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        done.tintColor = style.accent
         done.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
 
         let header = UIStackView(arrangedSubviews: [title, UIView(), done])
@@ -52,19 +54,19 @@ final class TranslatePanelView: UIView {
         addSubview(header)
 
         sourceLabel.font = .systemFont(ofSize: 14)
-        sourceLabel.textColor = .secondaryLabel
+        sourceLabel.textColor = style.secondaryText
         sourceLabel.numberOfLines = 3
         sourceLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(sourceLabel)
 
         resultLabel.font = .systemFont(ofSize: 17)
-        resultLabel.textColor = .label
+        resultLabel.textColor = style.text
         resultLabel.numberOfLines = 0
         resultLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(resultLabel)
 
         statusLabel.font = .systemFont(ofSize: 12)
-        statusLabel.textColor = .secondaryLabel
+        statusLabel.textColor = style.secondaryText
         statusLabel.numberOfLines = 0
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(statusLabel)
@@ -108,7 +110,8 @@ final class TranslatePanelView: UIView {
     private func configure(_ button: UIButton, title: String, action: Selector) {
         button.setTitle(title, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        button.backgroundColor = .secondarySystemBackground
+        button.backgroundColor = style.key
+        button.setTitleColor(style.text, for: .normal)
         button.layer.cornerRadius = 10
         button.addTarget(self, action: action, for: .touchUpInside)
     }

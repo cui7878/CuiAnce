@@ -11,7 +11,12 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
     var onFetchPCClipboard: ((@escaping @MainActor (String?) -> Void) -> Void)?
     var onSendClipboardImage: ((@escaping @MainActor (Double) -> Void, @escaping @MainActor (Bool) -> Void) -> Void)?
 
+    private let style = PanelStyle.current()
     private let statusLabel = UILabel()
+    // hex-mod v2: 验证码置顶条（点按填入）。
+    private let codeButton = UIButton(type: .system)
+    private var codeButtonHeight: NSLayoutConstraint?
+    private var currentCode: String?
     private var pcClipboardText: String?
 
     private let table = UITableView(frame: .zero, style: .plain)
@@ -20,28 +25,32 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .systemBackground
+        backgroundColor = style.background // hex-mod v2: 跟随主题
 
         let title = UILabel()
         title.text = String(localized: "剪贴板历史")
         title.font = .systemFont(ofSize: 15, weight: .semibold)
-        title.textColor = .label
+        title.textColor = style.text
 
         let clear = UIButton(type: .system)
         clear.setTitle(String(localized: "清空"), for: .normal)
+        clear.tintColor = style.accent
         clear.addTarget(self, action: #selector(clearTapped), for: .touchUpInside)
 
         let done = UIButton(type: .system)
         done.setTitle(String(localized: "完成"), for: .normal)
         done.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        done.tintColor = style.accent
         done.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
 
         // hex-mod: 跨设备入口行（电脑剪贴板 / 发剪贴板图片到电脑）。
         let pcButton = UIButton(type: .system)
         pcButton.setTitle(String(localized: "电脑剪贴板"), for: .normal)
+        pcButton.tintColor = style.accent
         pcButton.addTarget(self, action: #selector(fetchPCClipboard), for: .touchUpInside)
         let imageButton = UIButton(type: .system)
         imageButton.setTitle(String(localized: "发图片到电脑"), for: .normal)
+        imageButton.tintColor = style.accent
         imageButton.addTarget(self, action: #selector(sendClipboardImage), for: .touchUpInside)
         let crossRow = UIStackView(arrangedSubviews: [pcButton, imageButton])
         crossRow.axis = .horizontal
@@ -50,7 +59,7 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
         addSubview(crossRow)
 
         statusLabel.font = .systemFont(ofSize: 12)
-        statusLabel.textColor = .secondaryLabel
+        statusLabel.textColor = style.secondaryText
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(statusLabel)
 
@@ -61,8 +70,21 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
         header.translatesAutoresizingMaskIntoConstraints = false
         addSubview(header)
 
+        codeButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
+        codeButton.backgroundColor = style.key
+        codeButton.setTitleColor(style.text, for: .normal)
+        codeButton.layer.cornerRadius = 10
+        codeButton.isHidden = true
+        codeButton.addTarget(self, action: #selector(codeTapped), for: .touchUpInside)
+        codeButton.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(codeButton)
+        codeButtonHeight = codeButton.heightAnchor.constraint(equalToConstant: 0)
+        codeButtonHeight?.isActive = true
+
         table.dataSource = self
         table.delegate = self
+        table.backgroundColor = style.background
+        table.separatorColor = style.separator
         table.rowHeight = 52
         table.separatorInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
         table.register(UITableViewCell.self, forCellReuseIdentifier: "entry")
@@ -71,7 +93,7 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
 
         emptyLabel.text = String(localized: "还没有复制记录。复制一段文字后打开键盘，这里会出现。")
         emptyLabel.font = .systemFont(ofSize: 13)
-        emptyLabel.textColor = .secondaryLabel
+        emptyLabel.textColor = style.secondaryText
         emptyLabel.textAlignment = .center
         emptyLabel.numberOfLines = 0
         emptyLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -87,7 +109,10 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
             statusLabel.topAnchor.constraint(equalTo: crossRow.bottomAnchor, constant: 2),
             statusLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             statusLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            table.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
+            codeButton.topAnchor.constraint(equalTo: statusLabel.bottomAnchor, constant: 4),
+            codeButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
+            codeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            table.topAnchor.constraint(equalTo: codeButton.bottomAnchor, constant: 4),
             table.leadingAnchor.constraint(equalTo: leadingAnchor),
             table.trailingAnchor.constraint(equalTo: trailingAnchor),
             table.bottomAnchor.constraint(equalTo: bottomAnchor),
@@ -104,9 +129,24 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
 
     func reload() {
         entries = ClipboardHistoryStore.shared.entries
+        // hex-mod v2: 最新复制是验证码时置顶显示，点按直接填入。
+        currentCode = ClipboardHistoryStore.shared.currentVerificationCode()
+        if let currentCode {
+            codeButton.setTitle(String(localized: "验证码 \(currentCode) — 点按填入"), for: .normal)
+            codeButton.isHidden = false
+            codeButtonHeight?.constant = 40
+        } else {
+            codeButton.isHidden = true
+            codeButtonHeight?.constant = 0
+        }
         emptyLabel.isHidden = !entries.isEmpty
         table.isHidden = entries.isEmpty
         table.reloadData()
+    }
+
+    @objc private func codeTapped() {
+        guard let currentCode else { return }
+        onPick?(currentCode)
     }
 
     @objc private func doneTapped() { onClose?() }
@@ -156,7 +196,7 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
             if let self { self.onSendToPC?(self.entries[row].text) }
             done(true)
         }
-        send.backgroundColor = .systemBlue
+        send.backgroundColor = style.accent
         return UISwipeActionsConfiguration(actions: [send])
     }
 
@@ -172,6 +212,9 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
         }
         content.textProperties.numberOfLines = 2
         content.textProperties.font = .systemFont(ofSize: 14)
+        content.textProperties.color = style.text
+        content.secondaryTextProperties.color = style.secondaryText
+        cell.backgroundColor = style.background
         cell.contentConfiguration = content
         return cell
     }

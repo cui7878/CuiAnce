@@ -72,6 +72,58 @@ final class ClipboardHistoryStore {
         save()
     }
 
+    // hex-mod v2: 验证码置顶。复制验证码后工具栏显示验证码，点按填入；
+    // 点关闭后同一份剪贴板不再重复提示（按 changeCount 记）。
+    func currentVerificationCode(pasteboard: UIPasteboard = .general) -> String? {
+        guard KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.verificationCodeChip) ?? true else { return nil }
+        collect(hasFullAccess: true, pasteboard: pasteboard)
+        let dismissed = KeyboardLocalSettings.string(forKey: KeyboardLocalSettings.Key.dismissedCodeChangeCount)
+            .flatMap(Int.init) ?? -1
+        guard pasteboard.changeCount != dismissed else { return nil }
+        guard let text = entries.first?.text else { return nil }
+        return Self.extractVerificationCode(from: text)
+    }
+
+    func dismissVerificationCode(pasteboard: UIPasteboard = .general) {
+        KeyboardLocalSettings.setString(
+            String(pasteboard.changeCount),
+            forKey: KeyboardLocalSettings.Key.dismissedCodeChangeCount
+        )
+    }
+
+    static func extractVerificationCode(from raw: String) -> String? {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        // 关键词后的数字码（短信验证码最常见）。
+        if let code = firstMatch(
+            pattern: "(?:验证码|校验码|动态码|验证代码|code|otp|pin|passcode)[^0-9A-Za-z]{0,12}([0-9]{4,8})",
+            in: text
+        ) { return code }
+        // 关键词后的字母数字混合码（须含数字与字母）。
+        if let code = firstMatch(
+            pattern: "(?:验证码|校验码|动态码|验证代码|code|otp|pin|passcode)[^0-9A-Za-z]{0,12}([A-Za-z0-9]{4,10})",
+            in: text
+        ), code.contains(where: \.isNumber), code.contains(where: \.isLetter) { return code }
+        // 整段就是码（从短信里只复制了码本身）。
+        if text.range(of: "^[0-9]{4,8}$", options: .regularExpression) != nil { return text }
+        if text.range(of: "^[A-Za-z0-9]{4,10}$", options: .regularExpression) != nil,
+           text.contains(where: \.isNumber), text.contains(where: \.isLetter) { return text }
+        // 含验证码关键词的整段短信：取第一个独立数字串兜底。
+        let hasKeyword = ["验证码", "校验码", "动态码", "验证代码"].contains { text.contains($0) }
+        if hasKeyword, let code = firstMatch(pattern: "(?:^|[^0-9])([0-9]{4,8})(?:[^0-9]|$)", in: text) {
+            return code
+        }
+        return nil
+    }
+
+    private static func firstMatch(pattern: String, in text: String) -> String? {
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return nil }
+        let range = NSRange(text.startIndex..., in: text)
+        guard let match = regex.firstMatch(in: text, range: range), match.numberOfRanges > 1,
+              let codeRange = Range(match.range(at: 1), in: text) else { return nil }
+        return String(text[codeRange])
+    }
+
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true

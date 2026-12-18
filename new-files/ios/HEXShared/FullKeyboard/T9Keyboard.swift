@@ -164,6 +164,7 @@ final class T9PanelView: UIView {
     var onPunctuation: ((String) -> Void)?
     var onSwitchToFull: (() -> Void)?
 
+    private let style = PanelStyle.current()
     private let syllableRow = UIScrollView()
     private let syllableStack = UIStackView()
     private let digitsLabel = UILabel()
@@ -172,10 +173,10 @@ final class T9PanelView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .systemBackground
+        backgroundColor = style.background // hex-mod v2: 跟随主题
 
         digitsLabel.font = .systemFont(ofSize: 14, weight: .semibold)
-        digitsLabel.textColor = .secondaryLabel
+        digitsLabel.textColor = style.secondaryText
         digitsLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(digitsLabel)
 
@@ -254,18 +255,18 @@ final class T9PanelView: UIView {
         let button = UIButton(type: .system)
         var title = AttributedString(main)
         title.font = .systemFont(ofSize: 20, weight: .medium)
-        title.foregroundColor = UIColor.label
+        title.foregroundColor = style.text
         if !sub.isEmpty {
             var subText = AttributedString("\n" + sub)
             subText.font = .systemFont(ofSize: 10)
-            subText.foregroundColor = UIColor.secondaryLabel
+            subText.foregroundColor = style.secondaryText
             title.append(subText)
         }
         button.configuration = .plain()
         button.configuration?.attributedTitle = title
         button.titleLabel?.numberOfLines = 2
         button.titleLabel?.textAlignment = .center
-        button.backgroundColor = .secondarySystemBackground
+        button.backgroundColor = style.key
         button.layer.cornerRadius = 10
         button.accessibilityLabel = main
         button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
@@ -279,7 +280,8 @@ final class T9PanelView: UIView {
             let button = UIButton(type: .system)
             button.setTitle(syllable, for: .normal)
             button.titleLabel?.font = .systemFont(ofSize: 15)
-            button.backgroundColor = .tertiarySystemBackground
+            button.backgroundColor = style.card
+            button.setTitleColor(style.text, for: .normal)
             button.layer.cornerRadius = 8
             button.contentEdgeInsets = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
             button.addTarget(self, action: #selector(syllableTapped(_:)), for: .touchUpInside)
