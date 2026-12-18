@@ -1,8 +1,15 @@
 diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
-index 42eac7e..e866a32 100644
+index 42eac7e..7efc2a7 100644
 --- a/ios/HEXMobile/PinyinSnapshotStage.swift
 +++ b/ios/HEXMobile/PinyinSnapshotStage.swift
-@@ -44,6 +44,8 @@ final class PinyinSnapshotCanvas: UIView {
+@@ -38,15 +38,17 @@ final class PinyinSnapshotCanvas: UIView {
+         model.needsGlobeKey = true
+         model.configureFixture(snapshot: KeyboardSnapshot(state: .ready, heartbeat: 100, expiresAt: 1000), now: 100)
+         let autocorrect: AutocorrectEngine?
+-        if state == "regression-suggestions" {
++        if state == "regression-suggestions" || state == "mod-english" { // hex-mod v3
+             autocorrect = AutocorrectEngine(checker: PinyinSnapshotTextChecker(),
+                                            learnedWords: LearnedWordsStore(defaults: nil))
          } else {
              autocorrect = nil
          }
@@ -10,7 +17,11 @@ index 42eac7e..e866a32 100644
 +        Self.applyModLaunchArguments()
          keyboard = FullKeyboardView(model: model, target: target, autocorrect: autocorrect)
          if autocorrect != nil { keyboard.engine.autocorrect.setVocabulary([]) }
-         let language: KeyboardLanguage = state.hasPrefix("regression-") ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin
+-        let language: KeyboardLanguage = state.hasPrefix("regression-") ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin
++        let language: KeyboardLanguage = state.hasPrefix("regression-") || state == "mod-english" ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin // hex-mod v3
+         keyboard.languageOverride = language
+         keyboard.letterLayoutOverride = language.defaultLetterLayout
+         keyboard.hexPlacementOverride = .stripTrailing
 @@ -127,6 +129,24 @@ final class PinyinSnapshotCanvas: UIView {
          writeGeometry(scale: scale)
      }
@@ -47,13 +58,18 @@ index 42eac7e..e866a32 100644
          case "idle", "regression-english":
              break
          case "composing", "expanded", "expanded-paged":
-@@ -173,6 +195,17 @@ final class PinyinSnapshotCanvas: UIView {
+@@ -173,6 +195,22 @@ final class PinyinSnapshotCanvas: UIView {
              keyboard.openEmojiPanel()
          case "regression-suggestions":
              type("hell")
 +        // hex-mod v3: 模拟器逐项验证场景。
 +        case "mod-typing", "mod-bilingual", "mod-joined", "mod-split":
 +            type("nihao")
++        case "mod-english":
++            // hex-mod v3: 英文打字态——建议出现时工具栏应隐藏、建议栏全宽。
++            type("hell")
++        case "mod-idle":
++            break
 +        case "mod-settings":
 +            keyboard.openToolbarEditPanel()
 +        case "mod-calculator":
@@ -293,6 +309,30 @@ index c64f017..16c1b34 100644
          context.saveGState()
          context.translateBy(x: frame.midX, y: frame.midY - 0.67)
          let k = diameter / 19
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+index cccadb7..d339078 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -411,7 +411,9 @@ final class KeyboardStripView: UIView {
+         let showsHint = fullAccessHint || notice != nil
+         show(undoChip, showsUndo && !showsHint)
+         // hex-mod v2: 提示/通知或「撤销听写」占条时工具按钮让位（撤销按钮居中，不再与工具图标重叠）。
+-        toolsSuppressed = showsHint || showsUndo
++        // hex-mod v3: 打字状态（英文建议出现时）工具栏隐藏，候选/建议栏占满该位置；
++        // 拼音组字态已在上方分支抑制工具。组字结束、建议清空后工具栏恢复。
++        toolsSuppressed = showsHint || showsUndo || !suggestions.isEmpty
+         stripIdle = suggestions.isEmpty && statusText == nil && !showsHint && !showsUndo && !showsClipboard
+         refreshToolButtons()
+         let showsClipboard = showsClipboard
+@@ -565,6 +567,8 @@ final class KeyboardStripView: UIView {
+     }
+ 
+     private var visibleToolCount: Int {
++        // hex-mod v3: 工具被抑制（打字/提示/撤销）时建议槽不留工具位，整条候选栏全宽。
++        if toolsSuppressed { return 0 }
+         if stripIdle && !ToolbarToolStore.shared.idleShowsToolbar { return 0 }
+         let pinned = ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess).count
+         let more = ToolbarToolStore.shared.hasUnpinnedTools(hasFullAccess: toolsFullAccess) ? 1 : 0
 diff --git a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
 index 53c387f..daeeffd 100644
 --- a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
