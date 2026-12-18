@@ -1,3 +1,4 @@
+# LinkParse iOS app — XcodeGen spec. Build: .github/workflows/build-linkparse.yml (macos-15, unsigned IPA for QuanNengQian signing).
 name: LinkParse
 options:
   bundleIdPrefix: com.xolny
