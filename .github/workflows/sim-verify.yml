@@ -1,0 +1,156 @@
+name: Simulator Verify (HexPinyin Lite Mod)
+
+on:
+  push:
+    branches: [hexpinyin-lite-mod]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sim-verify:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - name: Checkout mod repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Checkout upstream HexPinyin tag
+        uses: actions/checkout@v4
+        with:
+          repository: kikozheng27-creator/HexPinyin
+          ref: v9.0.0-pinyin.20261204
+          path: hex
+
+      - name: Select newest Xcode 26 if available
+        run: |
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
+          xcodebuild -version
+          xcrun simctl list devices available | head -n 60
+
+      - name: Apply mod patches and new files
+        working-directory: hex
+        run: |
+          set -euo pipefail
+          for p in ../mod/patches/*.patch; do
+            echo "== $p"
+            git apply --whitespace=nowarn "$p"
+          done
+          cp -R ../mod/new-files/ios/. ios/
+          git status --short
+
+      - name: Prepare third_party at locked commits
+        run: |
+          set -euo pipefail
+          mkdir -p third_party
+          while IFS=$'\t' read -r path url commit _rest; do
+            case "$path" in ''|'#'*|asset) continue ;; esac
+            echo "== $path @ $commit"
+            git clone --quiet "$url" "third_party/$path"
+            git -C "third_party/$path" checkout --quiet "$commit"
+          done < hex/pinyin/third-party.lock
+          (cd third_party/librime && bash install-boost.sh)
+          mkdir -p third_party/models/octagram
+          curl -fsSL --retry 3 -o third_party/models/octagram/zh-hans-t-essay-bgw-compact.gram \
+            "https://github.com/lotem/rime-octagram-data/releases/download/20260712/zh-hans-t-essay-bgw-compact.gram"
+          (cd hex && bash pinyin/scripts/check-third-party.sh models/octagram/zh-hans-t-essay-bgw-compact.gram)
+
+      - name: Install build tools and cleanup model
+        run: |
+          set -euo pipefail
+          brew install xcodegen cmake
+          (cd hex && bash ios/scripts/fetch-cleanup-model.sh)
+
+      - name: Build for iOS Simulator
+        working-directory: hex
+        run: |
+          set -euo pipefail
+          cd ios && xcodegen generate && cd ..
+          xcodebuild -project ios/HEXMobile.xcodeproj -scheme HEXMobile \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath ../sim-derived \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            build 2>&1 | tail -n 60
+          find ../sim-derived -name "*.app" -maxdepth 6 | head
+
+      - name: Boot simulators and capture screenshots
+        run: |
+          set -euo pipefail
+          APP=$(find sim-derived -name "HEX.app" -maxdepth 6 | head -n 1)
+          if [ -z "$APP" ]; then APP=$(find sim-derived -name "*.app" -maxdepth 6 | head -n 1); fi
+          echo "APP=$APP"
+          BUNDLE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
+          echo "BUNDLE=$BUNDLE"
+          mkdir -p shots
+          xcrun simctl list devices available | head -n 40
+
+          boot() {
+            local name="$1"
+            local udid
+            udid=$(xcrun simctl list devices available | grep -F "$name (" | head -n 1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+            echo "boot $name -> $udid"
+            xcrun simctl boot "$udid" 2>/dev/null || true
+            xcrun simctl bootstatus "$udid" -b
+            echo "$udid"
+          }
+
+          shot() {
+            local udid="$1" file="$2"; shift 2
+            xcrun simctl terminate "$udid" "$BUNDLE" 2>/dev/null || true
+            xcrun simctl launch "$udid" "$BUNDLE" "$@" || true
+            sleep 6
+            xcrun simctl io "$udid" screenshot "shots/$file"
+            echo "shot $file"
+          }
+
+          pick() {
+            local list
+            list=$(xcrun simctl list devices available | sed -E 's/^[[:space:]]+//' | grep -E '\([0-9A-F-]{36}\)')
+            for pat in "$@"; do
+              local hit
+              hit=$(echo "$list" | grep -E "$pat" | head -n 1 | sed -E 's/ \([0-9A-F-]{36}\).*//')
+              if [ -n "$hit" ]; then echo "$hit"; return 0; fi
+            done
+            return 1
+          }
+          PHONE_NAME=$(pick 'iPhone 17 Pro Max' 'iPhone .*Pro Max' 'iPhone')
+          PAD_NAME=$(pick 'iPad Pro 13-inch' 'iPad Pro' 'iPad')
+          echo "PHONE_NAME=$PHONE_NAME PAD_NAME=$PAD_NAME"
+          PHONE=$(boot "$PHONE_NAME")
+          PAD=$(boot "$PAD_NAME")
+
+          for UDID in "$PHONE" "$PAD"; do
+            xcrun simctl install "$UDID" "$APP"
+          done
+
+          shot "$PHONE" main-phone-home.png
+          shot "$PAD" main-pad-home.png
+          shot "$PHONE" kb-phone-cocoa-light.png --snap-state full-keyboard-pinyin-mod-typing --mod-theme cocoa
+          shot "$PHONE" kb-phone-cocoa-dark.png --snap-state full-keyboard-pinyin-mod-typing-dark --mod-theme cocoa
+          shot "$PHONE" kb-phone-inkteal-light.png --snap-state full-keyboard-pinyin-mod-typing --mod-theme inkTeal
+          shot "$PAD" kb-inner-joined.png --snap-state full-keyboard-pinyin-mod-joined --pinyin-inner-layout --mod-theme cocoa --mod-joins on
+          shot "$PAD" kb-inner-split.png --snap-state full-keyboard-pinyin-mod-split --pinyin-inner-layout --mod-theme cocoa --mod-joins off
+          shot "$PHONE" kb-phone-idle.png --snap-state full-keyboard-pinyin-mod-idle --mod-theme cocoa
+          shot "$PHONE" kb-phone-typing-pinyin.png --snap-state full-keyboard-pinyin-mod-typing --mod-theme cocoa
+          shot "$PHONE" kb-phone-typing-english.png --snap-state full-keyboard-pinyin-mod-english --mod-theme cocoa
+          shot "$PHONE" kb-phone-bilingual.png --snap-state full-keyboard-pinyin-mod-bilingual --mod-theme cocoa --mod-bilingual-seed
+          shot "$PHONE" panel-phone-settings.png --snap-state full-keyboard-pinyin-mod-settings --mod-theme cocoa
+          shot "$PAD" panel-inner-settings.png --snap-state full-keyboard-pinyin-mod-settings --pinyin-inner-layout --mod-theme cocoa
+          shot "$PHONE" panel-phone-calculator.png --snap-state full-keyboard-pinyin-mod-calculator --mod-theme cocoa
+          shot "$PHONE" panel-phone-translate.png --snap-state full-keyboard-pinyin-mod-translate --mod-theme cocoa
+          shot "$PHONE" panel-phone-clipboard.png --snap-state full-keyboard-pinyin-mod-clipboard --mod-theme cocoa
+
+          ls -lh shots/
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sim-shots
+          path: shots/
+          retention-days: 30
+          if-no-files-found: ignore
