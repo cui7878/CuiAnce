@@ -1,0 +1,15 @@
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -391,9 +391,10 @@
+         guard let typing = LiveFieldTyping(target: target) else { return }
+         func cycle() {
+             for words in ["你", "你好", "你好世", "你好世界"] { typing.show(words) }
+-            typing.finish("你好世界。")
++            _ = typing.takeBack()
++            target.insertText("你好世界。")
+             DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+-                target.text = ""
++                while target.hasText { target.deleteBackward() }
+                 cycle()
+             }
+         }
