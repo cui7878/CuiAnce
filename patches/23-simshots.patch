@@ -1,8 +1,8 @@
 diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
-index 0e67c08..bad0a21 100755
+index 0e67c08..fd6d9dc 100755
 --- a/pinyin/scripts/package.sh
 +++ b/pinyin/scripts/package.sh
-@@ -204,3 +204,168 @@ done
+@@ -204,3 +204,191 @@ done
  mv "$stage"/*.ipa "$stage"/*.sha256 "$stage/hex-pinyin-icon.png" "$dist/"
  mv "$stage/altstore-source.json" "$dist/"
  printf 'Packages and source: %s\n' "$dist"
@@ -139,11 +139,34 @@ index 0e67c08..bad0a21 100755
 +      echo "cpu $label pid=$pid t0=$t0 t1=$t1 wall=${secs}s" >> "$SHOTS/cpu.txt"
 +    }
 +    : > "$SHOTS/cpu.txt"
++    # Gate 6 (heat audit): three 60s scenarios — idle / continuous typing / dictation loop.
 +    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
 +    xcrun simctl launch "$UDID" "$BUNDLE" ${S}mod-idle >/dev/null 2>&1 || true
 +    sleep 5
-+    cpu_sample idle 30
-+    cpu_sample typing 30
++    cpu_sample idle 60
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" ${S}mod-typing-loop >/dev/null 2>&1 || true
++    sleep 5
++    cpu_sample typing 60
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" ${S}mod-dictation-loop >/dev/null 2>&1 || true
++    sleep 5
++    cpu_sample dictation 60
++    python3 - "$SHOTS/cpu.txt" <<'PYEOF'
++import sys, re
++def secs(t):
++    parts = [float(x) for x in t.split(":")]
++    return parts[0]*60+parts[1] if len(parts)==2 else parts[0]*3600+parts[1]*60+parts[2]
++out=[]
++for line in open(sys.argv[1]):
++    m = re.search(r"cpu (\w+) pid=\d+ t0=(\S+) t1=(\S+) wall=(\d+)s", line)
++    if m:
++        label,t0,t1,wall = m.group(1),m.group(2),m.group(3),int(m.group(4))
++        pct = (secs(t1)-secs(t0))/wall*100
++        out.append(f"cpu_pct {label} {pct:.2f}")
++open(sys.argv[1],"a").write("\n".join(out)+"\n")
++print("\n".join(out))
++PYEOF
 +    ls -lh "$SHOTS/"
 +  ) > "$sim_log" 2>&1
 +  sim_rc=$?

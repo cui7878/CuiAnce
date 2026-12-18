@@ -63,7 +63,7 @@ index 39a0eab..fe9075b 100644
          if !isShown, fullKeyboard?.engine.pinyin.isDisappearing == true {
              showKeyboardSurface()
 diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
-index 7efc2a7..7c81680 100644
+index 7efc2a7..78a9a91 100644
 --- a/ios/HEXMobile/PinyinSnapshotStage.swift
 +++ b/ios/HEXMobile/PinyinSnapshotStage.swift
 @@ -145,6 +145,26 @@ final class PinyinSnapshotCanvas: UIView {
@@ -93,7 +93,7 @@ index 7efc2a7..7c81680 100644
      }
  
      private func tap(_ kind: KeyKind) {
-@@ -201,14 +221,38 @@ final class PinyinSnapshotCanvas: UIView {
+@@ -201,14 +221,46 @@ final class PinyinSnapshotCanvas: UIView {
          case "mod-english":
              // hex-mod v3: 英文打字态——建议出现时工具栏应隐藏、建议栏全宽。
              type("hell")
@@ -130,10 +130,18 @@ index 7efc2a7..7c81680 100644
 +        // 记录首字延迟与停录前已流式上屏、最终文本无重复。
 +        case "mod-dictation":
 +            runDictationReplay()
++        case "mod-typing-loop":
++            // hex-mod v4（发热门禁⑥）: 持续输入负载——循环打拼音、选词、删除，
++            // 供模拟器 60s CPU 采样。
++            runTypingLoop()
++        case "mod-dictation-loop":
++            // hex-mod v4（发热门禁⑥）: 听写回放循环——反复 partial→final，
++            // 供 60s CPU 采样（真机 ASR 本体发热需真机验证，报告标注边界）。
++            runDictationLoop()
          case "mod-clipboard":
              keyboard.openClipboardHistoryPanel()
          default:
-@@ -253,6 +297,28 @@ final class PinyinSnapshotCanvas: UIView {
+@@ -253,6 +305,64 @@ final class PinyinSnapshotCanvas: UIView {
          precondition(laterPageCandidateVisible, "Snapshot later-page candidate is outside the bar viewport")
      }
  
@@ -142,6 +150,42 @@ index 7efc2a7..7c81680 100644
 +    private var dictationFirstInsertMs: Double = -1
 +    private var dictationStreamedBeforeStop = false
 +    private var dictationFinalText = ""
++
++    private func runTypingLoop() {
++        let engine = keyboard.engine
++        let letters = Array("nihaoshijie")
++        var index = 0
++        func step() {
++            if index < letters.count {
++                _ = engine.typePinyinLetter(String(letters[index]))
++                index += 1
++                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { step() }
++            } else {
++                if let state = engine.pinyin.candidates, state.itemCount > 0 {
++                    _ = engine.choosePinyinCandidate(.native(0), revision: state.revision)
++                }
++                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
++                    for _ in 0..<4 { engine.deleteBackward() }
++                    index = 0
++                    step()
++                }
++            }
++        }
++        step()
++    }
++
++    private func runDictationLoop() {
++        guard let typing = LiveFieldTyping(target: target) else { return }
++        func cycle() {
++            for words in ["你", "你好", "你好世", "你好世界"] { typing.show(words) }
++            typing.finish("你好世界。")
++            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
++                target.text = ""
++                cycle()
++            }
++        }
++        cycle()
++    }
 +
 +    private func runDictationReplay() {
 +        guard let typing = LiveFieldTyping(target: target) else { return }
@@ -162,7 +206,7 @@ index 7efc2a7..7c81680 100644
      private func updateComposer() {
          let text = NSMutableAttributedString(string: target.text.isEmpty && target.marked.isEmpty
                                               ? "  信息" : "  " + target.text)
-@@ -279,7 +345,36 @@ final class PinyinSnapshotCanvas: UIView {
+@@ -279,7 +389,36 @@ final class PinyinSnapshotCanvas: UIView {
              "pinyinExperiment": PinyinKeyboardExperiment.isEnabled,
              "fitScale": scale, "split": layout.isSplit,
              "substitute": substitutesInnerGeometry,
