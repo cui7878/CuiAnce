@@ -1,0 +1,123 @@
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 0e67c08..bef38d9 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -204,3 +204,118 @@ done
+ mv "$stage"/*.ipa "$stage"/*.sha256 "$stage/hex-pinyin-icon.png" "$dist/"
+ mv "$stage/altstore-source.json" "$dist/"
+ printf 'Packages and source: %s\n' "$dist"
++
++# hex-mod sim-verify (patch 23, 2026-12-18): after packaging, build the
++# simulator app, capture verification screenshots and push them (plus log and
++# status) to branch sim-shots-out of the mod repo. Never fails the IPA build:
++# outcome is recorded in sim-shots/sim-status.txt on that branch.
++(
++  set +e
++  sim_log="$repo/../sim-verify.log"
++  sim_status="FAIL"
++  {
++    set -x
++    export HEXPY_THIRD_PARTY="$third_party"
++    cd "$repo/ios" || exit 11
++    xcodegen generate || exit 12
++    test -d HEXMobile.xcodeproj || exit 13
++    resolved="HEXMobile.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
++    mkdir -p "$(dirname "$resolved")"
++    cp Package.resolved "$resolved"
++    xcodebuild -project HEXMobile.xcodeproj -scheme HEXMobile \
++      -destination 'generic/platform=iOS Simulator' \
++      -derivedDataPath "$repo/../sim-derived" \
++      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
++      build || exit 14
++    APP=$(find "$repo/../sim-derived" -name "HEX.app" -maxdepth 6 | head -n 1)
++    if [ -z "$APP" ]; then APP=$(find "$repo/../sim-derived" -name "*.app" -maxdepth 6 | head -n 1); fi
++    test -n "$APP" || exit 15
++    BUNDLE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
++    SHOTS="$repo/../sim-shots"
++    mkdir -p "$SHOTS"
++    xcrun simctl list devices available | head -n 40
++
++    boot() {
++      local name="$1"
++      local udid
++      udid=$(xcrun simctl list devices available | grep -F "$name (" | head -n 1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
++      test -n "$udid"
++      echo "boot $name -> $udid" >&2
++      xcrun simctl boot "$udid" >/dev/null 2>&1 || true
++      xcrun simctl bootstatus "$udid" -b >&2
++      printf '%s\n' "$udid"
++    }
++
++    shot() {
++      local udid="$1" file="$2"; shift 2
++      xcrun simctl terminate "$udid" "$BUNDLE" 2>/dev/null || true
++      xcrun simctl launch "$udid" "$BUNDLE" "$@" || true
++      sleep 6
++      xcrun simctl io "$udid" screenshot "$SHOTS/$file"
++      echo "shot $file"
++    }
++
++    pick() {
++      local list
++      list=$(xcrun simctl list devices available | sed -E 's/^[[:space:]]+//' | grep -E '\([0-9A-F-]{36}\)')
++      for pat in "$@"; do
++        local hit
++        hit=$(echo "$list" | grep -E "$pat" | head -n 1 | sed -E 's/ \([0-9A-F-]{36}\).*//')
++        if [ -n "$hit" ]; then echo "$hit"; return 0; fi
++      done
++      return 1
++    }
++    PHONE_NAME=$(pick 'iPhone 17 Pro Max' 'iPhone .*Pro Max' 'iPhone') || exit 16
++    PAD_NAME=$(pick 'iPad Pro 13-inch' 'iPad Pro' 'iPad') || exit 17
++    echo "PHONE_NAME=$PHONE_NAME PAD_NAME=$PAD_NAME"
++    PHONE=$(boot "$PHONE_NAME") || exit 18
++    PAD=$(boot "$PAD_NAME") || exit 19
++
++    for UDID in "$PHONE" "$PAD"; do
++      xcrun simctl install "$UDID" "$APP" || exit 20
++    done
++
++    shot "$PHONE" main-phone-home.png
++    shot "$PAD" main-pad-home.png
++    shot "$PHONE" kb-phone-cocoa-light.png --snap-state full-keyboard-pinyin-mod-typing --mod-theme cocoa
++    shot "$PHONE" kb-phone-cocoa-dark.png --snap-state full-keyboard-pinyin-mod-typing-dark --mod-theme cocoa
++    shot "$PHONE" kb-phone-inkteal-light.png --snap-state full-keyboard-pinyin-mod-typing --mod-theme inkTeal
++    shot "$PAD" kb-inner-joined.png --snap-state full-keyboard-pinyin-mod-joined --pinyin-inner-layout --mod-theme cocoa --mod-joins on
++    shot "$PAD" kb-inner-split.png --snap-state full-keyboard-pinyin-mod-split --pinyin-inner-layout --mod-theme cocoa --mod-joins off
++    shot "$PHONE" kb-phone-idle.png --snap-state full-keyboard-pinyin-mod-idle --mod-theme cocoa
++    shot "$PHONE" kb-phone-typing-pinyin.png --snap-state full-keyboard-pinyin-mod-typing --mod-theme cocoa
++    shot "$PHONE" kb-phone-typing-english.png --snap-state full-keyboard-pinyin-mod-english --mod-theme cocoa
++    shot "$PHONE" kb-phone-bilingual.png --snap-state full-keyboard-pinyin-mod-bilingual --mod-theme cocoa --mod-bilingual-seed
++    shot "$PHONE" panel-phone-settings.png --snap-state full-keyboard-pinyin-mod-settings --mod-theme cocoa
++    shot "$PAD" panel-inner-settings.png --snap-state full-keyboard-pinyin-mod-settings --pinyin-inner-layout --mod-theme cocoa
++    shot "$PHONE" panel-phone-calculator.png --snap-state full-keyboard-pinyin-mod-calculator --mod-theme cocoa
++    shot "$PHONE" panel-phone-translate.png --snap-state full-keyboard-pinyin-mod-translate --mod-theme cocoa
++    shot "$PHONE" panel-phone-clipboard.png --snap-state full-keyboard-pinyin-mod-clipboard --mod-theme cocoa
++    ls -lh "$SHOTS/"
++  } > "$sim_log" 2>&1
++  sim_rc=$?
++  if [ "$sim_rc" -eq 0 ]; then sim_status="OK"; fi
++  echo "sim-verify rc=$sim_rc status=$sim_status"
++  tail -n 40 "$sim_log"
++  # Push results to mod repo branch sim-shots-out (checkout credentials persist).
++  if [ -d "$repo/../mod/.git" ]; then
++    (
++      cd "$repo/../mod" || exit 1
++      git config user.email "sim-verify@github-actions"
++      git config user.name "sim-verify"
++      git checkout -B sim-shots-out
++      rm -rf sim-shots
++      mkdir -p sim-shots
++      cp -R "$repo/../sim-shots/." sim-shots/ 2>/dev/null
++      cp "$sim_log" sim-shots/sim-verify.log 2>/dev/null
++      printf 'status=%s rc=%s time=%s\n' "$sim_status" "$sim_rc" "$(date -u +%FT%TZ)" > sim-shots/sim-status.txt
++      ls -lh sim-shots/ >> sim-shots/sim-status.txt
++      git add sim-shots
++      git commit -m "sim-verify screenshots ($sim_status)" || true
++      git push -f origin sim-shots-out
++    ) || echo "sim-shots push failed"
++  else
++    echo "mod checkout not found; screenshots left on runner only"
++  fi
++  true
++)
