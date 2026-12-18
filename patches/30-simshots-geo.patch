@@ -1,0 +1,16 @@
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -268,8 +268,11 @@
+       container=$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data 2>/dev/null)
+       local found=""
+       if [ -n "$container" ]; then
+-        found=$(find "$container" -name "*.json" -newer "$SHOTS/.mark" 2>/dev/null | head -n 1)
+-        if [ -z "$found" ]; then found=$(find "$container" -name "*geometry*" 2>/dev/null | head -n 1); fi
++        # hex-mod v4 patch30: 几何文件固定为 Documents/pinyin-snapshot.json；
++        # 旧逻辑 find 任意新 JSON 会误抓 KeyboardLocalSettings 等设置文件。
++        local snap="$container/Documents/pinyin-snapshot.json"
++        if [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ]; then found="$snap"; fi
++        if [ -z "$found" ]; then found=$(find "$container" -name "pinyin-snapshot.json" -newer "$SHOTS/.mark" 2>/dev/null | head -n 1); fi
+       fi
+       if [ -n "$found" ]; then cp "$found" "$out"; else echo '{}' > "$out"; fi
+       echo "geo $1 <- ${found:-none}"
