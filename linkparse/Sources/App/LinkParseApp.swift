@@ -46,13 +46,6 @@ private struct BottomTabBarController: UIViewControllerRepresentable {
 
     func makeUIViewController(context: Context) -> UITabBarController {
         let tabBar = UITabBarController()
-        // iOS 27.1 SDK adapts UITabBarController to a side-rail pill on the Duo
-        // (run 50403284799: both displays showed a floating vertical pill).
-        // Forcing compact horizontal size class on the controller and its
-        // tabBar disables the sidebar adaptation, keeping the classic
-        // full-width bottom bar in both folded and unfolded forms.
-        tabBar.traitOverrides.horizontalSizeClass = .compact
-        tabBar.tabBar.traitOverrides.horizontalSizeClass = .compact
         tabBar.viewControllers = [
             host(ParseView(), title: "解析", image: "link"),
             host(DownloadsView(), title: "下载", image: "arrow.down.circle"),
