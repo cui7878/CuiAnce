@@ -157,7 +157,7 @@ diff --git a/ios/HEXShared/DictationTranslation.swift b/ios/HEXShared/DictationT
 diff --git a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift b/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
 --- a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
 +++ b/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
-@@ -12,7 +12,28 @@
+@@ -12,8 +12,29 @@
      case symbols
      case flags
  
@@ -171,6 +171,7 @@ diff --git a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift b/ios/HEXShared
 +    }
 +
      var title: String {
+-        switch self {
 +        if Self.prefersChinese {
 +            switch self {
 +            case .smileysPeople: return "笑脸与人物"
@@ -183,9 +184,10 @@ diff --git a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift b/ios/HEXShared
 +            case .flags: return "旗帜"
 +            }
 +        }
-         switch self {
++        return switch self {
          case .smileysPeople: "Smileys and people"
          case .animalsNature: "Animals and nature"
+         case .foodDrink: "Food and drink"
 @@ -404,6 +425,10 @@
      /// keywords. Whole name words first, then name prefixes, then keywords, each in catalog
      /// order, with `boost` (your use, 0...1) between equals.
