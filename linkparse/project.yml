@@ -19,8 +19,8 @@ targets:
         excludes:
           - "Info.plist"
           - "Assets.xcassets"
-    resources:
-      - Sources/App/Assets.xcassets
+      - path: Sources/App/Assets.xcassets
+        buildPhase: resources
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.xolny.linkparse
