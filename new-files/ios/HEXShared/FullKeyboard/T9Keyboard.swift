@@ -206,6 +206,7 @@ final class T9PanelView: UIView {
     var onSwitchToFull: (() -> Void)?
 
     private let style = PanelStyle.current()
+    private var returnButton: UIButton? // hex-mod v4: 回车键（文案随回车发送开关）
     private let syllableRow = UIScrollView()
     private let syllableStack = UIStackView()
     private let digitsLabel = UILabel()
@@ -262,7 +263,9 @@ final class T9PanelView: UIView {
         bottom.addArrangedSubview(makeKey(main: "符号", sub: ""))
         let space = makeKey(main: "空格", sub: "")
         bottom.addArrangedSubview(space)
-        bottom.addArrangedSubview(makeKey(main: "回车", sub: ""))
+        let returnKey = makeKey(main: "回车", sub: "")
+        returnButton = returnKey // hex-mod v4
+        bottom.addArrangedSubview(returnKey)
         bottom.addArrangedSubview(makeKey(main: "全键盘", sub: ""))
 
         NSLayoutConstraint.activate([
@@ -312,6 +315,16 @@ final class T9PanelView: UIView {
         button.accessibilityLabel = main
         button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
         return button
+    }
+
+    // hex-mod v4: 回车发送——九宫格回车键文案跟随宿主 App（发送/搜索…/回车）。
+    // accessibilityLabel 保持「回车」作点按路由标识，只换可见标题。
+    func setReturnLabel(_ label: String) {
+        guard let returnButton else { return }
+        var title = AttributedString(label)
+        title.font = .systemFont(ofSize: 20, weight: .medium)
+        title.foregroundColor = style.keyText
+        returnButton.configuration?.attributedTitle = title
     }
 
     func update(digits: String, syllableOptions: [String]) {
