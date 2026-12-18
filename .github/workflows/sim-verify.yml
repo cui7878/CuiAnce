@@ -1,0 +1,68 @@
+name: Simulator Verify (HexPinyin Lite Mod)
+
+# 在 iOS Simulator 上构建并截图验证五项必修：
+# 主 App 展开全宽 / 键盘底色按原版 / 展开合并键盘 / 面板排版 / 双行候选。
+# 设备近似：iPhone 17 Pro Max ≈ Duo 折叠，iPad Pro 13-inch ≈ Duo 展开宽度；
+# 键盘场景另用 --pinyin-inner-layout 精确注入 Duo 展开几何 951×669。
+# 截图作为 artifact sim-shots 上传。
+
+on:
+  push:
+    branches: [hexpinyin-lite-mod]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sim-verify:
+    runs-on: macos-26
+    timeout-minutes: 120
+    steps:
+      - name: Checkout mod repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Checkout upstream HexPinyin tag
+        uses: actions/checkout@v4
+        with:
+          repository: kikozheng27-creator/HexPinyin
+          ref: v9.0.0-pinyin.20261204
+          path: hex
+
+      - name: Show Xcode version
+        run: xcodebuild -version
+
+      - name: Apply mod patches and new files
+        working-directory: hex
+        run: |
+          set -euo pipefail
+          for p in ../mod/patches/*.patch; do
+            echo "== $p"
+            git apply --whitespace=nowarn "$p"
+          done
+          cp -R ../mod/new-files/ios/. ios/
+          git status --short
+
+      - name: Prepare third_party at locked commits
+        run: |
+          set -euo pipefail
+          mkdir -p third_party
+          while IFS=$'\t' read -r path url commit _rest; do
+            case "$path" in ''|'#'*|asset) continue ;; esac
+            echo "== $path @ $commit"
+            git clone --quiet "$url" "third_party/$path"
+            git -C "third_party/$path" checkout --quiet "$commit"
+          done < hex/pinyin/third-party.lock
+          (cd third_party/librime && bash install-boost.sh)
+          mkdir -p third_party/models/octagram
+          curl -fsSL --retry 3 -o third_party/models/octagram/zh-hans-t-essay-bgw-compact.gram \
+            "https://github.com/lotem/rime-octagram-data/releases/download/20260712/zh-hans-t-essay-bgw-compact.gram"
+          (cd hex && bash pinyin/scripts/check-third-party.sh models/octagram/zh-hans-t-essay-bgw-compact.gram)
+
+      - name: Install build tools and cleanup model
+        run: |
+          set -euo pipefail
+          brew install xcodegen cmake
+          (cd hex && bash ios/scripts/fetch-cleanup-model
