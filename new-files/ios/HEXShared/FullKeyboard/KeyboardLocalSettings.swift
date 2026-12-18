@@ -26,6 +26,7 @@ nonisolated enum KeyboardLocalSettings {
         static let heightScale = "heightScale" // hex-mod v4: 键盘高度系数
         static let liveDictationTyping = "liveDictationTyping" // hex-mod v4
         static let liveDictationPreview = "liveDictationPreview" // hex-mod v4
+        static let returnSend = "returnSend" // hex-mod v4: 回车发送
     }
 
     /// 当前进程是否为键盘扩展（.appex）。键盘侧设置只在扩展里读写，
@@ -123,6 +124,12 @@ nonisolated enum KeyboardLocalSettings {
         let value = double(forKey: Key.heightScale) ?? 1.0
         return CGFloat(min(1.3, max(0.7, value)))
     }
+
+    // hex-mod v4: 回车发送（默认开）——开启时回车键跟随宿主 App 的
+    // returnKeyType 显示发送/搜索/前往/完成等文案，关闭时恒为换行箭头。
+    static var returnSendEnabled: Bool {
+        bool(forKey: Key.returnSend) ?? true
+    }
 }
 
 // hex-mod v3: 新增功能面板（计算器/剪贴板/翻译/设置/展开面板）的配色与
@@ -145,40 +152,14 @@ struct PanelStyle {
     static var appearanceIsDark: Bool?
 
     static func current() -> PanelStyle {
-        let theme = KeyboardThemeStore.shared.effectiveTheme
-        // hex-mod v3: mod 主题（深棕/墨青）面板底色跟随外观，与原版键盘底色
-        // 同一逻辑（FullKeyboardPalette.backdrop）；按键仍用主题色。
-        if theme.keepsSystemBackground, let colors = theme.colors {
-            let isDark = appearanceIsDark ?? (UITraitCollection.current.userInterfaceStyle == .dark)
-            let palette = FullKeyboardPalette(isDark: isDark, theme: theme)
-            return PanelStyle(
-                background: palette.backdrop,
-                card: palette.popupFill,
-                key: colors.keyFill,
-                keyText: palette.keyText,
-                text: palette.textBase,
-                secondaryText: palette.textMuted,
-                separator: palette.separator,
-                accent: colors.actionFill
-            )
-        }
-        if let colors = theme.colors {
-            let ink: UIColor = colors.isDark ? .white : .black
-            return PanelStyle(
-                background: colors.background,
-                card: colors.popupFill,
-                key: colors.keyFill,
-                keyText: ink,
-                text: ink,
-                secondaryText: ink.withAlphaComponent(0.62),
-                separator: ink.withAlphaComponent(0.14),
-                accent: colors.actionFill
-            )
-        }
+        // hex-mod v4 patch27: 设置面板恒系统外观；按键颜色只影响 key/keyText
+        // （色块与按键预览），背景/卡片/强调色不随按键颜色染色。
+        let choice = KeyColorStore.shared.effective
         return PanelStyle(
             background: .systemBackground,
             card: .secondarySystemBackground,
-            key: .secondarySystemBackground,
+            key: choice?.fill ?? .secondarySystemBackground,
+            keyText: choice.map { $0.isLightKey ? .black : .white } ?? .label,
             text: .label,
             secondaryText: .secondaryLabel,
             separator: .separator,

@@ -1,0 +1,223 @@
+diff --git a/ios/HEXKeyboard/KeyboardViewController.swift b/ios/HEXKeyboard/KeyboardViewController.swift
+index fe9075b..731dcc3 100644
+--- a/ios/HEXKeyboard/KeyboardViewController.swift
++++ b/ios/HEXKeyboard/KeyboardViewController.swift
+@@ -1601,7 +1601,8 @@ final class KeyboardViewController: UIInputViewController {
+         // No interface style override: iOS already gives the keyboard the field's appearance
+         // (a field that asks for a dark keyboard gets dark traits in light mode, like the system
+         // keyboard), while the document proxy's `keyboardAppearance` can go stale.
+-        let nextReturn = ReturnKeyStyle(textDocumentProxy.returnKeyType)
++        // hex-mod v4: 听写条回车键同样跟随「回车发送」开关。
++        let nextReturn = ReturnKeyStyle(textDocumentProxy.returnKeyType, sendLabelsEnabled: KeyboardLocalSettings.returnSendEnabled)
+         if viewModel.returnKey != nextReturn {
+             viewModel.returnKey = nextReturn
+         }
+diff --git a/ios/HEXMobile/PinyinSnapshotFixture.swift b/ios/HEXMobile/PinyinSnapshotFixture.swift
+index c6f48af..5034f04 100644
+--- a/ios/HEXMobile/PinyinSnapshotFixture.swift
++++ b/ios/HEXMobile/PinyinSnapshotFixture.swift
+@@ -13,7 +13,19 @@ final class PinyinSnapshotTarget: KeyboardTextTarget {
+     var keyboardAppearance: UIKeyboardAppearance? { field.keyboardAppearance }
+     var autocapitalizationType: UITextAutocapitalizationType? { UITextAutocapitalizationType.none }
+     var keyboardType: UIKeyboardType? { .default }
+-    var returnKeyType: UIReturnKeyType? { .default }
++    // hex-mod v4: --mod-return-key send|search|go|done|default 设定宿主
++    // returnKeyType，供回车发送门禁截图（缺省 .default）。
++    var returnKeyType: UIReturnKeyType? {
++        let args = ProcessInfo.processInfo.arguments
++        guard let i = args.firstIndex(of: "--mod-return-key"), i + 1 < args.count else { return .default }
++        switch args[i + 1] {
++        case "send": return .send
++        case "search": return .search
++        case "go": return .go
++        case "done": return .done
++        default: return .default
++        }
++    }
+     var smartQuotesType: UITextSmartQuotesType? { nil }
+     var smartDashesType: UITextSmartDashesType? { nil }
+     var documentContextAfterInput: String? { field.documentContextAfterInput }
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 78a9a91..3f455cd 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -159,6 +159,10 @@ final class PinyinSnapshotCanvas: UIView {
+            let form = FoldLayoutSettingsStore.Form(rawValue: args[i + 1]) {
+             FoldLayoutSettingsStore.shared.setUnfoldedForm(form)
+         }
++        // hex-mod v4: --mod-return-send on|off 写回车发送开关（门禁验证）。
++        if let i = args.firstIndex(of: "--mod-return-send"), i + 1 < args.count {
++            KeyboardLocalSettings.setBool(args[i + 1] == "on", forKey: KeyboardLocalSettings.Key.returnSend)
++        }
+         // hex-mod v4: --mod-tools a,b,c 设定工具栏勾选组合（验证自定义生效）。
+         if let i = args.firstIndex(of: "--mod-tools"), i + 1 < args.count {
+             let tools = args[i + 1].split(separator: ",")
+@@ -261,6 +265,14 @@ final class PinyinSnapshotCanvas: UIView {
+             // hex-mod v4（发热门禁⑥）: 听写回放循环——反复 partial→final，
+             // 供 60s CPU 采样（真机 ASR 本体发热需真机验证，报告标注边界）。
+             runDictationLoop()
++        // hex-mod v4: 回车发送——组词态回车键文案（宿主类型由
++        // --mod-return-key 决定）；mod-return-commit 在组词中按回车，
++        // 应上屏拼音原文且不插入换行（几何字段 fieldText/composing 断言）。
++        case "mod-return-send":
++            type("nihao")
++        case "mod-return-commit":
++            type("nihao")
++            tap(.returnKey)
+         case "mod-clipboard":
+             keyboard.openClipboardHistoryPanel()
+         default:
+@@ -402,6 +414,12 @@ final class PinyinSnapshotCanvas: UIView {
+             "dictationFinalText": dictationFinalText,
+             "shownTools": keyboard.stripView.modShownToolNames,
+             "overflowTools": keyboard.stripView.modOverflowToolNames,
++            // hex-mod v4: 回车发送门禁字段——回车键文案/动作态/开关/组词与字段文本。
++            "returnKeyText": keyboard.plane.returnStyle.textLabel ?? "",
++            "returnKeyIsAction": keyboard.plane.returnStyle.isAction,
++            "returnSendEnabled": KeyboardLocalSettings.returnSendEnabled,
++            "composing": keyboard.engine.isComposingPinyin,
++            "fieldText": target.text,
+         ]
+         if let bar = keyboard.stripView.subviews.compactMap({ $0 as? PinyinCandidateScrollView }).first {
+             metadata["dualRowVisibleCount"] = bar.dualRowVisibleCount
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
+index 16c1b34..7a81239 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
+@@ -195,14 +195,24 @@ final class KeyboardKeyPlaneView: UIView {
+                 }
+                 context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
+                 guard showGlyphs() else { continue }
+-                drawSymbol(
+-                    returnStyle.symbol,
+-                    in: labelFrame,
+-                    color: ink,
+-                    pointSize: isLandscape ? 18 : 19,
+-                    weight: activeAction ? .medium : .regular,
+-                    yOffset: isLandscape ? -0.5 : -0.33
+-                )
++                // hex-mod v4: 回车发送开启时，发送类 returnKeyType 显示文案（发送/搜索…）。
++                if let textLabel = returnStyle.textLabel {
++                    drawText(
++                        textLabel,
++                        in: labelFrame,
++                        font: .systemFont(ofSize: isLandscape ? 15 : 16, weight: .medium),
++                        color: ink
++                    )
++                } else {
++                    drawSymbol(
++                        returnStyle.symbol,
++                        in: labelFrame,
++                        color: ink,
++                        pointSize: isLandscape ? 18 : 19,
++                        weight: activeAction ? .medium : .regular,
++                        yOffset: isLandscape ? -0.5 : -0.33
++                    )
++                }
+             case .shift:
+                 let shift = engine.shift
+                 let isPressed = pressed.contains(.shift) && !shift.pressShowsOff
+diff --git a/ios/HEXShared/FullKeyboard/ReturnKeyStyle.swift b/ios/HEXShared/FullKeyboard/ReturnKeyStyle.swift
+index f8ab352..a66df77 100644
+--- a/ios/HEXShared/FullKeyboard/ReturnKeyStyle.swift
++++ b/ios/HEXShared/FullKeyboard/ReturnKeyStyle.swift
+@@ -9,29 +9,38 @@ nonisolated struct ReturnKeyStyle: Equatable, Sendable {
+     let symbol: String
+     let isAction: Bool
+     let accessibilityLabel: String
++    /// hex-mod v4: 回车发送——开启时发送类 returnKeyType 显示中文文案
++    /// （发送/搜索/前往/完成…），关闭时恒为换行箭头。nil 表示画 symbol。
++    /// 按下行为不变：仍插入 "\n"，由宿主 App 自行拦截发送。
++    let textLabel: String?
+ 
+-    init(_ type: UIReturnKeyType?) {
++    init(_ type: UIReturnKeyType?, sendLabelsEnabled: Bool = true) {
++        // hex-mod v4: 「回车发送」关闭时不跟随 returnKeyType，恒显示换行箭头。
++        guard sendLabelsEnabled else {
++            (symbol, isAction, accessibilityLabel, textLabel) = ("return", false, String(localized: "Return"), nil)
++            return
++        }
+         switch type ?? .default {
+         case .send:
+-            (symbol, isAction, accessibilityLabel) = ("arrow.up", true, String(localized: "Send"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("arrow.up", true, String(localized: "Send"), String(localized: "发送"))
+         case .go:
+-            (symbol, isAction, accessibilityLabel) = ("arrow.right", true, String(localized: "Go"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("arrow.right", true, String(localized: "Go"), String(localized: "前往"))
+         case .join:
+-            (symbol, isAction, accessibilityLabel) = ("arrow.right", true, String(localized: "Join"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("arrow.right", true, String(localized: "Join"), String(localized: "加入"))
+         case .route:
+-            (symbol, isAction, accessibilityLabel) = ("arrow.right", true, String(localized: "Route"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("arrow.right", true, String(localized: "Route"), String(localized: "路线"))
+         case .google, .yahoo, .search:
+-            (symbol, isAction, accessibilityLabel) = ("magnifyingglass", true, String(localized: "Search"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("magnifyingglass", true, String(localized: "Search"), String(localized: "搜索"))
+         case .done:
+-            (symbol, isAction, accessibilityLabel) = ("checkmark", true, String(localized: "Done"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("checkmark", true, String(localized: "Done"), String(localized: "完成"))
+         case .emergencyCall:
+-            (symbol, isAction, accessibilityLabel) = ("phone", true, String(localized: "Emergency call"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("phone", true, String(localized: "Emergency call"), String(localized: "紧急呼叫"))
+         case .next:
+-            (symbol, isAction, accessibilityLabel) = ("chevron.right", false, String(localized: "Next"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("chevron.right", false, String(localized: "Next"), String(localized: "下一步"))
+         case .continue:
+-            (symbol, isAction, accessibilityLabel) = ("chevron.right", false, String(localized: "Continue"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("chevron.right", false, String(localized: "Continue"), String(localized: "继续"))
+         default:
+-            (symbol, isAction, accessibilityLabel) = ("return", false, String(localized: "Return"))
++            (symbol, isAction, accessibilityLabel, textLabel) = ("return", false, String(localized: "Return"), nil)
+         }
+     }
+ 
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 263cfe5..9a52b2a 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -1068,7 +1068,10 @@ final class FullKeyboardView: UIView {
+     }
+ 
+     func refreshReturnKey() {
+-        plane.returnStyle = ReturnKeyStyle(engine.target.returnKeyType)
++        // hex-mod v4: 回车发送开关（键盘侧存储，默认开）决定回车键文案。
++        let style = ReturnKeyStyle(engine.target.returnKeyType, sendLabelsEnabled: KeyboardLocalSettings.returnSendEnabled)
++        plane.returnStyle = style
++        t9Panel?.setReturnLabel(style.textLabel ?? String(localized: "回车"))
+         // hex-pinyin
+         plane.returnIsEnabled = engine.isComposingPinyin || ReturnKeyStyle.isEnabled(
+             automatically: engine.target.enablesReturnKeyAutomatically,
+@@ -1521,6 +1524,7 @@ final class FullKeyboardView: UIView {
+     private func refreshT9Panel() {
+         t9Panel?.update(digits: t9Digits,
+                         syllableOptions: T9Syllables.firstSyllableOptions(for: t9Digits))
++        refreshReturnKey() // hex-mod v4: 九宫格回车键文案同步
+     }
+ 
+     private func t9Digit(_ digit: String) {
+@@ -1639,6 +1643,7 @@ final class FullKeyboardView: UIView {
+                 self.applyAppearance()
+             }
+             self.refreshStrip()
++            self.refreshReturnKey() // hex-mod v4: 回车发送开关即时生效
+             self.setNeedsLayout()
+         }
+         panel.onClose = { [weak self] in self?.closeToolbarEditPanel() }
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index fd6d9dc..a003c8c 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -323,6 +323,13 @@ printf 'Packages and source: %s\n' "$dist"
+     # Verification code pin: preset clipboard then launch
+     printf '您的验证码是 123456，请勿泄露' | xcrun simctl pbcopy "$UDID" || true
+     shot kb-code.png 3 ${S}mod-code --pinyin-inner-layout
++    # Gate 9 (return-send): host .send shows 发送, .default shows return arrow,
++    # composing return commits raw pinyin (fieldText=nihao, composing=false),
++    # toggle off falls back to the arrow even on a .send host.
++    shot kb-return-send.png 3 ${S}mod-return-send --pinyin-inner-layout --mod-return-key send
++    shot kb-return-default.png 3 ${S}mod-return-send --pinyin-inner-layout
++    shot kb-return-commit.png 3 ${S}mod-return-commit --pinyin-inner-layout --mod-return-key send
++    shot kb-return-off.png 3 ${S}mod-return-send --pinyin-inner-layout --mod-return-key send --mod-return-send off
+ 
+     # Gate 6: CPU sampling (host-side process cputime)
+     cpu_sample() {

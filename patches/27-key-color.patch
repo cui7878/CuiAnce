@@ -1,0 +1,446 @@
+--- a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+@@ -320,3 +320,145 @@
+         selected = KeyboardTheme(rawValue: raw)
+     }
+ }
++
++// hex-mod v4 patch27: 原版没有「主题」，只有「按键颜色」开关+颜色选择
++// （用户原版截图实证：按键颜色开、颜色=勃艮第红）——只染按键底色与
++// 字色对比，键盘背景/候选栏/工具栏/设置面板保持系统外观。此前 mod
++// 沿用整面板主题模型（具名主题染底），现改为按键颜色机制：开关默认
++// 关（系统键色），颜色列表含原版全部颜色+深棕/墨青。旧主题选择
++// 迁移为对应按键颜色（自动=关）。
++nonisolated enum KeyColorChoice: String, CaseIterable, Sendable {
++    case burgundy
++    case cocoa
++    case inkTeal
++    case black
++    case white
++    case navy
++    case forest
++    case ember
++
++    var name: String {
++        switch self {
++        case .burgundy: String(localized: "勃艮第红")
++        case .cocoa: String(localized: "深棕")
++        case .inkTeal: String(localized: "墨青")
++        case .black: String(localized: "黑")
++        case .white: String(localized: "白")
++        case .navy: String(localized: "海军蓝")
++        case .forest: String(localized: "森林绿")
++        case .ember: String(localized: "余烬")
++        }
++    }
++
++    /// 浅色按键（白）字色用黑，其余用白。
++    var isLightKey: Bool { self == .white }
++
++    private var spec: (fill: UInt32, pressed: UInt32, held: UInt32, functionHeld: UInt32, spaceHeld: UInt32, accent: UInt32, accentPressed: UInt32) {
++        switch self {
++        case .burgundy: (0x800020, 0x9E1B30, 0xA8263C, 0xB23347, 0x8C0A26, 0xC81E3A, 0xA81530)
++        case .cocoa: (0x2D1509, 0x472613, 0x53301B, 0x5D3620, 0x3A1D0D, 0xB45309, 0x92400E)
++        case .inkTeal: (0x384A4A, 0x465C5C, 0x506666, 0x5A7070, 0x425656, 0x1F766E, 0x185E57)
++        case .black: (0x1C1C1E, 0x3A3A3C, 0x48484A, 0x525254, 0x2C2C2E, 0x007AFF, 0x0062CC)
++        case .white: (0xF1F2F5, 0xD8DCE4, 0xDEDEDE, 0xC5C5C9, 0xE7E8EC, 0x007AFF, 0x0062CC)
++        case .navy: (0x16263D, 0x223754, 0x27405F, 0x2F4C6E, 0x1B2E47, 0x2563EB, 0x1D4ED8)
++        case .forest: (0x173124, 0x224534, 0x274E3B, 0x2F5C45, 0x1A3829, 0x1F7A4C, 0x186B41)
++        case .ember: (0x331A14, 0x4A2820, 0x502C23, 0x5A3329, 0x3D2019, 0xC2410C, 0x9A3412)
++        }
++    }
++
++    private static func color(_ hex: UInt32) -> UIColor {
++        UIColor(red: CGFloat((hex >> 16) & 0xFF) / 255,
++                green: CGFloat((hex >> 8) & 0xFF) / 255,
++                blue: CGFloat(hex & 0xFF) / 255, alpha: 1)
++    }
++
++    var fill: UIColor { Self.color(spec.fill) }
++    var pressedFill: UIColor { Self.color(spec.pressed) }
++    var heldFill: UIColor { Self.color(spec.held) }
++    var functionHeldFill: UIColor { Self.color(spec.functionHeld) }
++    var spaceHeldFill: UIColor { Self.color(spec.spaceHeld) }
++    var accentFill: UIColor { Self.color(spec.accent) }
++    var accentPressedFill: UIColor { Self.color(spec.accentPressed) }
++
++    /// 旧主题选择迁移：自动=关，其余映射到同名按键颜色。
++    init?(legacyTheme: KeyboardTheme) {
++        switch legacyTheme {
++        case .automatic: return nil
++        case .black: self = .black
++        case .white: self = .white
++        case .navy: self = .navy
++        case .forest: self = .forest
++        case .ember: self = .ember
++        case .cocoa: self = .cocoa
++        case .inkTeal: self = .inkTeal
++        }
++    }
++}
++
++/// hex-mod v4 patch27: 按键颜色的键盘侧存储（开关+颜色），旧主题文件
++/// 一次性迁移；无键盘侧记录时回退主 App 主题设置的等价映射。
++@MainActor
++final class KeyColorStore {
++    static let shared = KeyColorStore()
++
++    private var loaded = false
++    private var enabled: Bool?
++    private var choice: KeyColorChoice?
++
++    private var fileURL: URL? {
++        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("KeyColor.json")
++    }
++
++    private func legacyChoice() -> KeyColorChoice? {
++        if let legacy = KeyboardThemeStore.shared.keyboardSelected {
++            return KeyColorChoice(legacyTheme: legacy)
++        }
++        return KeyColorChoice(legacyTheme: FullKeyboardSettings().effectiveKeyboardTheme)
++    }
++
++    /// 当前生效的按键颜色；nil = 开关关（系统键色）。
++    var effective: KeyColorChoice? {
++        loadIfNeeded()
++        if let enabled { return enabled ? (choice ?? .burgundy) : nil }
++        return legacyChoice()
++    }
++
++    var isEnabled: Bool { effective != nil }
++
++    /// 颜色选择器当前项（关时也保留上次颜色，默认勃艮第红）。
++    var selectedChoice: KeyColorChoice {
++        loadIfNeeded()
++        return choice ?? legacyChoice() ?? .burgundy
++    }
++
++    func setEnabled(_ on: Bool) {
++        loadIfNeeded()
++        enabled = on
++        if choice == nil { choice = selectedChoice }
++        save()
++    }
++
++    func select(_ next: KeyColorChoice) {
++        loadIfNeeded()
++        choice = next
++        enabled = true
++        save()
++    }
++
++    private func save() {
++        let payload: [String: Any] = ["enabled": enabled ?? false, "color": (choice ?? .burgundy).rawValue]
++        if let url = fileURL, let data = try? JSONSerialization.data(withJSONObject: payload) {
++            try? data.write(to: url, options: .atomic)
++        }
++    }
++
++    private func loadIfNeeded() {
++        guard !loaded else { return }
++        loaded = true
++        guard let url = fileURL, let data = try? Data(contentsOf: url),
++              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
++        enabled = object["enabled"] as? Bool
++        if let raw = object["color"] as? String { choice = KeyColorChoice(rawValue: raw) }
++    }
++}
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardPalette.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardPalette.swift
+@@ -11,24 +11,28 @@
+     let isDark: Bool
+     /// Settings › Experiments › Keyboard themes: Automatic keeps iOS's glass, every other
+     /// theme supplies its own opaque colours.
++    /// hex-mod v4 patch27: 保留字段兼容旧调用；实际配色由 keyColor 决定，
++    /// 主题整面板染色已移除（原版只有按键颜色）。
+     let theme: KeyboardTheme
++    /// hex-mod v4 patch27: 按键颜色（nil = 开关关，系统键色）。只作用于
++    /// 按键底色与字色对比；背景/候选栏/面板恒为系统外观。
++    let keyColor: KeyColorChoice?
++
++    init(isDark: Bool, keyColor: KeyColorChoice?) {
++        self.isDark = isDark
++        self.theme = .automatic
++        self.keyColor = keyColor
++    }
+ 
+     init(isDark: Bool, theme: KeyboardTheme = .automatic) {
++        self.isDark = isDark
+         self.theme = theme
+-        // hex-mod v3: the mod themes （深棕/墨青） keep the original keyboard background —
+-        // the system platter follows the field's appearance exactly as Automatic does —
+-        // and tint only the keys. Every other theme decides light or dark for itself:
+-        // White is light whatever the field asked for, and every dark theme is dark.
+-        self.isDark = theme.keepsSystemBackground ? isDark : (theme.colors?.isDark ?? isDark)
++        self.keyColor = KeyColorChoice(legacyTheme: theme)
+     }
+ 
+-    /// The theme's colours, nil for Automatic.
+-    private var colors: KeyboardThemeColors? { theme.colors }
+-
+     /// The keyboard draws an opaque panel behind its keys instead of showing iOS's glass.
+-    /// hex-mod v3: the mod themes never draw their own panel — iOS's glass platter shows
+-    /// through, light grey in light appearance and dark in dark, as the original does.
+-    var drawsOwnBackground: Bool { theme.colors != nil && !theme.keepsSystemBackground }
++    /// hex-mod v4 patch27: 永不自绘面板——iOS 玻璃托盘恒透出，与原版一致。
++    var drawsOwnBackground: Bool { false }
+ 
+     static func isDark(traits: UITraitCollection) -> Bool {
+         traits.userInterfaceStyle == .dark
+@@ -46,57 +50,54 @@
+     /// The panel behind the keys: a stand-in for the system Liquid Glass platter in standalone
+     /// snapshot scenes, or a theme's own opaque background.
+     var backdrop: UIColor {
+-        // hex-mod v3: mod themes use the appearance-based stand-in, never a fixed black.
+-        if theme.keepsSystemBackground { return isDark ? Self.rgb(0x17181A) : Self.rgb(0xDFE1E6) }
+-        return colors?.background ?? (isDark ? Self.rgb(0x17181A) : Self.rgb(0xDFE1E6))
++        // hex-mod v4 patch27: 背景恒为系统托盘替身，按键颜色不染底。
++        isDark ? Self.rgb(0x17181A) : Self.rgb(0xDFE1E6)
+     }
+ 
+-    /// hex-mod v3: key glyphs stay light on the mod themes' dark keys in either
+-    /// appearance, while strip and candidate ink follow the appearance (textBase).
+-    var keyText: UIColor { theme.keepsSystemBackground ? .white : textBase }
+-    var keyTextMuted: UIColor { theme.keepsSystemBackground ? UIColor(white: 1, alpha: 0.62) : textMuted }
++    /// hex-mod v4 patch27: 按键字色按按键颜色对比（深色键白字、白色键黑字），
++    /// 候选与工具栏字色仍跟随外观（textBase）。
++    var keyText: UIColor {
++        guard let keyColor else { return textBase }
++        return keyColor.isLightKey ? .black : .white
++    }
++    var keyTextMuted: UIColor {
++        guard let keyColor else { return textMuted }
++        return keyColor.isLightKey ? UIColor(white: 0, alpha: 0.55) : UIColor(white: 1, alpha: 0.62)
++    }
+ 
+     var textBase: UIColor { isDark ? .white : .black }
+     var textMuted: UIColor { isDark ? UIColor(white: 1, alpha: 0.56) : Self.rgb(0x525763) }
+ 
+     /// Unified iOS 26 Liquid Glass keycap fill across letters and modifiers:
+     /// `white @ 0.16` composites to `(61,61,63)` on dark `(23,24,26)` and `(94,94,96)` on dark-field `(64,64,66)`.
+-    var keyFill: UIColor { colors?.keyFill ?? (isDark ? UIColor(white: 1, alpha: 0.16) : .white) }
+-    var keyPressedFill: UIColor { colors?.keyPressedFill ?? (isDark ? UIColor(white: 1, alpha: 0.28) : Self.rgb(0xD8DCE4)) }
++    // hex-mod v4 patch27: 按键填充来自按键颜色；关时为系统键色。
++    var keyFill: UIColor { keyColor?.fill ?? (isDark ? UIColor(white: 1, alpha: 0.16) : .white) }
++    var keyPressedFill: UIColor { keyColor?.pressedFill ?? (isDark ? UIColor(white: 1, alpha: 0.28) : Self.rgb(0xD8DCE4)) }
+     /// A held key on the key plane, under its pop-up: Apple's grey (222 on white keys; 105 on
+     /// dark ones, iOS 27.2).
+-    var keyHeldFill: UIColor { colors?.keyHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.32) : Self.rgb(0xDEDEDE)) }
++    var keyHeldFill: UIColor { keyColor?.heldFill ?? (isDark ? UIColor(white: 1, alpha: 0.32) : Self.rgb(0xDEDEDE)) }
+     /// A held shift, delete, globe, emoji or return key: Apple's darker grey (197, 197, 201;
+     /// 131 on dark keys).
+-    var functionHeldFill: UIColor { colors?.functionHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.44) : Self.rgb(0xC5C5C9)) }
++    var functionHeldFill: UIColor { keyColor?.functionHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.44) : Self.rgb(0xC5C5C9)) }
+     /// A held space bar: only a shade darker (242, 242, 247; 56 on dark keys).
+-    var spaceHeldFill: UIColor { colors?.spaceHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.1) : Self.rgb(0xF2F2F7)) }
++    var spaceHeldFill: UIColor { keyColor?.spaceHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.1) : Self.rgb(0xF2F2F7)) }
+     /// Secondary fill for non-key chips and the recording panel's cancel pill.
+     var functionFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.09) : UIColor(white: 0, alpha: 0.065) }
+     var keyShadow: UIColor {
+-        // hex-mod v3: dark mod keys on the light platter keep a soft shadow, as white
+-        // keys do on Apple's light keyboard.
+-        if theme.keepsSystemBackground { return isDark ? .clear : UIColor(white: 0, alpha: 0.18) }
+-        return colors?.keyShadow ?? .clear
++        // hex-mod v4 patch27: 深色按键落在浅色托盘上保留柔影，如原版白键。
++        if let keyColor, !keyColor.isLightKey { return isDark ? .clear : UIColor(white: 0, alpha: 0.18) }
++        return .clear
+     }
+ 
+     /// Opaque so balloons and menus float cleanly over the strip and neighbouring keys.
+-    var popupFill: UIColor {
+-        if theme.keepsSystemBackground { return isDark ? Self.rgb(0x4E5056) : .white }
+-        return colors?.popupFill ?? (isDark ? Self.rgb(0x4E5056) : .white)
+-    }
++    /// hex-mod v4 patch27: 弹出层恒系统色，按键颜色不染面板。
++    var popupFill: UIColor { isDark ? Self.rgb(0x4E5056) : .white }
+     /// The key pop-up's and the accent callout's bubble: white, or in dark Apple's neutral grey
+     /// (63 at its top, lightening downward).
+-    var bubbleFill: UIColor {
+-        if theme.keepsSystemBackground { return isDark ? Self.rgb(0x3F3F41) : .white }
+-        return colors?.bubbleFill ?? (isDark ? Self.rgb(0x3F3F41) : .white)
+-    }
++    var bubbleFill: UIColor { isDark ? Self.rgb(0x3F3F41) : .white }
+     var bubbleShadow: UIColor { UIColor(white: 0, alpha: isDark ? 0.3 : 0.1) }
+     /// The accent callout's selected option: a grey square behind it (227, 227, 230; 87 in dark).
+-    var accentSelectFill: UIColor {
+-        if theme.keepsSystemBackground { return isDark ? Self.rgb(0x57575A) : Self.rgb(0xE3E3E6) }
+-        return colors?.accentSelectFill ?? (isDark ? Self.rgb(0x57575A) : Self.rgb(0xE3E3E6))
+-    }
++    var accentSelectFill: UIColor { isDark ? Self.rgb(0x57575A) : Self.rgb(0xE3E3E6) }
+     var popupBorder: UIColor { isDark ? UIColor(white: 1, alpha: 0.14) : UIColor(white: 0, alpha: 0.08) }
+     var popupShadow: UIColor { UIColor(white: 0, alpha: isDark ? 0.42 : 0.18) }
+ 
+@@ -114,15 +115,17 @@
+     /// A pending autocorrection's or pressed word's capsule. White's own light grey comes from
+     /// the theme, since Automatic's translucent white would vanish on its white bar.
+     var stripPillFill: UIColor {
+-        colors?.stripPillFill ?? (isDark ? UIColor(white: 1, alpha: 0.37) : UIColor(white: 1, alpha: 0.33))
++        // hex-mod v4 patch27: 候选栏恒系统外观。
++        isDark ? UIColor(white: 1, alpha: 0.37) : UIColor(white: 1, alpha: 0.33)
+     }
+     /// A pressed word gets the same capsule (measured the same on Apple's bar).
+     var stripPillPressedFill: UIColor { stripPillFill }
+     var stripPillText: UIColor { isDark ? .white : UIColor(white: 0, alpha: 0.81) }
+ 
+     /// Apple system keyboard action blue (`#007AFF`).
+-    var actionFill: UIColor { colors?.actionFill ?? Self.rgb(0x007AFF) }
+-    var actionPressedFill: UIColor { colors?.actionPressedFill ?? Self.rgb(0x0062CC) }
++    /// hex-mod v4 patch27: 回车动作色随按键颜色的强调色，关时系统蓝。
++    var actionFill: UIColor { keyColor?.accentFill ?? Self.rgb(0x007AFF) }
++    var actionPressedFill: UIColor { keyColor?.accentPressedFill ?? Self.rgb(0x0062CC) }
+     /// A send, go or search key that's off while the field is empty: Apple's grey (191, 192, 197;
+     /// 121 on dark, iOS 27.2).
+     var actionDisabledFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.39) : Self.rgb(0xBFC0C5) }
+--- a/ios/HEXShared/FullKeyboard/AccentPicker.swift
++++ b/ios/HEXShared/FullKeyboard/AccentPicker.swift
+@@ -412,7 +412,7 @@
+         context.restoreGState()
+         // The system cutout's lightening gradient only makes sense on the system look;
+         // a theme paints its own flat bubble.
+-        if palette.theme == .automatic, palette.isDark {
++        if palette.keyColor == nil, palette.isDark { // hex-mod v4 patch27: 系统键色判定
+             // Apple's dark callout lightens toward its bottom, as its key pop-up does.
+             context.saveGState()
+             context.addPath(pill.cgPath)
+--- a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
+@@ -872,7 +872,7 @@
+         context.restoreGState()
+         // The system cutout's lightening gradient only makes sense on the system look;
+         // a theme paints its own flat bubble.
+-        if palette.theme == .automatic, palette.isDark {
++        if palette.keyColor == nil, palette.isDark { // hex-mod v4 patch27: 系统键色判定
+             // Apple's dark bubble lightens toward its bottom (63 to 85 grey).
+             context.saveGState()
+             context.addPath(path)
+--- a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+Pinyin.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+Pinyin.swift
+@@ -21,7 +21,7 @@
+     }
+ 
+     func drawPinyinSpaceLabel(in frame: CGRect, palette: FullKeyboardPalette) {
+-        let color = palette.theme.keepsSystemBackground ? palette.keyTextMuted : (palette.isDark ? palette.textMuted : UIColor(white: 0.72, alpha: 1))
++        let color = palette.keyColor != nil ? palette.keyTextMuted : (palette.isDark ? palette.textMuted : UIColor(white: 0.72, alpha: 1)) // hex-mod v4 patch27
+         let attributes: [NSAttributedString.Key: Any] = [
+             .font: UIFont.systemFont(ofSize: 11),
+             .foregroundColor: color,
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -141,7 +141,7 @@
+     /// Settings › Experiments › Keyboard themes: Automatic keeps iOS's glass; another theme
+     /// paints the keyboard's own colours. Read again by `syncSettings`, which rebuilds the
+     /// palette when it changes.
+-    private var keyboardTheme = KeyboardThemeStore.shared.effectiveTheme // hex-mod
++    private var keyColor: KeyColorChoice? = KeyColorStore.shared.effective // hex-mod v4 patch27: 按键颜色
+     /// A paste iOS asked about or refused: the strip points to the setting that stops it.
+     var showsAllowPasteHint = false
+     var showsModelNotice = false
+@@ -754,9 +754,9 @@
+             hidesWordSuggestions = hidesSuggestions
+             refreshStrip()
+         }
+-        let theme = KeyboardThemeStore.shared.effectiveTheme // hex-mod
+-        if theme != keyboardTheme {
+-            keyboardTheme = theme
++        let nextKeyColor = KeyColorStore.shared.effective // hex-mod v4 patch27
++        if nextKeyColor != keyColor {
++            keyColor = nextKeyColor
+             applyAppearance()
+         }
+         hapticStrength = FullKeyboardSettings().hapticStrength
+@@ -1039,7 +1039,7 @@
+     private func applyAppearance() {
+         let isDark = appearanceOverride
+             ?? FullKeyboardPalette.isDark(traits: traitCollection)
+-        let next = FullKeyboardPalette(isDark: isDark, theme: keyboardTheme)
++        let next = FullKeyboardPalette(isDark: isDark, keyColor: keyColor) // hex-mod v4 patch27
+         PanelStyle.appearanceIsDark = next.isDark // hex-mod v3
+         // A theme paints its own opaque panel, so the system glass behind the keys never
+         // shows through. The panel, not this view, keeps the glass panel's corners;
+@@ -1353,14 +1353,7 @@
+             if translatePanel != nil { closeTranslatePanel() } else { openTranslatePanel() }
+         case .calculator:
+             if calculatorPanel != nil { closeCalculatorPanel() } else { openCalculatorPanel() }
+-        case .theme:
+-            // hex-mod v2: 工具栏主题按钮——循环切换并即时生效。
+-            keyFeedback()
+-            let theme = KeyboardThemeStore.shared.cycleNext()
+-            keyboardTheme = theme
+-            applyAppearance()
+-            toolExpandPanel?.refresh()
+-            showCrossDeviceStatus(String(localized: "主题：\(theme.name)"))
++        // hex-mod v4 patch27: 原版无工具栏主题按钮，已移除（按键颜色在设置面板）。
+         case .dualRow:
+             // hex-mod v2: 双行候选开关（仅开启时显示第二行译文）。
+             keyFeedback()
+@@ -1637,9 +1630,9 @@
+             // hex-mod v2: 键盘侧设置（主题/合并/实验室/震动/双行）即时同步。
+             self.syncSettings()
+             self.updateFoldLayout()
+-            let theme = KeyboardThemeStore.shared.effectiveTheme
+-            if theme != self.keyboardTheme {
+-                self.keyboardTheme = theme
++            let nextKeyColor = KeyColorStore.shared.effective // hex-mod v4 patch27
++            if nextKeyColor != self.keyColor {
++                self.keyColor = nextKeyColor
+                 self.applyAppearance()
+             }
+             self.refreshStrip()
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -137,6 +137,15 @@
+            let theme = KeyboardTheme(rawValue: args[i + 1]) {
+             KeyboardThemeStore.shared.select(theme)
+         }
++        // hex-mod v4 patch27: --mod-keycolor <raw|off> 设定按键颜色门禁态
++        // （off=系统键色；颜色名=开启该色），优先于 --mod-theme 迁移映射。
++        if let i = args.firstIndex(of: "--mod-keycolor"), i + 1 < args.count {
++            if args[i + 1] == "off" {
++                KeyColorStore.shared.setEnabled(false)
++            } else if let choice = KeyColorChoice(rawValue: args[i + 1]) {
++                KeyColorStore.shared.select(choice)
++            }
++        }
+         if let i = args.firstIndex(of: "--mod-joins"), i + 1 < args.count {
+             KeyboardLocalSettings.setBool(args[i + 1] == "on", forKey: KeyboardLocalSettings.Key.joinsKeyboard)
+         }
+@@ -453,6 +462,9 @@
+             "unfoldedForm": FoldLayoutSettingsStore.shared.unfoldedForm.rawValue,
+             "heightScale": Double(KeyboardLocalSettings.heightScale),
+             "themeName": KeyboardThemeStore.shared.effectiveTheme.rawValue,
++            // hex-mod v4 patch27: 按键颜色门禁字段。
++            "keyColorEnabled": KeyColorStore.shared.isEnabled,
++            "keyColorName": KeyColorStore.shared.effective?.rawValue ?? "off",
+             "dictationFirstInsertMs": dictationFirstInsertMs,
+             "dictationStreamedBeforeStop": dictationStreamedBeforeStop,
+             "dictationFinalText": dictationFinalText,
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -294,10 +294,13 @@
+     S="--snap-state full-keyboard-pinyin-"
+     # Gate 1: main app inner full width (no snap state = home)
+     shot main-inner-home.png 3
+-    # Gate 3+2: bilingual dual row on inner, inkTeal theme
+-    shot kb-inner-bilingual.png 3 ${S}mod-bilingual --pinyin-inner-layout --mod-theme inkTeal --mod-bilingual-seed
+-    # Gate 2: cocoa theme inner typing
+-    shot kb-inner-cocoa.png 3 ${S}mod-typing --pinyin-inner-layout --mod-theme cocoa
++    # Gate 3+2: bilingual dual row on inner, inkTeal key colour
++    shot kb-inner-bilingual.png 3 ${S}mod-bilingual --pinyin-inner-layout --mod-keycolor inkTeal --mod-bilingual-seed
++    # Gate 2 (patch27): key colour cocoa (key pixel #2D1509, gaps stay system),
++    # burgundy, and off (system key colour) for the gap-equality comparison.
++    shot kb-inner-cocoa.png 3 ${S}mod-typing --pinyin-inner-layout --mod-keycolor cocoa
++    shot kb-keycolor-burgundy.png 3 ${S}mod-typing --pinyin-inner-layout --mod-keycolor burgundy
++    shot kb-keycolor-off.png 3 ${S}mod-typing --pinyin-inner-layout --mod-keycolor off
+     # Gate 8: fold forms (outer = folded, inner = unfolded)
+     shot kb-fold-t9.png 1 ${S}mod-fold-t9 --mod-fold-form t9
+     shot kb-fold-full.png 1 ${S}mod-fold-full --mod-fold-form full
+@@ -306,7 +309,7 @@
+     shot kb-height-130.png 3 ${S}mod-typing --pinyin-inner-layout --mod-height-scale 1.3
+     shot kb-height-070.png 3 ${S}mod-typing --pinyin-inner-layout --mod-height-scale 0.7
+     # Toolbar custom: 6 tools pinned (inner shows 6, folded overflows)
+-    TOOLS="clipboard,translate,calculator,theme,dualRow,settings"
++    TOOLS="clipboard,translate,calculator,voiceTranslate,dualRow,settings" # patch27: theme tool removed (original has none)
+     shot kb-tools6-inner.png 3 ${S}mod-tools --pinyin-inner-layout --mod-tools "$TOOLS"
+     shot kb-tools6-fold.png 1 ${S}mod-tools --mod-tools "$TOOLS"
+     # Gate 5: candidate matrix states

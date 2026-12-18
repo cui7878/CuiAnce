@@ -1,0 +1,202 @@
+--- a/ios/HEXShared/LiveDictation.swift
++++ b/ios/HEXShared/LiveDictation.swift
+@@ -136,10 +136,13 @@
+     // hex-mod v4: 企业签名（全能签）下键盘读不到 App Group，这两个开关此前
+     // 恒为默认值——边说边打恒关，听写只剩停录后整段上屏（慢且不直达输入框）。
+     // 改为键盘扩展侧存储优先；边说边打在键盘侧默认开（用户要求直接进输入框）。
++    // hex-mod v4 patch26: 恢复原版 Live words 三选一语义——扩展侧默认
++    // Into field（边说边打开、预览关）：听写中键盘保持可见，波形条在
++    // 候选区；预览（全屏聆听）只在边说边打关闭或无法直达时出现。
+     var showsPreview: Bool {
+         get {
+             if KeyboardLocalSettings.isExtensionProcess {
+-                return KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.liveDictationPreview) ?? true
++                return KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.liveDictationPreview) ?? false
+             }
+             return defaults?.object(forKey: Self.previewKey) as? Bool ?? true
+         }
+@@ -176,7 +179,17 @@
+     /// were separate switches (TestFlight build 147).
+     func liveWords(translating: Bool, fieldTakesTyping: Bool) -> (showsPreview: Bool, typesIntoField: Bool) {
+         let types = typesIntoField && !translating && fieldTakesTyping
+-        return (showsPreview || (typesIntoField && !types), types)
++        // hex-mod v4 patch26: 原版两态互斥——能直达输入框时只走波形条+
++        // 键盘可见态，预览不盖键区；无法直达（翻译/不可打字字段）时才
++        // 回退全屏聆听预览，与原版 In bar 一致。
++        return (!types && (showsPreview || typesIntoField), types)
++    }
++
++    /// hex-mod v4 patch26: 键盘设置「语音边说边打」开关的原版两态落盘：
++    /// 开 = Into field（直达输入框），关 = In bar（全屏聆听预览）。
++    func applyModLiveWordsMode(intoField: Bool) {
++        typesIntoField = intoField
++        showsPreview = !intoField
+     }
+ 
+     /// The words Type as I speak typed in a field whose keyboard hid before the dictation went
+--- a/ios/HEXShared/FullKeyboard/HexKeyViews.swift
++++ b/ios/HEXShared/FullKeyboard/HexKeyViews.swift
+@@ -292,6 +292,8 @@
+         cancelButton.addTarget(self, action: #selector(cancel), for: .touchUpInside)
+         doneButton.symbol = "checkmark"
+         doneButton.isPrimary = true
++        // hex-mod v4 patch26: 原版确认键为红色圆钮（用户原版截图实证）。
++        doneButton.accentFill = .systemRed
+         doneButton.accessibilityLabel = "Done"
+         doneButton.addTarget(self, action: #selector(done), for: .touchUpInside)
+ 
+@@ -421,8 +423,23 @@
+         scope.isDark = palette.isDark
+         cancelButton.palette = palette
+         doneButton.palette = palette
+-        doneSpinner.color = palette.textBase
++        // hex-mod v4 patch26: spinner 落在红色确认钮上，用白色保持对比。
++        doneSpinner.color = .white
++    }
++
++    // hex-mod v4 patch26: 模拟器门禁几何——波形条与 ✕/✓ 在面板内的坐标。
++    var modWellFrame: CGRect { well.frame }
++    var modCancelFrame: CGRect {
++        CGRect(x: cancelButton.center.x - cancelButton.bounds.width / 2,
++               y: cancelButton.center.y - cancelButton.bounds.height / 2,
++               width: cancelButton.bounds.width, height: cancelButton.bounds.height)
++    }
++    var modDoneFrame: CGRect {
++        CGRect(x: doneButton.center.x - doneButton.bounds.width / 2,
++               y: doneButton.center.y - doneButton.bounds.height / 2,
++               width: doneButton.bounds.width, height: doneButton.bounds.height)
+     }
++    var modDoneAccent: Bool { doneButton.accentFill != nil }
+ 
+     override func layoutSubviews() {
+         super.layoutSubviews()
+@@ -493,6 +510,9 @@
+     var title: String? { didSet { setNeedsDisplay() } }
+     var symbol: String? { didSet { setNeedsDisplay() } }
+     var isPrimary = false { didSet { setNeedsDisplay() } }
++    /// hex-mod v4 patch26: 强调填充（录音面板 ✓ 的红色圆钮）；非 nil 时
++    /// 盖过 keyFill，字形改白色保持对比。
++    var accentFill: UIColor? { didSet { setNeedsDisplay() } }
+     var cornerRadius: CGFloat = FullKeyboardPalette.cornerRadius { didSet { setNeedsDisplay() } }
+     /// Draws its title and symbol as the letter keys' 123 and delete do (the emoji panel's
+     /// ABC and delete), not the recording panel's bolder ones.
+@@ -528,9 +548,9 @@
+         if isHighlighted {
+             context.fillKeycap(bounds, fill: palette.keyPressedFill, radius: cornerRadius)
+         } else if !isPlain {
+-            context.fillKeycap(bounds, fill: isPrimary ? palette.keyFill : palette.functionFill, radius: cornerRadius)
++            context.fillKeycap(bounds, fill: accentFill ?? (isPrimary ? palette.keyFill : palette.functionFill), radius: cornerRadius)
+         }
+-        let ink = isEnabled ? palette.textBase : palette.textMuted
++        let ink = accentFill != nil ? UIColor.white : (isEnabled ? palette.textBase : palette.textMuted)
+         if let symbol {
+             let config = drawsLikeKeys
+                 ? UIImage.SymbolConfiguration(pointSize: bounds.height < 34 ? 16 : 18, weight: .regular)
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -273,6 +273,14 @@
+         case "mod-return-commit":
+             type("nihao")
+             tap(.returnKey)
++        // hex-mod v4 patch26: 原版语音两态——bar=波形条+键盘可见+直达上屏，
++        // preview=全屏聆听（占位文案），preview-words=聆听中已有文字。
++        case "mod-voice-bar":
++            runVoiceScene(preview: false, words: true)
++        case "mod-voice-preview":
++            runVoiceScene(preview: true, words: false)
++        case "mod-voice-preview-words":
++            runVoiceScene(preview: true, words: true)
+         case "mod-clipboard":
+             keyboard.openClipboardHistoryPanel()
+         default:
+@@ -359,6 +367,42 @@
+         cycle()
+     }
+ 
++    // hex-mod v4 patch26: 原版语音两态场景（录音 fixture 与原版测试同法）。
++    private var voicePreviewScene = false
++
++    private func runVoiceScene(preview: Bool, words: Bool) {
++        voicePreviewScene = preview
++        let model = keyboard.model
++        model.liveText.begin(showsPreview: preview, typesIntoField: !preview)
++        model.configureFixture(
++            snapshot: KeyboardSnapshot(state: .recording, heartbeat: 100, expiresAt: 1000,
++                                       recordingStartedAt: 99, audioLevel: 0.4, jobID: "live"),
++            now: 100)
++        keyboard.layoutIfNeeded()
++        if preview {
++            if words {
++                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
++                    guard let self else { return }
++                    model.liveText.update(LiveTranscript(settled: "你好", tentative: "世界"))
++                    self.updateComposer()
++                    self.setNeedsLayout()
++                }
++            }
++        } else if let typing = LiveFieldTyping(target: target) {
++            let start = Date()
++            for step in ["你", "你好", "你好世", "你好世界"] {
++                typing.show(step)
++                if dictationFirstInsertMs < 0, !target.text.isEmpty {
++                    dictationFirstInsertMs = Date().timeIntervalSince(start) * 1000
++                }
++                model.liveText.update(LiveTranscript(settled: step))
++            }
++            dictationStreamedBeforeStop = !target.text.isEmpty
++            dictationFinalText = target.text
++            updateComposer()
++        }
++    }
++
+     private func runDictationReplay() {
+         guard let typing = LiveFieldTyping(target: target) else { return }
+         let start = Date()
+@@ -425,6 +469,29 @@
+             metadata["dualRowVisibleCount"] = bar.dualRowVisibleCount
+             metadata["visibleCandidateCount"] = bar.visibleCandidateCount
+         }
++        // hex-mod v4 patch26: 语音两态几何——录音面板/波形条/✕/✓/预览/地球键。
++        metadata["showsRecording"] = keyboard.showsRecording
++        metadata["planeAlpha"] = Double(keyboard.plane.alpha)
++        metadata["voicePreviewScene"] = voicePreviewScene
++        metadata["liveShowsPreview"] = keyboard.model.liveText.showsPreview
++        metadata["liveTypesIntoField"] = keyboard.model.liveText.typesIntoField
++        func windowRect(_ view: UIView, _ rect: CGRect) -> [Double] {
++            let r = view.convert(rect, to: nil)
++            return [r.minX, r.minY, r.width, r.height]
++        }
++        if let panel = keyboard.recordingPanel {
++            metadata["voicePanel"] = windowRect(panel, panel.bounds)
++            metadata["voiceWell"] = windowRect(panel, panel.modWellFrame)
++            metadata["voiceCancel"] = windowRect(panel, panel.modCancelFrame)
++            metadata["voiceDone"] = windowRect(panel, panel.modDoneFrame)
++            metadata["voiceDoneAccent"] = panel.modDoneAccent
++        }
++        if let preview = keyboard.subviews.compactMap({ $0 as? LiveDictationPreviewView }).first {
++            metadata["voicePreviewFrame"] = windowRect(preview, preview.bounds)
++            metadata["voicePlaceholder"] = preview.accessibilityLabel ?? ""
++            metadata["voiceGlobe"] = preview.globeFrame != nil
++            metadata["voiceWordsFrame"] = windowRect(preview.words, preview.words.bounds)
++        }
+         // hex-mod v4: 键间隙采样点（相邻两键中点，换算到屏幕坐标），
+         // 脚本据此断言底色中性灰（主题只染按键不染底）。
+         let row0 = layout.keys.filter { $0.row == 0 }.sorted { $0.frame.minX < $1.frame.minX }
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -314,6 +314,15 @@
+     shot kb-cand-english.png 3 ${S}mod-english --pinyin-inner-layout
+     # Gate 7: dictation replay streaming
+     shot kb-dictation.png 3 ${S}mod-dictation --pinyin-inner-layout
++    # Gate 10 (patch26): original voice UI two states — waveform bar with keys
++    # visible + streaming, full-screen listening preview (placeholder + words),
++    # dark preview, and both states folded.
++    shot kb-voice-bar.png 3 ${S}mod-voice-bar --pinyin-inner-layout
++    shot kb-voice-preview.png 3 ${S}mod-voice-preview --pinyin-inner-layout
++    shot kb-voice-preview-words.png 3 ${S}mod-voice-preview-words --pinyin-inner-layout
++    shot kb-voice-preview-dark.png 3 ${S}mod-voice-preview-dark --pinyin-inner-layout
++    shot kb-voice-bar-fold.png 1 ${S}mod-voice-bar
++    shot kb-voice-preview-fold.png 1 ${S}mod-voice-preview
+     # Language picker + settings panels
+     shot panel-langpicker.png 3 ${S}mod-translate --pinyin-inner-layout
+     shot panel-settings.png 3 ${S}mod-settings --pinyin-inner-layout

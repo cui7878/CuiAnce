@@ -3,14 +3,15 @@ import UIKit
 // hex-mod v2/v4: 可定制工具栏。勾选的工具按顺序显示在工具栏（无数量上限，
 // 超出条带宽度的自动收进「更多」展开面板；内屏宽可放更多）。勾选集合与顺序存键盘扩展自己的容器
 // （Library/ToolbarTools.json），不依赖 App Group。键盘内「键盘设置」面板
-// 同时承载主题、双行候选、语音翻译、布局、震动、实验室、跨屏与状态设置，
+// 同时承载按键颜色、双行候选、语音翻译、布局、震动、实验室、跨屏与状态设置，
 // 全部键盘侧存储、即时生效（企业签名下主 App 设置进不了键盘）。
 @MainActor
 enum ToolbarTool: String, CaseIterable {
     case clipboard
     case translate
     case calculator
-    case theme
+    // hex-mod v4 patch27: 原版无工具栏主题按钮，已移除（旧存储里的
+    // "theme" 原始值会被 compactMap 自然丢弃）。
     case dualRow
     case voiceTranslate
     case sendToPC
@@ -22,7 +23,6 @@ enum ToolbarTool: String, CaseIterable {
         case .clipboard: return String(localized: "剪贴板历史")
         case .translate: return String(localized: "离线翻译")
         case .calculator: return String(localized: "计算器")
-        case .theme: return String(localized: "切换主题")
         case .dualRow: return String(localized: "双行候选")
         case .voiceTranslate: return String(localized: "语音翻译")
         case .sendToPC: return String(localized: "发送到电脑")
@@ -36,7 +36,6 @@ enum ToolbarTool: String, CaseIterable {
         case .clipboard: return "list.clipboard"
         case .translate: return "character.bubble"
         case .calculator: return "plus.forwardslash.minus"
-        case .theme: return "paintpalette"
         case .dualRow: return "text.justify"
         case .voiceTranslate: return "mic"
         case .sendToPC: return "desktopcomputer"
@@ -57,8 +56,6 @@ enum ToolbarTool: String, CaseIterable {
         case .voiceTranslate:
             return DictationTranslationSettings().isEnabled
                 ? String(localized: "已开启") : String(localized: "已关闭")
-        case .theme:
-            return KeyboardThemeStore.shared.effectiveTheme.name
         case .settings:
             return String(localized: "全部设置")
         default:
@@ -370,9 +367,9 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
         switch realSection(tableView, section) {
         case 0: return tools.count
-        case 1: return KeyboardTheme.allCases.count
+        case 1: return 1 + KeyColorChoice.allCases.count // hex-mod v4 patch27: 开关行+颜色行
         case 2: return 5 // hex-mod v4: 末行语音边说边打
-        case 3: return 5 // hex-mod v4: 末行键盘高度滑杆
+        case 3: return 6 // hex-mod v4: 末行回车发送开关（其前为键盘高度滑杆）
         case 4: return 2
         case 5: return Self.labKeys.count
         case 6: return 5
@@ -383,7 +380,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
         let titles = [
             String(localized: "工具栏（点按勾选，拖动排序）"),
-            String(localized: "主题"),
+            String(localized: "按键颜色"), // hex-mod v4 patch27: 原版按键颜色机制
             String(localized: "翻译与双行候选"),
             String(localized: "键盘布局"),
             String(localized: "震动"),
@@ -500,7 +497,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         let cell = tableView.dequeueReusableCell(withIdentifier: "row", for: indexPath)
         switch realSection(tableView, indexPath.section) {
         case 0: return toolCell(cell, row: indexPath.row)
-        case 1: return themeCell(cell, row: indexPath.row)
+        case 1: return keyColorCell(cell, row: indexPath.row) // hex-mod v4 patch27
         case 2: return translationCell(cell, row: indexPath.row)
         case 3: return layoutCell(cell, row: indexPath.row)
         case 4: return hapticsCell(cell, row: indexPath.row)
@@ -528,38 +525,46 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         return cell
     }
 
-    private func themeCell(_ cell: UITableViewCell, row: Int) -> UITableViewCell {
-        let theme = KeyboardTheme.allCases[row]
+    // hex-mod v4 patch27: 原版按键颜色——首行开关（关=系统键色），其下
+    // 颜色选择；颜色只染按键，面板保持系统外观。
+    private func keyColorCell(_ cell: UITableViewCell, row: Int) -> UITableViewCell {
+        let store = KeyColorStore.shared
+        if row == 0 {
+            cell.contentConfiguration = baseContent(
+                cell,
+                text: String(localized: "按键颜色"),
+                secondary: String(localized: "只改变按键颜色，背景与面板保持系统外观"),
+                symbol: "paintpalette"
+            )
+            cell.accessoryView = switchAccessory(isOn: store.isEnabled, tag: row, action: #selector(keyColorToggled(_:)))
+            cell.selectionStyle = .none
+            return cell
+        }
+        let choice = KeyColorChoice.allCases[row - 1]
         var content = baseContent(
             cell,
-            text: theme.name,
-            secondary: theme.colors == nil
-                ? String(localized: "跟随系统外观")
-                : String(localized: "只改变按键颜色，底色不变")
+            text: choice.name,
+            secondary: String(localized: "只改变按键颜色，底色不变")
         )
-        content.image = Self.swatchImage(theme: theme)
+        content.image = Self.swatchImage(choice: choice)
         content.imageProperties.cornerRadius = 8
         cell.contentConfiguration = content
         cell.selectionStyle = .default
-        let selected = KeyboardThemeStore.shared.effectiveTheme == theme
+        let selected = store.isEnabled && store.selectedChoice == choice
         cell.accessoryType = selected ? .checkmark : .none
         cell.editingAccessoryType = selected ? .checkmark : .none
         cell.tintColor = style.accent
         return cell
     }
 
-    private static func swatchImage(theme: KeyboardTheme) -> UIImage {
+    private static func swatchImage(choice: KeyColorChoice) -> UIImage {
         let size = CGSize(width: 28, height: 28)
         return UIGraphicsImageRenderer(size: size).image { context in
             let rect = CGRect(origin: .zero, size: size)
-            // hex-mod v4: mod 主题底色保持系统托盘，色块外圈用系统底色、
-            // 内圈用按键色（此前外圈用主题 background，深棕/墨青显示为黑方块）。
-            let outer = theme.keepsSystemBackground
-                ? UIColor.secondarySystemBackground
-                : (theme.colors?.background ?? UIColor.secondarySystemBackground)
-            outer.setFill()
+            // hex-mod v4 patch27: 外圈系统托盘色、内圈按键色。
+            UIColor.secondarySystemBackground.setFill()
             context.fill(rect)
-            (theme.colors?.keyFill ?? UIColor.label).setFill()
+            choice.fill.setFill()
             context.fill(rect.insetBy(dx: 6, dy: 9))
         }
     }
@@ -603,10 +608,11 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         case 4:
             // hex-mod v4: 语音边说边打——听写文字流式直接进输入框（键盘侧设置，
             // 默认开；此前存 App Group，全能签下键盘读不到而恒关）。
+            // hex-mod v4 patch26: 关闭时回到原版全屏聆听预览（In bar）。
             cell.contentConfiguration = baseContent(
                 cell,
                 text: String(localized: "语音边说边打"),
-                secondary: String(localized: "听写时文字直接输入到输入框"),
+                secondary: String(localized: "听写时文字直接输入到输入框；关闭则全屏显示聆听文字"),
                 symbol: "mic.fill"
             )
             cell.accessoryView = switchAccessory(
@@ -689,6 +695,18 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
             stack.alignment = .center
             stack.frame = CGRect(x: 0, y: 0, width: 150, height: 32)
             cell.accessoryView = stack
+        case 5:
+            // hex-mod v4: 回车发送——回车键跟随 App 显示发送/搜索等文案。
+            cell.contentConfiguration = baseContent(
+                cell,
+                text: String(localized: "回车发送"),
+                secondary: String(localized: "回车键显示发送/搜索等文案，关闭时始终换行")
+            )
+            cell.accessoryView = switchAccessory(
+                isOn: KeyboardLocalSettings.returnSendEnabled,
+                tag: row,
+                action: #selector(returnSendToggled(_:))
+            )
         default:
             // hex-mod v4: 键盘高度调节（70%–130%，步进 5%，松手即时生效）。
             cell.contentConfiguration = baseContent(
@@ -898,7 +916,9 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
             reload()
             onChange?()
         case 1:
-            KeyboardThemeStore.shared.select(KeyboardTheme.allCases[indexPath.row])
+            // hex-mod v4 patch27: 首行是开关（不响应点选），其下选颜色即开启。
+            guard indexPath.row > 0 else { break }
+            KeyColorStore.shared.select(KeyColorChoice.allCases[indexPath.row - 1])
             applyStyle()
             reload()
             onChange?()
@@ -909,15 +929,23 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     // MARK: - Actions
 
+    // hex-mod v4 patch27: 按键颜色开关（关=系统键色）。
+    @objc private func keyColorToggled(_ sender: UISwitch) {
+        KeyColorStore.shared.setEnabled(sender.isOn)
+        applyStyle()
+        reload()
+        onChange?()
+    }
+
     @objc private func bilingualToggled(_ sender: UISwitch) {
         BilingualSettingsStore.shared.setEnabled(sender.isOn)
         onChange?()
     }
 
     // hex-mod v4: 语音边说边打开关（键盘侧存储）。
+    // hex-mod v4 patch26: 原版两态互斥落盘（开=直达输入框，关=全屏聆听）。
     @objc private func liveTypingToggled(_ sender: UISwitch) {
-        var settings = LiveDictationSettings()
-        settings.typesIntoField = sender.isOn
+        LiveDictationSettings().applyModLiveWordsMode(intoField: sender.isOn)
         onChange?()
     }
 
@@ -944,6 +972,12 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     @objc private func joinsKeyboardToggled(_ sender: UISwitch) {
         KeyboardLocalSettings.setBool(sender.isOn, forKey: KeyboardLocalSettings.Key.joinsKeyboard)
+        onChange?()
+    }
+
+    // hex-mod v4: 回车发送开关（键盘侧存储，默认开）。
+    @objc private func returnSendToggled(_ sender: UISwitch) {
+        KeyboardLocalSettings.setBool(sender.isOn, forKey: KeyboardLocalSettings.Key.returnSend)
         onChange?()
     }
 
