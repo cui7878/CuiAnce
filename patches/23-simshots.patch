@@ -27,7 +27,7 @@ index 0e67c08..5526926 100755
 +    xcodebuild -project HEXMobile.xcodeproj -scheme HEXMobile \
 +      -destination 'generic/platform=iOS Simulator' \
 +      -derivedDataPath "$repo/../sim-derived" \
-+      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
++      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO 'EXCLUDED_ARCHS[sdk=iphonesimulator*]=x86_64' \
 +      build || exit 14
 +    APP=$(find "$repo/../sim-derived" -name "HEX.app" -maxdepth 6 | head -n 1)
 +    if [ -z "$APP" ]; then APP=$(find "$repo/../sim-derived" -name "*.app" -maxdepth 6 | head -n 1); fi
