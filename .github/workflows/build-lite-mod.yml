@@ -13,8 +13,9 @@ permissions:
 
 jobs:
   build-lite:
-    runs-on: macos-26
+    runs-on: xcode-27
     timeout-minutes: 120
+    env: {DEVELOPER_DIR: /Applications/Xcode_27.1.app/Contents/Developer}
     steps:
       - name: Checkout mod repo (patches)
         uses: actions/checkout@v4
