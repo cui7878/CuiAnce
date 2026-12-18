@@ -1,0 +1,126 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index 424191e..6edc61c 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -35,6 +35,7 @@ struct ContentView: View {
+ 
+     @Environment(\.openURL) private var openURL
+     @Environment(\.scenePhase) private var scenePhase
++    @Environment(\.horizontalSizeClass) private var horizontalSizeClass // hex-mod v3
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+     @Bindable var dictation: DictationController
+     @Binding var openedFromKeyboard: Bool
+@@ -166,13 +167,34 @@ struct ContentView: View {
+     // MARK: - Standalone App
+ 
+     private var standaloneView: some View {
+-        NavigationStack(path: $settingsPath) {
+-            homeView
+-                .navigationTitle("Hex")
+-                .toolbar(.hidden, for: .navigationBar)
+-                .navigationDestination(for: SettingsPage.self) { page in
+-                    settingsPage(page)
++        Group {
++            if horizontalSizeClass == .regular {
++                // hex-mod v3: Duo 展开（regular 宽）用双栏：左主页、右设置页；
++                // 折叠（compact）保持原手机单栏导航不变。
++                NavigationSplitView {
++                    homeView
++                        .navigationTitle("Hex")
++                        .toolbar(.hidden, for: .navigationBar)
++                        .navigationSplitViewColumnWidth(min: 300, ideal: 340, max: 400)
++                } detail: {
++                    NavigationStack(path: $settingsPath) {
++                        splitDetailPlaceholder
++                            .navigationDestination(for: SettingsPage.self) { page in
++                                settingsPage(page)
++                            }
++                    }
+                 }
++                .navigationSplitViewStyle(.balanced)
++            } else {
++                NavigationStack(path: $settingsPath) {
++                    homeView
++                        .navigationTitle("Hex")
++                        .toolbar(.hidden, for: .navigationBar)
++                        .navigationDestination(for: SettingsPage.self) { page in
++                            settingsPage(page)
++                        }
++                }
++            }
+         }
+         .onChange(of: openPage.wrappedValue, initial: true) { _, page in
+             guard let page else { return }
+@@ -341,6 +363,19 @@ struct ContentView: View {
+         .background(HexTheme.bgDeep.ignoresSafeArea())
+     }
+ 
++    /// hex-mod v3: 双栏右侧未选设置页时的占位（原版品牌样式，不新增文案）。
++    private var splitDetailPlaceholder: some View {
++        VStack(spacing: 10) {
++            HexMarkView(size: 28, color: HexTheme.textBase)
++            Text("Hex")
++                .font(.system(size: 17, weight: .semibold))
++                .tracking(-0.2)
++                .foregroundStyle(HexTheme.textBase)
++        }
++        .frame(maxWidth: .infinity, maxHeight: .infinity)
++        .background(HexTheme.bgDeep.ignoresSafeArea())
++    }
++
+     @ViewBuilder
+     private func settingsPage(_ page: SettingsPage) -> some View {
+         switch page {
+@@ -760,7 +795,7 @@ struct ContentView: View {
+ 
+                     Spacer()
+                 }
+-                .frame(maxWidth: 720) // hex-mod v2: iPhone Duo 展开宽屏
++                .frame(maxWidth: 840) // hex-mod v3: Duo 展开宽屏
+                 .padding(.horizontal, 20)
+                 .padding(.top, 14)
+                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+diff --git a/ios/HEXMobile/Onboarding.swift b/ios/HEXMobile/Onboarding.swift
+index 9e76932..50a40bc 100644
+--- a/ios/HEXMobile/Onboarding.swift
++++ b/ios/HEXMobile/Onboarding.swift
+@@ -170,7 +170,7 @@ struct OnboardingView: View {
+                 EmptyView()
+             }
+         }
+-        .frame(maxWidth: 720) // hex-mod v2: iPhone Duo 展开宽屏
++        .frame(maxWidth: 840) // hex-mod v3: Duo 展开宽屏
+         .padding(.horizontal, 20)
+         .frame(maxWidth: .infinity, maxHeight: .infinity)
+         .environment(\.onboardingPillSpace, reduceMotion ? nil : pillSpace)
+diff --git a/ios/project.yml b/ios/project.yml
+index 72024b4..a1e831b 100644
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -120,7 +120,7 @@ targets:
+         CURRENT_PROJECT_VERSION: 1
+         GENERATE_INFOPLIST_FILE: NO
+         MARKETING_VERSION: 9.0.0
+-        TARGETED_DEVICE_FAMILY: "1"
++        TARGETED_DEVICE_FAMILY: "1,2" # hex-mod v3: Duo 展开全宽（通用 App）
+         OTHER_LDFLAGS: $(inherited) -weak_framework FoundationModels
+         OTHER_SWIFT_FLAGS: $(inherited) -Xfrontend -disable-autolink-framework -Xfrontend FoundationModels
+         PRODUCT_BUNDLE_IDENTIFIER: $(HEXPY_BUNDLE_PREFIX)
+@@ -186,7 +186,7 @@ targets:
+         CURRENT_PROJECT_VERSION: 1
+         GENERATE_INFOPLIST_FILE: NO
+         MARKETING_VERSION: 9.0.0
+-        TARGETED_DEVICE_FAMILY: "1"
++        TARGETED_DEVICE_FAMILY: "1,2" # hex-mod v3: Duo 展开全宽（通用 App）
+         PRODUCT_BUNDLE_IDENTIFIER: $(HEXPY_BUNDLE_PREFIX).keyboard
+         PRODUCT_NAME: HEXKeyboard
+         SKIP_INSTALL: YES
+@@ -214,7 +214,7 @@ targets:
+         CURRENT_PROJECT_VERSION: 1
+         GENERATE_INFOPLIST_FILE: NO
+         MARKETING_VERSION: 9.0.0
+-        TARGETED_DEVICE_FAMILY: "1"
++        TARGETED_DEVICE_FAMILY: "1,2" # hex-mod v3: Duo 展开全宽（通用 App）
+         PRODUCT_BUNDLE_IDENTIFIER: $(HEXPY_BUNDLE_PREFIX).widgets
+         PRODUCT_NAME: HEXWidgets
+         SKIP_INSTALL: YES
