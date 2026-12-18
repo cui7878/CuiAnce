@@ -1,0 +1,1236 @@
+diff --git a/ios/HEXKeyboard/KeyboardLiveTyping.swift b/ios/HEXKeyboard/KeyboardLiveTyping.swift
+--- a/ios/HEXKeyboard/KeyboardLiveTyping.swift
++++ b/ios/HEXKeyboard/KeyboardLiveTyping.swift
+@@ -108,11 +108,18 @@
+     /// The dictation's own text is about to go in: the live words come out first, and the field
+     /// as it was before them is returned for its spacing. Nil when nothing was typed, or the
+     /// field changed (the words stay and the text goes in at the cursor).
+-    func handOver() -> DictationEditTracker.Context? {
++    func handOver(finalText: String? = nil) -> DictationEditTracker.Context? {
+         guard let typing = typing ?? resumeLeftover() else { return nil }
+         self.typing = nil
+         let typed = !typing.typed.isEmpty
+-        guard typing.takeBack(), typed else {
++        // hex-mod v2: take back the live words; if the field changed under them, at
++        // least remove the head the final text repeats, so it never doubles （你好你好。）。
++        var tookBack = typing.takeBack()
++        if !tookBack, let finalText, typing.removeOverlap(withFinalText: finalText) {
++            tookBack = typing.typed.isEmpty
++            didEdit()
++        }
++        guard tookBack, typed else {
+             if typed { KeyboardProbeLog.shared.write("live: field changed, the dictation goes in at the cursor") }
+             return nil
+         }
+diff --git a/ios/HEXKeyboard/KeyboardViewController.swift b/ios/HEXKeyboard/KeyboardViewController.swift
+--- a/ios/HEXKeyboard/KeyboardViewController.swift
++++ b/ios/HEXKeyboard/KeyboardViewController.swift
+@@ -1221,7 +1221,7 @@
+         // it; either way, the context below is read after that, so spacing sees the result.
+         fullKeyboard?.applyPendingSelectionDictation()
+         // Type as I speak's words come out first: the text goes in where and as it would without them.
+-        let context = liveTyping.handOver() ?? editContext
++        let context = liveTyping.handOver(finalText: transcript) ?? editContext // hex-mod v2: 去重
+         let insertion = TranscriptFormatter.insertionText(
+             for: transcript,
+             beforeContext: context.before,
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -325,7 +325,7 @@
+                     }
+                 }
+             }
+-            .frame(maxWidth: 500)
++            .frame(maxWidth: 720) // hex-mod v2: iPhone Duo 展开宽屏
+             .padding(.horizontal, 20)
+             .padding(.top, 14)
+             .padding(.bottom, 28)
+@@ -760,7 +760,7 @@
+ 
+                     Spacer()
+                 }
+-                .frame(maxWidth: 500)
++                .frame(maxWidth: 720) // hex-mod v2: iPhone Duo 展开宽屏
+                 .padding(.horizontal, 20)
+                 .padding(.top, 14)
+                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+diff --git a/ios/HEXMobile/KeyboardSetup.swift b/ios/HEXMobile/KeyboardSetup.swift
+--- a/ios/HEXMobile/KeyboardSetup.swift
++++ b/ios/HEXMobile/KeyboardSetup.swift
+@@ -92,7 +92,11 @@
+             return
+         }
+ 
+-        let latest = bridge.fullAccess(activeSince: activeSince)
++        // hex-mod v2: App Group 报告未确认时用 Darwin 兜底（企业签名下共享容器不通）。
++        let appGroupLatest = bridge.fullAccess(activeSince: activeSince)
++        let latest = appGroupLatest == .unconfirmed
++            ? KeyboardBridge.darwinFullAccess(activeSince: activeSince)
++            : appGroupLatest
+         if fullAccess != latest { fullAccess = latest }
+         if let keyboards = UserDefaults.standard.stringArray(forKey: "AppleKeyboards") {
+             // hex-pinyin: a missing bundle ID leaves the keyboard's own Full Access report.
+diff --git a/ios/HEXMobile/Onboarding.swift b/ios/HEXMobile/Onboarding.swift
+--- a/ios/HEXMobile/Onboarding.swift
++++ b/ios/HEXMobile/Onboarding.swift
+@@ -170,7 +170,7 @@
+                 EmptyView()
+             }
+         }
+-        .frame(maxWidth: 500)
++        .frame(maxWidth: 720) // hex-mod v2: iPhone Duo 展开宽屏
+         .padding(.horizontal, 20)
+         .frame(maxWidth: .infinity, maxHeight: .infinity)
+         .environment(\.onboardingPillSpace, reduceMotion ? nil : pillSpace)
+diff --git a/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift b/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
+--- a/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
++++ b/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
+@@ -248,6 +248,14 @@
+                 title: String(localized: "Keyboard themes"),
+                 isOn: keyboardBinding(\.keyboardThemesEnabled)
+             )
++
++            // hex-mod v2: 企业签名下主 App 开关可能不同步到键盘，引导去键盘内设置。
++            Text(String(localized: "键盘内设置更可靠：长按工具栏或点工具栏「键盘设置」，可在键盘里直接切换主题、合并键盘与震动强度。"))
++                .font(.caption)
++                .foregroundStyle(.secondary)
++                .frame(maxWidth: .infinity, alignment: .leading)
++                .padding(.horizontal, 16)
++                .padding(.vertical, 6)
+ 
+             if keyboardThemesOn {
+                 SettingsDivider()
+diff --git a/ios/HEXMobile/SettingsComponents.swift b/ios/HEXMobile/SettingsComponents.swift
+--- a/ios/HEXMobile/SettingsComponents.swift
++++ b/ios/HEXMobile/SettingsComponents.swift
+@@ -42,7 +42,7 @@
+                 VStack(alignment: .leading, spacing: 12) {
+                     content
+                 }
+-                .frame(maxWidth: 500)
++                .frame(maxWidth: 720) // hex-mod v2: iPhone Duo 展开宽屏
+                 .padding(.horizontal, 20)
+                 .padding(.top, 8)
+                 .padding(.bottom, 28)
+diff --git a/ios/HEXShared/DictationTranslation.swift b/ios/HEXShared/DictationTranslation.swift
+--- a/ios/HEXShared/DictationTranslation.swift
++++ b/ios/HEXShared/DictationTranslation.swift
+@@ -27,10 +27,17 @@
+     /// <language>. Only they change it; nothing turns it off by itself.
+     var isEnabled: Bool {
+         get {
++            // hex-mod v2: 键盘侧开关优先（Hex 键菜单/键盘设置里切换，企业签名下生效）。
++            if let local = KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.dictationTranslate) {
++                return local
++            }
+             guard defaults?.bool(forKey: Key.enabled) == true else { return false }
+             return defaults?.object(forKey: Key.pastesTranslation) as? Bool ?? true
+         }
+         nonmutating set {
++            if KeyboardLocalSettings.isExtensionProcess {
++                KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.dictationTranslate)
++            }
+             defaults?.set(newValue, forKey: Key.enabled)
+             defaults?.removeObject(forKey: Key.pastesTranslation)
+         }
+@@ -38,8 +45,17 @@
+ 
+     /// BCP 47 language code, such as `ja`.
+     var targetLanguage: String {
+-        get { defaults?.string(forKey: Key.target) ?? "ja" }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.target) }
++        // hex-mod v2: 键盘侧目标语言优先；默认英文（说中文出英文）。
++        get {
++            KeyboardLocalSettings.string(forKey: KeyboardLocalSettings.Key.dictationTranslateTarget)
++                ?? defaults?.string(forKey: Key.target) ?? "en"
++        }
++        nonmutating set {
++            if KeyboardLocalSettings.isExtensionProcess {
++                KeyboardLocalSettings.setString(newValue, forKey: KeyboardLocalSettings.Key.dictationTranslateTarget)
++            }
++            defaults?.set(newValue, forKey: Key.target)
++        }
+     }
+ 
+     /// Why the last dictation went in as spoken, until one translates: Settings shows it and
+diff --git a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift b/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
+--- a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
++++ b/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
+@@ -12,7 +12,28 @@
+     case symbols
+     case flags
+ 
++    // hex-mod v2: 表情面板文字中文化（系统语言为中文时）。
++    nonisolated static var prefersChinese: Bool {
++        Locale.preferredLanguages.first?.hasPrefix("zh") == true
++    }
++
++    nonisolated static var frequentlyUsedTitle: String {
++        prefersChinese ? "常用" : "Frequently used"
++    }
++
+     var title: String {
++        if Self.prefersChinese {
++            switch self {
++            case .smileysPeople: return "笑脸与人物"
++            case .animalsNature: return "动物与自然"
++            case .foodDrink: return "食物与饮品"
++            case .activity: return "活动"
++            case .travelPlaces: return "旅行与地点"
++            case .objects: return "物品"
++            case .symbols: return "符号"
++            case .flags: return "旗帜"
++            }
++        }
+         switch self {
+         case .smileysPeople: "Smileys and people"
+         case .animalsNature: "Animals and nature"
+@@ -404,6 +425,10 @@
+     /// keywords. Whole name words first, then name prefixes, then keywords, each in catalog
+     /// order, with `boost` (your use, 0...1) between equals.
+     func search(_ query: String, limit: Int = 80, boost: (Int) -> Float = { _ in 0 }) -> [Int] {
++        // hex-mod v2: 中文关键词走中文搜索（分类名 + 内置中文关键词表）。
++        if query.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
++            return chineseSearch(query, limit: limit, boost: boost)
++        }
+         let terms = EmojiText.words(in: query)
+         guard !terms.isEmpty else { return [] }
+         var termBytes = terms.map { Array($0.utf8) }
+@@ -457,6 +482,127 @@
+         scored.sort { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }
+         return scored.prefix(limit).map(\.0)
+     }
++
++    // hex-mod v2: 中文表情搜索——分类名命中整类，关键词表命中常用表情。
++    func chineseSearch(_ query: String, limit: Int = 80, boost: (Int) -> Float = { _ in 0 }) -> [Int] {
++        let text = query.trimmingCharacters(in: .whitespacesAndNewlines)
++        guard !text.isEmpty else { return [] }
++        var scored: [(Int, Float)] = []
++        var seen = Set<Int>()
++        func add(_ index: Int, _ score: Float) {
++            guard entries.indices.contains(index), !seen.contains(index) else { return }
++            seen.insert(index)
++            scored.append((index, score + 0.6 * min(1, boost(index))))
++        }
++        for category in EmojiCategory.allCases
++        where category.title.contains(text) || text.contains(category.title) {
++            for index in entries.indices where entries[index].category == category {
++                add(index, 2)
++            }
++        }
++        for (keyword, emojis) in Self.chineseKeywords
++        where text.contains(keyword) || keyword.contains(text) {
++            for emoji in emojis {
++                if let index = entryByEmoji[emoji] { add(index, 3) }
++            }
++        }
++        scored.sort { $0.1 != $1.1 ? $0.1 > $1.1 : $0.0 < $1.0 }
++        return scored.prefix(limit).map(\.0)
++    }
++
++    private static var chineseKeywords: [(String, [String])] {
++        [
++            ("笑", ["😀", "😄", "😁", "😂", "🤣", "😊"]),
++            ("开心", ["😀", "😄", "😊", "🎉"]),
++            ("高兴", ["😀", "😄", "🎉"]),
++            ("哭", ["😢", "😭"]),
++            ("难过", ["😢", "😭", "💔"]),
++            ("生气", ["😡"]),
++            ("爱", ["❤️", "😍", "😘"]),
++            ("心", ["❤️", "💔"]),
++            ("喜欢", ["😍", "❤️", "👍"]),
++            ("赞", ["👍", "👏", "💯"]),
++            ("棒", ["👍", "💪", "🔥"]),
++            ("谢谢", ["🙏", "😊"]),
++            ("请", ["🙏"]),
++            ("庆祝", ["🎉", "🎂", "🔥"]),
++            ("生日", ["🎂", "🎉", "🎁"]),
++            ("蛋糕", ["🎂"]),
++            ("苹果", ["🍎"]),
++            ("香蕉", ["🍌"]),
++            ("葡萄", ["🍇"]),
++            ("草莓", ["🍓"]),
++            ("汉堡", ["🍔"]),
++            ("披萨", ["🍕"]),
++            ("面条", ["🍜"]),
++            ("咖啡", ["☕"]),
++            ("啤酒", ["🍺"]),
++            ("足球", ["⚽"]),
++            ("篮球", ["🏀"]),
++            ("游戏", ["🎮"]),
++            ("音乐", ["🎵"]),
++            ("汽车", ["🚗"]),
++            ("飞机", ["✈️", "🚀"]),
++            ("房子", ["🏠"]),
++            ("家", ["🏠"]),
++            ("灯", ["💡"]),
++            ("手机", ["📱"]),
++            ("电脑", ["💻"]),
++            ("相机", ["📷"]),
++            ("礼物", ["🎁"]),
++            ("钱", ["💰"]),
++            ("时间", ["⏰"]),
++            ("日历", ["📅"]),
++            ("邮件", ["✉️"]),
++            ("钥匙", ["🔑"]),
++            ("药", ["💊"]),
++            ("狗", ["🐶"]),
++            ("猫", ["🐱"]),
++            ("熊猫", ["🐼"]),
++            ("兔子", ["🐰"]),
++            ("狮子", ["🦁"]),
++            ("猪", ["🐷"]),
++            ("青蛙", ["🐸"]),
++            ("猴子", ["🐵", "🙈", "🙉", "🙊"]),
++            ("花", ["🌸", "🌹", "🌻"]),
++            ("玫瑰", ["🌹"]),
++            ("向日葵", ["🌻"]),
++            ("树", ["🌲"]),
++            ("雨", ["🌧️", "💧"]),
++            ("太阳", ["☀️"]),
++            ("月亮", ["🌙"]),
++            ("星星", ["⭐"]),
++            ("闪电", ["⚡"]),
++            ("雪", ["❄️"]),
++            ("火", ["🔥"]),
++            ("水", ["💧"]),
++            ("彩虹", ["🌈"]),
++            ("动物", ["🐶", "🐱", "🐼", "🐰", "🦁"]),
++            ("食物", ["🍎", "🍔", "🍕", "🍜", "🎂"]),
++            ("旅行", ["✈️", "🚗", "🗺️", "🏖️"]),
++            ("运动", ["⚽", "🏀", "💪"]),
++            ("工作", ["💼", "💻", "📱"]),
++            ("学习", ["🎓", "📚", "✏️"]),
++            ("书", ["📚"]),
++            ("购物", ["🛒", "🎁"]),
++            ("圣诞", ["🎄", "🎁"]),
++            ("万圣节", ["🎃", "👻"]),
++            ("机器人", ["🤖"]),
++            ("外星人", ["👽"]),
++            ("睡觉", ["😴", "🌙"]),
++            ("思考", ["🤔"]),
++            ("酷", ["😎", "🔥"]),
++            ("看", ["👀"]),
++            ("挥手", ["👋"]),
++            ("握手", ["🤝"]),
++            ("胜利", ["✌️", "🏆"]),
++            ("奖杯", ["🏆"]),
++            ("对", ["✅", "👍"]),
++            ("错", ["❌"]),
++            ("问", ["❓"]),
++            ("地球", ["🌍", "🗺️"]),
++        ]
++    }
+ }
+ 
+ /// Folding and word splitting shared by the emoji index (scripts/build-emoji-data.py folds
+diff --git a/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift b/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift
+--- a/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift
++++ b/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift
+@@ -45,7 +45,7 @@
+             guard returnsToBar != oldValue else { return }
+             lettersKey.title = returnsToBar ? nil : "ABC"
+             lettersKey.symbol = returnsToBar ? "chevron.left" : nil
+-            lettersKey.accessibilityLabel = returnsToBar ? String(localized: "Back") : "Letters"
++            lettersKey.accessibilityLabel = returnsToBar ? String(localized: "Back") : (EmojiCategory.prefersChinese ? "字母" : "Letters") // hex-mod v2
+         }
+     }
+     var onSearch: (() -> Void)?
+@@ -101,7 +101,7 @@
+         self.library = library
+         self.usage = usage
+         grid = UICollectionView(frame: .zero, collectionViewLayout: UICollectionViewFlowLayout())
+-        categoryBar = EmojiCategoryBar(items: [("clock", "Frequently used")] + EmojiCategory.allCases.map { ($0.symbol, $0.title) })
++        categoryBar = EmojiCategoryBar(items: [("clock", EmojiCategory.frequentlyUsedTitle)] + EmojiCategory.allCases.map { ($0.symbol, $0.title) })
+         super.init(frame: .zero)
+         // Clear to the eye, but every point of the panel takes touches (`keyboardTouchFill`).
+         backgroundColor = .keyboardTouchFill
+@@ -111,7 +111,7 @@
+             UIImage(systemName: "magnifyingglass", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)),
+             for: .normal
+         )
+-        searchButton.accessibilityLabel = "Search emoji"
++        searchButton.accessibilityLabel = EmojiCategory.prefersChinese ? "搜索表情" : "Search emoji" // hex-mod v2
+         searchButton.layer.cornerCurve = .continuous
+         searchButton.addTarget(self, action: #selector(searchTapped), for: .touchUpInside)
+         addSubview(searchButton)
+@@ -150,7 +150,7 @@
+         lettersKey.isPrimary = true
+         lettersKey.drawsLikeKeys = true
+         lettersKey.isPlain = true
+-        lettersKey.accessibilityLabel = "Letters"
++        lettersKey.accessibilityLabel = EmojiCategory.prefersChinese ? "字母" : "Letters" // hex-mod v2
+         lettersKey.addTarget(self, action: #selector(lettersTapped), for: .touchUpInside)
+         addSubview(lettersKey)
+ 
+@@ -158,7 +158,7 @@
+         deleteKey.isPrimary = true
+         deleteKey.drawsLikeKeys = true
+         deleteKey.isPlain = true
+-        deleteKey.accessibilityLabel = "Delete"
++        deleteKey.accessibilityLabel = EmojiCategory.prefersChinese ? "删除" : "Delete" // hex-mod v2
+         deleteKey.addTarget(self, action: #selector(deleteDown), for: .touchDown)
+         deleteKey.addTarget(self, action: #selector(deleteUp), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+         addSubview(deleteKey)
+@@ -200,7 +200,7 @@
+     func show(suggestions: [Int], frequent: [Int]) {
+         self.suggestions = suggestions
+         suggestionRow.setItems(suggestions.map { (display(for: $0), library.name(of: $0)) })
+-        var sections = [Section(title: "Frequently used", symbol: "clock", entries: frequent)]
++        var sections = [Section(title: EmojiCategory.frequentlyUsedTitle, symbol: "clock", entries: frequent)]
+         var byCategory = Array(repeating: [Int](), count: EmojiCategory.allCases.count)
+         for (index, entry) in library.entries.enumerated() {
+             byCategory[entry.category.rawValue].append(index)
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -255,14 +255,21 @@
+ 
+     /// A light tap under your finger for each key press. On by default.
+     var haptics: Bool {
+-        get { defaults?.object(forKey: Key.haptics) as? Bool ?? true }
++        // hex-mod v2: 键盘侧震动开关优先（企业签名下 App Group 不通）。
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.haptics) ?? (defaults?.object(forKey: Key.haptics) as? Bool ?? true) }
+         nonmutating set { defaults?.set(newValue, forKey: Key.haptics) }
+     }
+ 
+     /// Settings › Keyboard › Strength, under Haptics: how hard each key's tap is. Light until
+     /// you choose one; a choice is kept, whichever it is.
+     var hapticStrength: KeyHapticStrength {
+-        get { defaults?.string(forKey: Key.hapticStrength).flatMap(KeyHapticStrength.init(rawValue:)) ?? .light }
++        // hex-mod v2: 键盘侧强度优先；键盘内默认强（原版默认弱，用户反馈太弱）。
++        get {
++            if let local = KeyboardLocalSettings.string(forKey: KeyboardLocalSettings.Key.hapticStrength),
++               let strength = KeyHapticStrength(rawValue: local) { return strength }
++            if KeyboardLocalSettings.isExtensionProcess { return .strong }
++            return defaults?.string(forKey: Key.hapticStrength).flatMap(KeyHapticStrength.init(rawValue:)) ?? .light
++        }
+         nonmutating set { defaults?.set(newValue.rawValue, forKey: Key.hapticStrength) }
+     }
+ 
+@@ -292,7 +299,13 @@
+     /// and iOS's own strip above the keyboard keep it either way. Stored as
+     /// `experiments.keyboardThemes`.
+     var keyboardThemesEnabled: Bool {
+-        get { defaults?.object(forKey: Key.keyboardThemes) as? Bool ?? false }
++        // hex-mod v2: 键盘侧实验室开关优先；键盘内默认开（否则主题被实验门控挡住，
++        // 企业签名下主 App 的实验开关进不了键盘，主题永远不生效）。
++        get {
++            if let local = KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.keyboardThemes) { return local }
++            if KeyboardLocalSettings.isExtensionProcess { return true }
++            return defaults?.object(forKey: Key.keyboardThemes) as? Bool ?? false
++        }
+         nonmutating set { defaults?.set(newValue, forKey: Key.keyboardThemes) }
+     }
+ 
+@@ -316,7 +329,7 @@
+     /// Copy, Dictate and Cancel once both lift. Off by default. Stored as
+     /// `experiments.twoThumbSelection`; off, a second finger is ignored as it always was.
+     var twoThumbSelection: Bool {
+-        get { defaults?.object(forKey: Key.twoThumbSelection) as? Bool ?? false }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.twoThumbSelection) ?? (defaults?.object(forKey: Key.twoThumbSelection) as? Bool ?? false) } // hex-mod v2 键盘侧优先
+         nonmutating set { defaults?.set(newValue, forKey: Key.twoThumbSelection) }
+     }
+ 
+@@ -341,7 +354,7 @@
+     /// word to add it to Custom vocabulary needs a suggestion, so it goes. Off by default.
+     /// Stored as `experiments.hideWordSuggestions`; off, the strip suggests exactly as it did.
+     var hideWordSuggestions: Bool {
+-        get { defaults?.object(forKey: Key.hideWordSuggestions) as? Bool ?? false }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.hideWordSuggestions) ?? (defaults?.object(forKey: Key.hideWordSuggestions) as? Bool ?? false) } // hex-mod v2 键盘侧优先
+         nonmutating set { defaults?.set(newValue, forKey: Key.hideWordSuggestions) }
+     }
+ 
+@@ -351,7 +364,7 @@
+     /// `experiments.swipeTyping`, from when it was an experiment (off by default): unset or
+     /// true is on and false off, so testers who turned it off keep it off.
+     var swipeTyping: Bool {
+-        get { defaults?.object(forKey: Key.swipeTyping) as? Bool ?? true }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.swipeTyping) ?? (defaults?.object(forKey: Key.swipeTyping) as? Bool ?? true) } // hex-mod v2 键盘侧优先
+         nonmutating set { defaults?.set(newValue, forKey: Key.swipeTyping) }
+     }
+ 
+@@ -388,7 +401,7 @@
+     /// the keys stay exactly on Apple's rows; on, the keyboard grows upward by the row and every
+     /// row below stays where it was (`KeyboardMetrics.withNumberRow`).
+     var numberRow: Bool {
+-        get { defaults?.bool(forKey: Key.numberRow) ?? false }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.numberRow) ?? (defaults?.bool(forKey: Key.numberRow) ?? false) } // hex-mod v2
+         nonmutating set { defaults?.set(newValue, forKey: Key.numberRow) }
+     }
+ 
+@@ -398,7 +411,8 @@
+     /// at the same row heights and unfoldedTall's side inset. Off by default. Stored as
+     /// `experiments.joinKeyboardWhenUnfolded`.
+     var joinsKeyboardWhenUnfolded: Bool {
+-        get { defaults?.bool(forKey: Key.joinKeyboardWhenUnfolded) ?? false }
++        // hex-mod v2: 键盘侧开关优先（展开时合并键盘，键盘内设置即时生效）。
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.joinsKeyboard) ?? (defaults?.bool(forKey: Key.joinKeyboardWhenUnfolded) ?? false) }
+         nonmutating set { defaults?.set(newValue, forKey: Key.joinKeyboardWhenUnfolded) }
+     }
+ 
+@@ -406,7 +420,7 @@
+     /// letters gain comma and period on row 1, ahead of P, and a semicolon left of the space
+     /// bar, which type `<`, `>` and `:` with shift. Stored as `experiments.dvorakPunctuation`.
+     var dvorakPunctuation: Bool {
+-        get { defaults?.bool(forKey: Key.dvorakPunctuation) ?? false }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.dvorakPunctuation) ?? (defaults?.bool(forKey: Key.dvorakPunctuation) ?? false) } // hex-mod v2
+         nonmutating set { defaults?.set(newValue, forKey: Key.dvorakPunctuation) }
+     }
+ 
+@@ -415,7 +429,7 @@
+     /// in a text field. Where Dvorak punctuation is drawn its row 1 already has both, so they
+     /// aren't added again. Stored as `experiments.commaPeriodKeys`.
+     var commaPeriodKeys: Bool {
+-        get { defaults?.bool(forKey: Key.commaPeriodKeys) ?? false }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.commaPeriodKeys) ?? (defaults?.bool(forKey: Key.commaPeriodKeys) ?? false) } // hex-mod v2
+         nonmutating set { defaults?.set(newValue, forKey: Key.commaPeriodKeys) }
+     }
+ 
+@@ -431,7 +445,7 @@
+     /// #+= pages' held symbols are unchanged. Off by default, like every experiment. Stored as
+     /// `experiments.quickAccents`.
+     var quickAccents: Bool {
+-        get { defaults?.bool(forKey: Key.quickAccents) ?? false }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.quickAccents) ?? (defaults?.bool(forKey: Key.quickAccents) ?? false) } // hex-mod v2
+         nonmutating set { defaults?.set(newValue, forKey: Key.quickAccents) }
+     }
+ 
+@@ -442,7 +456,7 @@
+     /// Full Access the App Group reads false, which is off. Stored as
+     /// `experiments.emojiShortcodes`.
+     var emojiShortcodes: Bool {
+-        get { defaults?.object(forKey: Key.emojiShortcodes) as? Bool ?? false }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.emojiShortcodes) ?? (defaults?.object(forKey: Key.emojiShortcodes) as? Bool ?? false) } // hex-mod v2 键盘侧优先
+         nonmutating set { defaults?.set(newValue, forKey: Key.emojiShortcodes) }
+     }
+ 
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -115,6 +115,10 @@
+     // hex-mod: 工具栏按钮（剪贴板/翻译/计算器/收起键盘）与长按编辑入口。
+     var onToolAction: ((ToolbarTool) -> Void)?
+     var onEditTools: (() -> Void)?
++    // hex-mod v2: 验证码置顶与「更多」展开面板入口。
++    var onVerificationCode: (() -> Void)?
++    var onVerificationCodeDismiss: (() -> Void)?
++    var onMoreTools: (() -> Void)?
+     var onNextKeyboard: (() -> Void)?
+     /// Code from Messages' touches where it opens iOS's keyboard list (`.code(opensList: true)`).
+     var onKeyboardListTouch: ((UIButton, UIEvent) -> Void)?
+@@ -164,6 +168,11 @@
+     private let nextKeyboardChip = UIButton(type: .custom)
+     // hex-mod: 可定制工具栏按钮（ToolbarToolStore 决定顺序与显隐）。
+     private var toolButtons: [ToolbarTool: UIButton] = [:]
++    // hex-mod v2: 验证码芯片、其关闭按钮与「更多」按钮。
++    private let codeChip = UIButton(type: .custom)
++    private let codeDismissButton = UIButton(type: .custom)
++    private let moreToolsButton = UIButton(type: .custom)
++    private var verificationCode: String?
+     private var toolsFullAccess = false
+     private var toolsSuppressed = true
+     // hex-mod: 空闲态（无组字、无候选、无提示）时按设置显示工具栏或留白。
+@@ -243,6 +252,53 @@
+         addGestureRecognizer(UILongPressGestureRecognizer(
+             target: self, action: #selector(handleToolLongPress(_:))))
+ 
++        // hex-mod v2: 「更多」按钮（未固定工具的展开入口），跟在固定工具之后。
++        var more = UIButton.Configuration.plain()
++        more.image = UIImage(
++            systemName: "ellipsis",
++            withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
++        )
++        more.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 6, bottom: 0, trailing: 6)
++        moreToolsButton.configuration = more
++        moreToolsButton.accessibilityLabel = String(localized: "更多工具")
++        moreToolsButton.isHidden = true
++        moreToolsButton.addTarget(self, action: #selector(handleMoreTools), for: .touchUpInside)
++        moreToolsButton.addGestureRecognizer(UILongPressGestureRecognizer(
++            target: self, action: #selector(handleToolLongPress(_:))))
++        addSubview(moreToolsButton)
++
++        // hex-mod v2: 验证码芯片（点按填入）与关闭按钮。
++        var code = UIButton.Configuration.plain()
++        code.image = UIImage(
++            systemName: "number",
++            withConfiguration: UIImage.SymbolConfiguration(pointSize: 12.5, weight: .semibold)
++        )
++        code.imagePadding = 5
++        code.title = String(localized: "验证码")
++        code.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
++            var attributes = attributes
++            attributes.font = .systemFont(ofSize: 14, weight: .semibold)
++            return attributes
++        }
++        code.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 10, bottom: 0, trailing: 8)
++        code.background.cornerRadius = 15
++        codeChip.configuration = code
++        codeChip.isHidden = true
++        codeChip.addTarget(self, action: #selector(handleVerificationCode), for: .touchUpInside)
++        addSubview(codeChip)
++
++        var dismiss = UIButton.Configuration.plain()
++        dismiss.image = UIImage(
++            systemName: "xmark",
++            withConfiguration: UIImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
++        )
++        dismiss.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 4, bottom: 0, trailing: 4)
++        codeDismissButton.configuration = dismiss
++        codeDismissButton.accessibilityLabel = String(localized: "忽略验证码")
++        codeDismissButton.isHidden = true
++        codeDismissButton.addTarget(self, action: #selector(handleVerificationCodeDismiss), for: .touchUpInside)
++        addSubview(codeDismissButton)
++
+         var next = UIButton.Configuration.plain()
+         next.image = UIImage(
+             systemName: "keyboard",
+@@ -298,13 +354,16 @@
+         candidates: PinyinCandidates? = nil,
+         pinyinPanelExpanded: Bool = false,
+         // hex-mod: 完全访问可用时显示剪贴板历史按钮。
+-        clipboardHistory: Bool = false
++        clipboardHistory: Bool = false,
++        // hex-mod v2: 最新复制的验证码（置顶显示，点按填入）。
++        verificationCode: String? = nil
+     ) {
+         let changed = suggestions != currentSuggestions || showsUndo != self.showsUndo
+             || statusText != self.statusText || clipboard != self.clipboard
+             || fullAccessHint != showsFullAccessHint || notice != self.notice
+             || candidates != pinyinCandidates || pinyinPanelExpanded != self.pinyinPanelExpanded // hex-pinyin
+             || clipboardHistory != toolsFullAccess // hex-mod
++            || verificationCode != self.verificationCode // hex-mod v2
+         guard changed else { return }
+         currentSuggestions = suggestions
+         self.showsUndo = showsUndo
+@@ -313,6 +372,7 @@
+         showsFullAccessHint = fullAccessHint
+         self.notice = notice
+         toolsFullAccess = clipboardHistory // hex-mod
++        self.verificationCode = verificationCode // hex-mod v2
+         // hex-pinyin: the composing strip takes priority even if its candidate list is empty.
+         let wasComposing = pinyinCandidates != nil
+         pinyinCandidates = candidates
+@@ -326,7 +386,7 @@
+             pinyinPanelToggle.isHidden = !candidates.hasMoreItems // hex-pinyin
+             pinyinPanelToggle.update(expanded: pinyinPanelExpanded, palette: palette)
+             toolsSuppressed = true // hex-mod
+-            let inactive = [statusLabel, undoChip, pasteControl, nextKeyboardChip, fullAccessHintView, noticeView] + Array(toolButtons.values) // hex-mod
++            let inactive = [statusLabel, undoChip, pasteControl, nextKeyboardChip, fullAccessHintView, noticeView, codeChip, codeDismissButton, moreToolsButton] + Array(toolButtons.values) // hex-mod v2
+             for view in inactive.compactMap({ $0 }) {
+                 view.layer.removeAllAnimations()
+                 view.isHidden = true
+@@ -350,8 +410,8 @@
+         if let noticeView { show(noticeView, notice != nil && !fullAccessHint) }
+         let showsHint = fullAccessHint || notice != nil
+         show(undoChip, showsUndo && !showsHint)
+-        // hex-mod: 提示/通知占条时工具按钮让位。
+-        toolsSuppressed = showsHint
++        // hex-mod v2: 提示/通知或「撤销听写」占条时工具按钮让位（撤销按钮居中，不再与工具图标重叠）。
++        toolsSuppressed = showsHint || showsUndo
+         stripIdle = suggestions.isEmpty && statusText == nil && !showsHint && !showsUndo && !showsClipboard
+         refreshToolButtons()
+         let showsClipboard = showsClipboard
+@@ -369,7 +429,7 @@
+         // Words swap letter by letter (and leave the same way when a chip or status takes the
+         // strip); the strip being shown for the first time just draws them.
+         let animated = animates
+-        if showsHint || showsUndo || showsClipboard {
++        if showsHint || showsUndo || showsClipboard || verificationCode != nil {
+             show(statusLabel, false)
+             slotButtons.forEach { $0.configure(with: nil, palette: palette, animated: animated) }
+         } else if let statusText, suggestions.isEmpty {
+@@ -467,6 +527,13 @@
+         onEditTools?()
+     }
+ 
++    // hex-mod v2
++    @objc private func handleMoreTools() { onMoreTools?() }
++
++    @objc private func handleVerificationCode() { onVerificationCode?() }
++
++    @objc private func handleVerificationCodeDismiss() { onVerificationCodeDismiss?() }
++
+     /// 工具配置变化后刷新按钮显隐与布局（编辑面板回调）。
+     func refreshTools() {
+         refreshToolButtons()
+@@ -480,11 +547,28 @@
+         for (tool, button) in toolButtons {
+             show(button, visible.contains(tool) && !toolsSuppressed && !idleBlank)
+         }
++        // hex-mod v2: 有未固定工具时显示「更多」。
++        show(moreToolsButton,
++             ToolbarToolStore.shared.hasUnpinnedTools(hasFullAccess: toolsFullAccess)
++                 && !toolsSuppressed && !idleBlank)
++        // hex-mod v2: 验证码置顶（候选词让位；与粘贴芯片/提示/撤销互斥）。
++        let codeVisible = verificationCode != nil && !toolsSuppressed && !showsClipboard
++            && pinyinCandidates == nil
++        if codeVisible, let verificationCode {
++            var config = codeChip.configuration
++            config?.title = String(localized: "验证码 \(verificationCode)")
++            codeChip.configuration = config
++            codeChip.accessibilityLabel = String(localized: "填入验证码 \(verificationCode)")
++        }
++        show(codeChip, codeVisible)
++        show(codeDismissButton, codeVisible)
+     }
+ 
+     private var visibleToolCount: Int {
+         if stripIdle && !ToolbarToolStore.shared.idleShowsToolbar { return 0 }
+-        return ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess).count
++        let pinned = ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess).count
++        let more = ToolbarToolStore.shared.hasUnpinnedTools(hasFullAccess: toolsFullAccess) ? 1 : 0
++        return pinned + more
+     }
+ 
+     @objc private func handleNextKeyboard() {
+@@ -535,6 +619,17 @@
+             config?.baseForegroundColor = palette.stripText
+             button.configuration = config
+         }
++        // hex-mod v2
++        var moreConfig = moreToolsButton.configuration
++        moreConfig?.baseForegroundColor = palette.stripText
++        moreToolsButton.configuration = moreConfig
++        var codeConfig = codeChip.configuration
++        codeConfig?.baseForegroundColor = palette.stripText
++        codeConfig?.background.backgroundColor = palette.stripPillFill
++        codeChip.configuration = codeConfig
++        var dismissConfig = codeDismissButton.configuration
++        dismissConfig?.baseForegroundColor = palette.stripText
++        codeDismissButton.configuration = dismissConfig
+         var paste = pasteControl.configuration
+         paste?.baseForegroundColor = palette.stripText
+         pasteControl.configuration = paste
+@@ -610,12 +705,32 @@
+             button.inSystemPlatter = inSystemPlatter
+             button.frame = slots[idx]
+         }
+-        // hex-mod: 工具按钮占左端（每个 40pt），建议槽整体右移并等比收窄。
++        // hex-mod v2: 固定工具占左端（每个 40pt），「更多」紧随其后，
++        // 验证码芯片在剩余宽度居中；建议槽整体右移并等比收窄。
+         if pinyinCandidates == nil {
+             let visible = ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess)
+-            for (index, tool) in visible.enumerated() {
++            var placed = 0
++            for tool in visible {
+                 guard let button = toolButtons[tool], !button.isHidden else { continue }
+-                place(button, CGRect(x: 2 + CGFloat(index) * 40, y: chipY, width: 38, height: chipH))
++                place(button, CGRect(x: 2 + CGFloat(placed) * 40, y: chipY, width: 38, height: chipH))
++                placed += 1
++            }
++            if !moreToolsButton.isHidden {
++                place(moreToolsButton, CGRect(x: 2 + CGFloat(placed) * 40, y: chipY, width: 38, height: chipH))
++                placed += 1
++            }
++            if !codeChip.isHidden {
++                let toolsWidth = 2 + CGFloat(placed) * 40
++                let dismissW: CGFloat = 30
++                let available = max(0, bounds.width - toolsWidth - 12)
++                let codeW = min(
++                    codeChip.sizeThatFits(CGSize(width: available, height: chipH)).width,
++                    max(0, available - dismissW - 4)
++                )
++                let groupW = codeW + 4 + dismissW
++                let startX = toolsWidth + max(4, (available - groupW) / 2)
++                place(codeChip, CGRect(x: startX, y: chipY, width: codeW, height: chipH))
++                place(codeDismissButton, CGRect(x: startX + codeW + 4, y: chipY, width: dismissW, height: chipH))
+             }
+         }
+         updateDividers(animated: false)
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+--- a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+@@ -204,35 +204,37 @@
+         actionPressedFill: 0x186B41
+     )
+ 
+-    // hex-mod: 深棕（巧克力深棕 #2D1509 系）：暖棕按键，琥珀色回车键。
++    // hex-mod v2: 深棕——底色与原版深色一致（纯黑面板），只改变按键颜色：
++    // 按键为深棕 #2D1509 系，琥珀色回车键（对齐原版主题的层级关系）。
+     static let cocoa = KeyboardThemeColors(
+         isDark: true,
+-        background: 0x2D1509,
+-        keyFill: 0x472613,
+-        keyPressedFill: 0x5D3620,
+-        keyHeldFill: 0x653B24,
+-        functionHeldFill: 0x70432B,
+-        spaceHeldFill: 0x4E2B16,
+-        keyShadow: nil,
+-        popupFill: 0x3E2010,
+-        bubbleFill: 0x4A2817,
++        background: 0x000000,
++        keyFill: 0x2D1509,
++        keyPressedFill: 0x472613,
++        keyHeldFill: 0x53301B,
++        functionHeldFill: 0x5D3620,
++        spaceHeldFill: 0x3A1D0D,
++        keyShadow: nil,
++        popupFill: 0x2A1A10,
++        bubbleFill: 0x3E2010,
+         accentSelectFill: 0x6B4129,
+         actionFill: 0xB45309,
+         actionPressedFill: 0x92400E
+     )
+ 
+-    // hex-mod: 墨青（深青灰绿 #384A4A 系）：青灰按键，青色回车键。
++    // hex-mod v2: 墨青——底色不变，只改变按键颜色：按键为墨青 #384A4A 系，
++    // 青色回车键。
+     static let inkTeal = KeyboardThemeColors(
+         isDark: true,
+-        background: 0x384A4A,
+-        keyFill: 0x4A5E5E,
+-        keyPressedFill: 0x5A7070,
+-        keyHeldFill: 0x617878,
+-        functionHeldFill: 0x6B8585,
+-        spaceHeldFill: 0x506565,
+-        keyShadow: nil,
+-        popupFill: 0x425656,
+-        bubbleFill: 0x4E6464,
++        background: 0x000000,
++        keyFill: 0x384A4A,
++        keyPressedFill: 0x465C5C,
++        keyHeldFill: 0x506666,
++        functionHeldFill: 0x5A7070,
++        spaceHeldFill: 0x425656,
++        keyShadow: nil,
++        popupFill: 0x2E3B3B,
++        bubbleFill: 0x425656,
+         accentSelectFill: 0x67807F,
+         actionFill: 0x1F766E,
+         actionPressedFill: 0x185E57
+@@ -280,6 +282,16 @@
+     var keyboardSelected: KeyboardTheme? {
+         loadIfNeeded()
+         return selected
++    }
++
++    /// hex-mod v2: 工具栏主题按钮——循环切换到下一个主题并立即生效。
++    @discardableResult
++    func cycleNext() -> KeyboardTheme {
++        let all = KeyboardTheme.allCases
++        let index = all.firstIndex(of: effectiveTheme) ?? 0
++        let next = all[(index + 1) % all.count]
++        select(next)
++        return next
+     }
+ 
+     func select(_ theme: KeyboardTheme) {
+diff --git a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+--- a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
++++ b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+@@ -296,7 +296,8 @@
+             if let translation {
+                 // hex-mod: 双行候选——上行中文词，下行小字译文。
+                 var text = AttributedString(item.text)
+-                text.font = UIFont.systemFont(ofSize: 15)
++                // hex-mod v2: 双行候选中文略小并可缩放截断，避免长词溢出。
++                text.font = UIFont.systemFont(ofSize: 14)
+                 text.foregroundColor = ink
+                 var sub = AttributedString("\n" + translation)
+                 sub.font = PinyinCandidateScrollView.translationFont
+@@ -306,10 +307,14 @@
+                 configuration?.title = nil
+                 titleLabel?.numberOfLines = 2
+                 titleLabel?.textAlignment = .center
++                titleLabel?.lineBreakMode = .byTruncatingTail
++                titleLabel?.adjustsFontSizeToFitWidth = true
++                titleLabel?.minimumScaleFactor = 0.7
+             } else {
+                 configuration?.attributedTitle = nil
+                 configuration?.title = item.text
+                 titleLabel?.numberOfLines = 1
++                titleLabel?.adjustsFontSizeToFitWidth = false
+             }
+             configuration?.baseForegroundColor = ink
+             isEnabled = true
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -100,6 +100,7 @@
+         didSet {
+             guard hapticStrength != oldValue else { return }
+             keyTicks = UIImpactFeedbackGenerator(style: Self.keyTickStyle(hapticStrength))
++            cursorHaptics = UIImpactFeedbackGenerator(style: Self.keyTickStyle(hapticStrength))
+             if allowsHaptics() { keyTicks.prepare() }
+         }
+     }
+@@ -108,20 +109,26 @@
+     /// Apple's key haptic is a crisp tick, so every strength is a rigid impact (the sharpest
+     /// style) but Strong, a fuller medium one. Light, the default, is 0.5 of a rigid tap and
+     /// Medium 0.8; before both, a 0.65 light impact felt much weaker than Apple's to testers.
++    // hex-mod v2: 震动加强——强=heavy 满强度，中=medium 0.9，弱=rigid 0.6；
++    // 强度档位在键盘设置里选（关/弱/中/强），键盘侧存储。
+     static func keyTickStyle(_ strength: KeyHapticStrength) -> UIImpactFeedbackGenerator.FeedbackStyle {
+-        strength == .strong ? .medium : .rigid
++        switch strength {
++        case .light: return .rigid
++        case .medium: return .medium
++        case .strong: return .heavy
++        }
+     }
+ 
+     static func keyTickIntensity(_ strength: KeyHapticStrength) -> CGFloat {
+         switch strength {
+-        case .light: 0.5
+-        case .medium: 0.8
++        case .light: 0.6
++        case .medium: 0.9
+         case .strong: 1
+         }
+     }
+     private let selectionHaptics = UISelectionFeedbackGenerator()
+     // hex-mod: 光标逐格移动的中等强度震动（比选区 tick 明显）。
+-    private let cursorHaptics = UIImpactFeedbackGenerator(style: .medium)
++    private var cursorHaptics = UIImpactFeedbackGenerator(style: .medium)
+     let clipboard = KeyboardClipboardTracker()
+     /// What the strip's Paste chip offers now.
+     var stripOffer: KeyboardClipboardOffer?
+@@ -159,6 +166,8 @@
+     var clipboardHistoryPanel: ClipboardHistoryPanelView?
+     // hex-mod: 工具栏编辑/计算器/翻译面板。
+     var toolbarEditPanel: ToolbarEditPanelView?
++    // hex-mod v2: 「更多」展开面板（未固定工具）。
++    var toolExpandPanel: ToolExpandPanelView?
+     var calculatorPanel: CalculatorPanelView?
+     var translatePanel: TranslatePanelView?
+     // hex-mod: 九宫格（折叠自动切换）。面板常驻，宽度/锁定决定显隐。
+@@ -264,6 +273,10 @@
+             self.crossScreenAutoSend(text)
+         }
+         stripView.onEditTools = { [weak self] in self?.openToolbarEditPanel() }
++        // hex-mod v2: 更多展开面板与验证码置顶。
++        stripView.onMoreTools = { [weak self] in self?.toggleToolExpandPanel() }
++        stripView.onVerificationCode = { [weak self] in self?.insertVerificationCode() }
++        stripView.onVerificationCodeDismiss = { [weak self] in self?.dismissVerificationCode() }
+         stripView.onOpenHexFromHint = { [weak self] in // hex-pinyin
+             guard let self, !self.engine.consumeCustomKeyMarkBeforeAction() else { return } // hex-pinyin
+             self.openSetupFromHint() // hex-pinyin
+@@ -961,6 +974,7 @@
+         // hex-mod: 面板跟随布局。
+         clipboardHistoryPanel?.frame = clipboardHistoryPanelFrame
+         toolbarEditPanel?.frame = clipboardHistoryPanelFrame // hex-mod
++        toolExpandPanel?.frame = clipboardHistoryPanelFrame // hex-mod v2
+         calculatorPanel?.frame = clipboardHistoryPanelFrame // hex-mod
+         translatePanel?.frame = clipboardHistoryPanelFrame // hex-mod
+         updateFoldLayout() // hex-mod
+@@ -1164,10 +1178,36 @@
+             candidates: engine.pinyin.candidates,
+             pinyinPanelExpanded: engine.isPinyinPanelExpanded,
+             // hex-mod: 有完全访问才有剪贴板历史入口。
+-            clipboardHistory: model.hasFullAccess
++            clipboardHistory: model.hasFullAccess,
++            // hex-mod v2: 验证码置顶（与粘贴/撤销/状态互斥时才传）。
++            verificationCode: verificationCodeToShow(status: status, clipboardOffer: clipboardOffer)
+         )
+         syncPinyinCandidatePanel() // hex-pinyin
+         updateBilingualTranslations() // hex-mod
++    }
++
++    // hex-mod v2: 验证码置顶的显示条件——完全访问、无组字、无撤销/状态/粘贴芯片时。
++    private func verificationCodeToShow(status: String?, clipboardOffer: KeyboardClipboardOffer?) -> String? {
++        guard model.hasFullAccess, lastDictation == nil, status == nil, clipboardOffer == nil,
++              engine.pinyin.candidates == nil else { return nil }
++        return ClipboardHistoryStore.shared.currentVerificationCode()
++    }
++
++    private func insertVerificationCode() {
++        guard let code = ClipboardHistoryStore.shared.currentVerificationCode() else { return }
++        keyFeedback()
++        engine.commitKeyboardComposition()
++        engine.forgetTextAroundKeys()
++        engine.target.insertText(code)
++        engine.textDidChange()
++        ClipboardHistoryStore.shared.dismissVerificationCode()
++        refreshStrip()
++        crossScreenAutoSend(code)
++    }
++
++    private func dismissVerificationCode() {
++        ClipboardHistoryStore.shared.dismissVerificationCode()
++        refreshStrip()
+     }
+ 
+     // hex-mod: 双语候选——组字时翻译前 12 个候选词，译文显示在候选下行。
+@@ -1211,7 +1251,9 @@
+                 self.bilingualPackMissing = true
+                 self.refreshStrip()
+             case .unavailable:
+-                break
++                // hex-mod v2: 翻译服务不可用时也给出语言包提示，不再静默无译文。
++                self.bilingualPackMissing = true
++                self.refreshStrip()
+             }
+         }
+     }
+@@ -1307,8 +1349,34 @@
+             if translatePanel != nil { closeTranslatePanel() } else { openTranslatePanel() }
+         case .calculator:
+             if calculatorPanel != nil { closeCalculatorPanel() } else { openCalculatorPanel() }
++        case .theme:
++            // hex-mod v2: 工具栏主题按钮——循环切换并即时生效。
++            keyFeedback()
++            let theme = KeyboardThemeStore.shared.cycleNext()
++            keyboardTheme = theme
++            applyAppearance()
++            toolExpandPanel?.refresh()
++            showCrossDeviceStatus(String(localized: "主题：\(theme.name)"))
++        case .dualRow:
++            // hex-mod v2: 双行候选开关（仅开启时显示第二行译文）。
++            keyFeedback()
++            let enabled = !BilingualSettingsStore.shared.enabled
++            BilingualSettingsStore.shared.setEnabled(enabled)
++            if enabled { bilingualPackMissing = false }
++            toolExpandPanel?.refresh()
++            refreshStrip()
++            showCrossDeviceStatus(enabled ? String(localized: "双行候选已开启") : String(localized: "双行候选已关闭"))
++        case .voiceTranslate:
++            // hex-mod v2: 语音翻译开关（原版方式：说中文直接上屏译文）。
++            keyFeedback()
++            var settings = DictationTranslationSettings()
++            settings.isEnabled.toggle()
++            toolExpandPanel?.refresh()
++            showCrossDeviceStatus(settings.isEnabled ? String(localized: "语音翻译已开启") : String(localized: "语音翻译已关闭"))
+         case .sendToPC:
+             sendCurrentTextToPC()
++        case .settings:
++            openToolbarEditPanel()
+         case .hideKeyboard:
+             hostController?.dismissKeyboard()
+         }
+@@ -1365,12 +1433,38 @@
+         closeToolbarEditPanel()
+         closeCalculatorPanel()
+         closeTranslatePanel()
++        closeToolExpandPanel() // hex-mod v2
++    }
++
++    // hex-mod v2: 「更多」展开面板开关。
++    func toggleToolExpandPanel() {
++        if toolExpandPanel != nil { closeToolExpandPanel() } else { openToolExpandPanel() }
++    }
++
++    func openToolExpandPanel() {
++        guard !showsRecording, emojiPanel == nil else { return }
++        keyFeedback()
++        closeAllToolPanels()
++        let panel = ToolExpandPanelView(hasFullAccess: model.hasFullAccess)
++        panel.onToolAction = { [weak self] tool in self?.toolAction(tool) }
++        panel.onClose = { [weak self] in self?.closeToolExpandPanel() }
++        panel.frame = clipboardHistoryPanelFrame
++        addSubview(panel)
++        toolExpandPanel = panel
++        plane.isHidden = true
++    }
++
++    func closeToolExpandPanel() {
++        guard let panel = toolExpandPanel else { return }
++        panel.removeFromSuperview()
++        toolExpandPanel = nil
++        syncPlaneVisibility()
+     }
+ 
+     // hex-mod: 工具面板或九宫格任一在场时键区隐藏。
+     private func syncPlaneVisibility() {
+         let toolPanelOpen = clipboardHistoryPanel != nil || toolbarEditPanel != nil
+-            || calculatorPanel != nil || translatePanel != nil
++            || calculatorPanel != nil || translatePanel != nil || toolExpandPanel != nil // hex-mod v2
+         plane.isHidden = toolPanelOpen || t9Active
+         t9Panel?.isHidden = !t9Active || toolPanelOpen
+     }
+@@ -1521,16 +1615,19 @@
+         guard !showsRecording, emojiPanel == nil else { return }
+         keyFeedback()
+         closeAllToolPanels()
+-        let panel = ToolbarEditPanelView()
++        let panel = ToolbarEditPanelView(hasFullAccess: model.hasFullAccess) // hex-mod v2
+         panel.onChange = { [weak self] in // hex-mod
+             guard let self else { return }
+             self.stripView.refreshTools()
++            // hex-mod v2: 键盘侧设置（主题/合并/实验室/震动/双行）即时同步。
++            self.syncSettings()
+             self.updateFoldLayout()
+             let theme = KeyboardThemeStore.shared.effectiveTheme
+             if theme != self.keyboardTheme {
+                 self.keyboardTheme = theme
+                 self.applyAppearance()
+             }
++            self.refreshStrip()
+             self.setNeedsLayout()
+         }
+         panel.onClose = { [weak self] in self?.closeToolbarEditPanel() }
+@@ -1801,10 +1898,10 @@
+         }
+     }
+ 
+-    // hex-mod: 触控板光标每移动一格一次中等强度震动。
++    // hex-mod v2: 触控板光标每移动一格一次震动，强度跟随震动档位。
+     func cursorStepFeedback() {
+         if allowsHaptics() {
+-            cursorHaptics.impactOccurred(intensity: 1)
++            cursorHaptics.impactOccurred(intensity: Self.keyTickIntensity(hapticStrength))
+             cursorHaptics.prepare()
+         }
+     }
+diff --git a/ios/HEXShared/KeyboardBridge.swift b/ios/HEXShared/KeyboardBridge.swift
+--- a/ios/HEXShared/KeyboardBridge.swift
++++ b/ios/HEXShared/KeyboardBridge.swift
+@@ -528,6 +528,12 @@
+ 
+     /// Posted by the keyboard each time it reports Full Access (`recordFullAccess`).
+     nonisolated static let fullAccessDarwinNotification = "anomaly.hex.mobile.keyboard.fullAccess"
++    // hex-mod v2: 开/关分开的 Darwin 通知。企业签名下 App Group 报告进不了主 App，
++    // 主 App 靠这两个通知在自己的 UserDefaults 里记时间戳来确认完全访问。
++    nonisolated static let fullAccessOnDarwinNotification = "anomaly.hex.mobile.keyboard.fullAccess.on"
++    nonisolated static let fullAccessOffDarwinNotification = "anomaly.hex.mobile.keyboard.fullAccess.off"
++    nonisolated static let darwinFullAccessOnAtKey = "hexmod.fullAccessOnAt"
++    nonisolated static let darwinFullAccessOffAtKey = "hexmod.fullAccessOffAt"
+     /// The keyboard's Darwin notification, forwarded on the main thread once
+     /// `forwardFullAccessReports()` has run in the app.
+     nonisolated static let fullAccessReported = Notification.Name("KeyboardBridge.fullAccessReported")
+@@ -732,6 +738,14 @@
+             nil,
+             true
+         )
++        // hex-mod v2: 同时发开/关专用通知，主 App 据此记时间戳（不依赖 App Group）。
++        CFNotificationCenterPostNotification(
++            CFNotificationCenterGetDarwinNotifyCenter(),
++            CFNotificationName((report.isOn ? Self.fullAccessOnDarwinNotification : Self.fullAccessOffDarwinNotification) as CFString),
++            nil,
++            nil,
++            true
++        )
+     }
+ 
+     /// The last "on". A keyboard from before these reports left only `fullAccessSeenAt`:
+@@ -751,6 +765,17 @@
+ 
+     func fullAccess(activeSince: TimeInterval) -> KeyboardFullAccess {
+         KeyboardFullAccess.resolve(on: fullAccessOnReport, off: fullAccessOffReport, activeSince: activeSince)
++    }
++
++    /// hex-mod v2: Darwin 通知兜底的完全访问状态（主 App 自己的时间戳）。
++    /// App Group 报告为未确认时用它，避免企业签名下设置页永远「尚未确认」。
++    nonisolated static func darwinFullAccess(activeSince: TimeInterval) -> KeyboardFullAccess {
++        let onAt = UserDefaults.standard.double(forKey: darwinFullAccessOnAtKey)
++        let offAt = UserDefaults.standard.double(forKey: darwinFullAccessOffAtKey)
++        if offAt > onAt {
++            return offAt >= activeSince ? .off : .unconfirmed
++        }
++        return onAt > 0 ? .on : .unconfirmed
+     }
+ 
+     /// Forwards the keyboard's Darwin notification to `fullAccessReported`, once per process.
+@@ -771,6 +796,33 @@
+             nil,
+             .deliverImmediately
+         )
++        // hex-mod v2: 开/关通知各记一个时间戳到主 App 自己的 UserDefaults。
++        CFNotificationCenterAddObserver(
++            CFNotificationCenterGetDarwinNotifyCenter(),
++            nil,
++            { _, _, _, _, _ in
++                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: KeyboardBridge.darwinFullAccessOnAtKey)
++                DispatchQueue.main.async {
++                    NotificationCenter.default.post(name: KeyboardBridge.fullAccessReported, object: nil)
++                }
++            },
++            fullAccessOnDarwinNotification as CFString,
++            nil,
++            .deliverImmediately
++        )
++        CFNotificationCenterAddObserver(
++            CFNotificationCenterGetDarwinNotifyCenter(),
++            nil,
++            { _, _, _, _, _ in
++                UserDefaults.standard.set(Date().timeIntervalSince1970, forKey: KeyboardBridge.darwinFullAccessOffAtKey)
++                DispatchQueue.main.async {
++                    NotificationCenter.default.post(name: KeyboardBridge.fullAccessReported, object: nil)
++                }
++            },
++            fullAccessOffDarwinNotification as CFString,
++            nil,
++            .deliverImmediately
++        )
+     }()
+ 
+     /// Whether Hex has the microphone, as the app last read it. Only the app sets this. A
+diff --git a/ios/HEXShared/LiveDictation.swift b/ios/HEXShared/LiveDictation.swift
+--- a/ios/HEXShared/LiveDictation.swift
++++ b/ios/HEXShared/LiveDictation.swift
+@@ -51,7 +51,10 @@
+     @discardableResult
+     mutating func apply(_ text: String, isFinal: Bool) -> LiveTranscript {
+         if isFinal {
+-            finals.append(text)
++            // hex-mod v2: 识别器重复发出同一 final 段时忽略，避免整段重复。
++            let piece = text.trimmingCharacters(in: .whitespacesAndNewlines)
++            let last = finals.last?.trimmingCharacters(in: .whitespacesAndNewlines)
++            if !piece.isEmpty, piece != last { finals.append(text) }
+             transcript = LiveTranscript(settled: Self.joined(finals), tentative: "")
+         } else {
+             transcript.tentative = text.trimmingCharacters(in: .whitespacesAndNewlines)
+diff --git a/ios/HEXShared/LiveFieldTyping.swift b/ios/HEXShared/LiveFieldTyping.swift
+--- a/ios/HEXShared/LiveFieldTyping.swift
++++ b/ios/HEXShared/LiveFieldTyping.swift
+@@ -78,13 +78,58 @@
+ 
+     /// Removes what it typed, while the field still ends with it, and stops. True when the
+     /// field is as it was before the dictation (nothing typed, or all of it taken back).
++    /// hex-mod v2: a revision mismatch in `show` used to leave the live words in the field
++    /// (`stopped`), so the final dictation text was appended after them （你好你好。）。
++    /// Taking back now also removes the typed suffix when the cursor still sits at its end,
++    /// even after `stopped`, and `removeOverlap` clears a duplicated head as a fallback.
+     @discardableResult
+     func takeBack() -> Bool {
+         defer { stopped = true }
+         guard !typed.isEmpty else { return true }
+-        guard !stopped, fieldEndsWithTyped(removing: typed.count) else { return false }
++        if fieldEndsWithTyped(removing: typed.count) {
++            for _ in typed { target.deleteBackward() }
++            typed = ""
++            return true
++        }
++        return removeTypedSuffix()
++    }
++
++    /// Removes the typed text when the cursor is still at its end (the reported context
++    /// ends with it, or is its tail when the host reports only the end of a long field).
++    @discardableResult
++    func removeTypedSuffix() -> Bool {
++        guard !typed.isEmpty, (target.selectedText ?? "").isEmpty,
++              let reported = target.documentContextBeforeInput else { return false }
++        let before = SmartPunctuation.plain(reported)
++        let mine = SmartPunctuation.plain(typed)
++        let atEnd = before.hasSuffix(mine)
++            || (mine.hasSuffix(before) && before.count >= min(4, mine.count))
++        guard atEnd else { return false }
+         for _ in typed { target.deleteBackward() }
+         typed = ""
++        return true
++    }
++
++    /// Fallback de-duplication: the final text is about to go in and its head repeats the
++    /// tail of the live words still in the field — remove that repeated tail first.
++    @discardableResult
++    func removeOverlap(withFinalText finalText: String) -> Bool {
++        guard !typed.isEmpty, (target.selectedText ?? "").isEmpty,
++              let reported = target.documentContextBeforeInput else { return false }
++        let before = SmartPunctuation.plain(reported)
++        let mine = SmartPunctuation.plain(typed)
++        let final = SmartPunctuation.plain(finalText)
++        var overlap = 0
++        let maxOverlap = min(mine.count, final.count)
++        if maxOverlap > 0 {
++            for k in stride(from: maxOverlap, through: 1, by: -1) {
++                if mine.hasSuffix(String(final.prefix(k))) { overlap = k; break }
++            }
++        }
++        guard overlap >= 2 || overlap == mine.count, overlap > 0 else { return false }
++        guard before.hasSuffix(String(mine.suffix(overlap))) else { return false }
++        for _ in 0..<overlap { target.deleteBackward() }
++        typed = String(typed.dropLast(overlap))
+         return true
+     }
+ 
