@@ -1,1 +1,30 @@
-ewogICJuYW1lIjogIkhleFBpbnlpbiBMaXRlIE1vZCAoTXVzZSkiLAogICJpZGVudGlmaWVyIjogImlvLmdpdGh1Yi5oZXhwaW55aW4ubGl0ZS5tb2Quc291cmNlIiwKICAic3VidGl0bGUiOiAiSGV4IOaLvOmfsyBMaXRlIOaUueeJiO+8muS4gOmUruabtOaWsOa6kCIsCiAgImRlc2NyaXB0aW9uIjogIkhleFBpbnlpbiBMaXRlIOaUueeJiCBJUEEg5pu05paw5rqQ77yM5ZCr5Lit5paH5ou86Z+z44CB5Ymq5YiH5p2/5Y6G5Y+y44CB56a757q/57+76K+R44CB6K6h566X5Zmo44CB6Leo5bGP5Lyg6L6T44CCIiwKICAiaWNvblVSTCI6ICJodHRwczovL3Jhdy5naXRodWJ1c2VyY29udGVudC5jb20vY3VpNzg3OC9DdWlBbmNlL2hleHBpbnlpbi1saXRlLW1vZC9oZXgtc291cmNlLWljb24ucG5nIiwKICAid2Vic2l0ZSI6ICJodHRwczovL2dpdGh1Yi5jb20vY3VpNzg3OC9DdWlBbmNlIiwKICAiYXBwcyI6IFsKICAgIHsKICAgICAgIm5hbWUiOiAiSGV4UGlueWluIExpdGUgTW9kIiwKICAgICAgImJ1bmRsZUlkZW50aWZpZXIiOiAiaW8uZ2l0aHViLmhleHBpbnlpbi5hcHAubGl0ZSIsCiAgICAgICJkZXZlbG9wZXJOYW1lIjogIk11c2UiLAogICAgICAic3VidGl0bGUiOiAi5Lit5paH5ou86Z+zICsg5ZCs5YaZICsg5Ymq5YiH5p2/ICsg57+76K+RIiwKICAgICAgImxvY2FsaXplZERlc2NyaXB0aW9uIjogIkhleFBpbnlpbiBMaXRlIOaUueeJiO+8muS4reaWh+aLvOmfs+m7mOiupOW8gO+8iOmbvuWHh+ivjeW6k++8ieOAgeS4reaWh+WQrOWGmeOAgeWJquWIh+adv+WOhuWPsuOAgeemu+e6v+e/u+ivkeOAgeiuoeeul+WZqOOAgeWPjOivreWAmemAieOAgei3qOWxj+S8oOi+k+OAgUR1byDmipjlj6DliIfmjaLjgIHmt7Hmo5Uv5aKo6Z2S5Li76aKY44CC5pyq562+5ZCNIElQQe+8jOmcgOeUqOWFqOiDveetvuS8geS4muivgeS5puetvuWQjeWuieijheOAgiIsCiAgICAgICJpY29uVVJMIjogImh0dHBzOi8vcmF3LmdpdGh1YnVzZXJjb250ZW50LmNvbS9jdWk3ODc4L0N1aUFuY2UvaGV4cGlueWluLWxpdGUtbW9kL2hleC1zb3VyY2UtaWNvbi5wbmciLAogICAgICAidGludENvbG9yIjogIjJEMTUwOSIsCiAgICAgICJjYXRlZ29yeSI6ICJ1dGlsaXRpZXMiLAogICAgICAidmVyc2lvbnMiOiBbCiAgICAgICAgewogICAgICAgICAgInZlcnNpb24iOiAiOS4wLjAtbW9kMSIsCiAgICAgICAgICAiZGF0ZSI6ICIyMDI2LTEyLTE4VDA3OjQ2OjM5KzA4OjAwIiwKICAgICAgICAgICJsb2NhbGl6ZWREZXNjcmlwdGlvbiI6ICLpppbniYjvvJrooaXkuIEgMDEtMTnvvIjmi7zpn7Ppu5jorqTlvIDjgIHliarliIfmnb/jgIHnv7vor5HjgIHorqHnrpflmajjgIHot6jlsY/kvKDovpPjgIFEdW8g5oqY5Y+g44CB5Y+M5Li76aKY77yJ44CCIiwKICAgICAgICAgICJkb3dubG9hZFVSTCI6ICJodHRwczovL2dpdGh1Yi5jb20vY3VpNzg3OC9DdWlBbmNlL3JlbGVhc2VzL2Rvd25sb2FkL2hleHBpbnlpbi1saXRlLW1vZC0xL0hleFBpbnlpbi1MaXRlLW1vZC5pcGEiLAogICAgICAgICAgInNpemUiOiAxMTc1MzE0MTgKICAgICAgICB9CiAgICAgIF0KICAgIH0KICBdLAogICJuZXdzIjogW10KfQo=
+{
+  "name": "HexPinyin Lite Mod (Muse)",
+  "identifier": "io.github.hexpinyin.lite.mod.source",
+  "subtitle": "Hex 拼音 Lite 改版：一键更新源",
+  "description": "HexPinyin Lite 改版 IPA 更新源，含中文拼音、剪切板历史、离线翻译、计算器、跨屏传输。",
+  "iconURL": "https://raw.githubusercontent.com/cui7878/CuiAnce/hexpinyin-lite-mod/hex-source-icon.png",
+  "website": "https://github.com/cui7878/CuiAnce",
+  "apps": [
+    {
+      "name": "HexPinyin Lite Mod",
+      "bundleIdentifier": "io.github.hexpinyin.app.lite",
+      "developerName": "Muse",
+      "subtitle": "中文拼音 + 听写 + 剪切板 + 翻译",
+      "localizedDescription": "HexPinyin Lite 改版：中文拼音默认开（雾凇词库）、中文听写、剪切板历史、离线翻译、计算器、双语候选、跨屏传输、Duo 折叠切换、深棕/墨青主题。未签名 IPA，需用全能签企业证书签名安装。",
+      "iconURL": "https://raw.githubusercontent.com/cui7878/CuiAnce/hexpinyin-lite-mod/hex-source-icon.png",
+      "tintColor": "2D1509",
+      "category": "utilities",
+      "versions": [
+        {
+          "version": "9.0.0-mod1",
+          "date": "2026-12-18T07:46:39+08:00",
+          "localizedDescription": "首版：补丁 01-19（拼音默认开、剪切板、翻译、计算器、跨屏传输、Duo 折叠、双主题）。",
+          "downloadURL": "https://github.com/cui7878/CuiAnce/releases/download/hexpinyin-lite-mod-1/HexPinyin-Lite-mod.ipa",
+          "size": 117531418
+        }
+      ]
+    }
+  ],
+  "news": []
+}
