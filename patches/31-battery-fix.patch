@@ -1,0 +1,16 @@
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -494,10 +494,10 @@
+ 
+         // 更多语言滑行
+         settings.swipeMoreLanguages = true
+-        let swipeMoreOn = FullKeyboardSettings().swipesIn(.french)
++        let swipeMoreOn = FullKeyboardSettings().swipeMoreLanguages && FullKeyboardSettings().swipesIn(.french)
+         settings.swipeMoreLanguages = false
+-        let swipeMoreOff = !FullKeyboardSettings().swipesIn(.french)
+-        recordExperiment("swipeMore", on: FullKeyboardSettings().swipeMoreLanguages == false, off: swipeMoreOff, behavior: swipeMoreOn && swipeMoreOff)
++        let swipeMoreOff = !FullKeyboardSettings().swipeMoreLanguages && !FullKeyboardSettings().swipesIn(.french)
++        recordExperiment("swipeMore", on: swipeMoreOn, off: swipeMoreOff, behavior: swipeMoreOn && swipeMoreOff)
+ 
+         // 德语空间纠错
+         settings.germanSpatialAutocorrect = true
