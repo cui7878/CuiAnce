@@ -185,6 +185,13 @@ final class ToolbarToolStore {
 
 // hex-mod v2: 键盘设置面板（原工具栏编辑面板升级）。列表勾选固定工具、
 // 拖动排序；主题/翻译/布局/震动/实验室/跨屏/状态全部键盘侧即时生效。
+extension NSLayoutConstraint {
+    func withPriority(_ value: Float) -> NSLayoutConstraint {
+        priority = UILayoutPriority(value)
+        return self
+    }
+}
+
 @MainActor
 final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
     var onChange: (() -> Void)?
@@ -227,18 +234,18 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     private func setup() {
         titleLabel.text = String(localized: "键盘设置")
-        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(titleLabel)
 
         doneButton.setTitle(String(localized: "完成"), for: .normal)
-        doneButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        doneButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
         doneButton.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
         doneButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(doneButton)
 
         hintLabel.text = String(localized: "所有设置保存在键盘内，改动即时生效。")
-        hintLabel.font = .systemFont(ofSize: 12)
+        hintLabel.font = .systemFont(ofSize: 13)
         hintLabel.numberOfLines = 0
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(hintLabel)
@@ -263,8 +270,12 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
             hintLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
             hintLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             table.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 6),
-            table.leadingAnchor.constraint(equalTo: leadingAnchor),
-            table.trailingAnchor.constraint(equalTo: trailingAnchor),
+            // hex-mod v3: 展开宽屏时内容区放宽并居中（上限 680），不再窄列贴边。
+            table.centerXAnchor.constraint(equalTo: centerXAnchor),
+            table.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor),
+            table.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            table.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
+            table.widthAnchor.constraint(equalTo: widthAnchor, multiplier: 1).withPriority(750),
             table.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
         applyStyle()
@@ -331,7 +342,12 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         return view
     }
 
-    func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat { 30 }
+    func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat { 32 }
+
+    // hex-mod v3: 行高下限与原版设置列表一致，避免挤压。
+    func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
+        max(52, UITableView.automaticDimension)
+    }
 
     func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
         guard section == 0 else { return nil }
@@ -370,9 +386,9 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         content.secondaryText = secondary
         if let symbol { content.image = UIImage(systemName: symbol) }
         content.textProperties.color = style.text
-        content.textProperties.font = .systemFont(ofSize: 15)
+        content.textProperties.font = .systemFont(ofSize: 16)
         content.secondaryTextProperties.color = style.secondaryText
-        content.secondaryTextProperties.font = .systemFont(ofSize: 12)
+        content.secondaryTextProperties.font = .systemFont(ofSize: 13)
         content.imageProperties.tintColor = style.accent
         return content
     }
@@ -995,7 +1011,7 @@ final class ToolExpandPanelView: UIView {
             attributes.foregroundColor = secondary
             return attributes
         }
-        config.baseForegroundColor = style.text
+        config.baseForegroundColor = style.keyText
         config.background.backgroundColor = style.key
         config.background.cornerRadius = 12
         config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 4, bottom: 8, trailing: 4)
