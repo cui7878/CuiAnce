@@ -1,0 +1,2 @@
+sim-verify retry trigger 2026-12-18 20:45 CST
+previous run 50294693918 failed: macOS runner not acquired (capacity), not a code/script error.
