@@ -22,40 +22,17 @@ extension Notification.Name {
 }
 
 struct RootView: View {
-    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var tab = 0
-    private var listSelection: Binding<Int?> {
-        Binding(get: { tab }, set: { tab = $0 ?? 0 })
-    }
 
     var body: some View {
-        if sizeClass == .regular {
-            // iPhone Duo unfolded / iPad: two-column layout, no narrow center column.
-            NavigationSplitView {
-                List(selection: listSelection) {
-                    Label("解析", systemImage: "link").tag(0)
-                    Label("下载", systemImage: "arrow.down.circle").tag(1)
-                    Label("我的", systemImage: "person.crop.circle").tag(2)
-                }
-                .navigationTitle("LinkParse")
-            } detail: {
-                content(for: tab)
-            }
-        } else {
-            // Folded: bottom tab bar.
-            TabView(selection: $tab) {
-                ParseView().tabItem { Label("解析", systemImage: "link") }.tag(0)
-                DownloadsView().tabItem { Label("下载", systemImage: "arrow.down.circle") }.tag(1)
-                SettingsView().tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(2)
-            }
+        // Bottom TabBar in both forms (full width). Folded: compact layout as before.
+        // Duo inner screen (regular×regular, requires Xcode 27.1 SDK build): each page
+        // constrains its content to LayoutMetrics.contentMaxWidth (700pt) centered.
+        TabView(selection: $tab) {
+            ParseView().tabItem { Label("解析", systemImage: "link") }.tag(0)
+            DownloadsView().tabItem { Label("下载", systemImage: "arrow.down.circle") }.tag(1)
+            SettingsView().tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(2)
         }
-    }
-
-    @ViewBuilder private func content(for tab: Int) -> some View {
-        switch tab {
-        case 1: DownloadsView()
-        case 2: SettingsView()
-        default: ParseView()
-        }
+        .geometryProbe()
     }
 }

@@ -25,7 +25,7 @@ struct ParseView: View {
                     if let result { resultCard(result) }
                 }
                 .padding(16)
-                .frame(maxWidth: sizeClass == .regular ? 900 : .infinity, alignment: .leading)
+                .frame(maxWidth: LayoutMetrics.contentMaxWidth(for: sizeClass), alignment: .leading)
                 .frame(maxWidth: .infinity)
             }
             .navigationTitle("解析")
@@ -66,7 +66,11 @@ struct ParseView: View {
     }
 
     private var platformRow: some View {
-        LazyVGrid(columns: [GridItem(.adaptive(minimum: 64))], spacing: 8) {
+        // Inner screen (regular): fixed 6 columns. Folded (compact): adaptive as before.
+        let columns: [GridItem] = sizeClass == .regular
+            ? Array(repeating: GridItem(.flexible(), spacing: 8), count: LayoutMetrics.platformColumns(for: sizeClass))
+            : [GridItem(.adaptive(minimum: 64), spacing: 8)]
+        return LazyVGrid(columns: columns, spacing: 8) {
             ForEach(platforms, id: \.self) { name in
                 Text(name).font(.caption).padding(.vertical, 6)
                     .frame(maxWidth: .infinity)

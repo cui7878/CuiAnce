@@ -62,6 +62,7 @@ final class LocalDownloads: NSObject, ObservableObject, URLSessionDownloadDelega
 struct DownloadsView: View {
     @EnvironmentObject private var api: APIClient
     @EnvironmentObject private var downloads: LocalDownloads
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var serverTasks: [DownloadTask] = []
     @State private var errorText: String?
 
@@ -100,6 +101,8 @@ struct DownloadsView: View {
                 }
                 if let errorText { Text(errorText).foregroundStyle(.red).font(.footnote) }
             }
+            .frame(maxWidth: LayoutMetrics.contentMaxWidth(for: sizeClass))
+            .frame(maxWidth: .infinity)
             .navigationTitle("下载")
             .refreshable { await load() }
             .task { await load() }
@@ -123,7 +126,13 @@ struct DownloadsView: View {
 
 struct SettingsView: View {
     @EnvironmentObject private var api: APIClient
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var healthText = "未检测"
+
+    private var versionText: String {
+        let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "?"
+        return "LinkParse \(v) · 解析服务自托管于哨兵服务器"
+    }
 
     var body: some View {
         NavigationStack {
@@ -146,9 +155,11 @@ struct SettingsView: View {
                         .font(.caption).foregroundStyle(.secondary)
                 }
                 Section("关于") {
-                    Text("LinkParse 1.0.0 · 解析服务自托管于哨兵服务器").font(.caption).foregroundStyle(.secondary)
+                    Text(versionText).font(.caption).foregroundStyle(.secondary)
                 }
             }
+            .frame(maxWidth: LayoutMetrics.contentMaxWidth(for: sizeClass))
+            .frame(maxWidth: .infinity)
             .navigationTitle("我的")
         }
     }

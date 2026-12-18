@@ -1,4 +1,4 @@
-# LinkParse iOS app — XcodeGen spec. Build: .github/workflows/build-linkparse.yml (macos-15, unsigned IPA for QuanNengQian signing).
+# LinkParse iOS app — XcodeGen spec. Build: .github/workflows/build-linkparse.yml (xcode-27 runner, Xcode 27.1 pinned, unsigned IPA for QuanNengQian signing). Xcode 27.1 SDK is REQUIRED for iPhone Duo inner-screen full-bleed (lower SDK tiers letterbox).
 name: LinkParse
 options:
   bundleIdPrefix: com.xolny
@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.9"
-    MARKETING_VERSION: "1.0.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.0.2"
+    CURRENT_PROJECT_VERSION: "3"
     TARGETED_DEVICE_FAMILY: "1,2"
 targets:
   LinkParse:
