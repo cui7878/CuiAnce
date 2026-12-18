@@ -1,0 +1,114 @@
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -246,7 +246,16 @@
+                 keyboard.toolbarEditPanel?.scrollToFraction(CGFloat(fraction))
+             }
+         case "mod-calculator":
++            // hex-mod v4 patch28: 打开计算器并点 1 0 - 2（结果应为 8）。
+             keyboard.openCalculatorPanel()
++            keyboard.layoutIfNeeded()
++            for key in ["1", "0", "-", "2"] { keyboard.calculatorPanel?.modTap(key) }
++            keyboard.layoutIfNeeded()
++        // hex-mod v4 patch28: 输入内计算——10-2 候选 10-2=8，点选上屏 8。
++        case "mod-calc-candidate":
++            keyboard.modSnapshotTypeCalcExpression("10-2")
++            calcCandidateBeforeAccept = keyboard.modCalcCandidateText ?? ""
++            keyboard.modSnapshotAcceptCalc()
+         case "mod-translate":
+             keyboard.openTranslatePanel()
+         // hex-mod v4: 候选矩阵——删除重输后候选仍可见。
+@@ -481,6 +490,20 @@
+             metadata["dualRowVisibleCount"] = bar.dualRowVisibleCount
+             metadata["visibleCandidateCount"] = bar.visibleCandidateCount
+         }
++        // hex-mod v4 patch28: 计算器几何——内容宽/行高/行数/无裁剪/算式结果。
++        if let calc = keyboard.calculatorPanel {
++            metadata["calcContentWidth"] = Double(calc.modContentWidth)
++            metadata["calcRowHeight"] = Double(calc.modRowHeight)
++            metadata["calcRowCount"] = calc.modRowCount
++            metadata["calcAllKeysInBounds"] = calc.modAllKeysInBounds
++            metadata["calcDisplayHeight"] = Double(calc.modDisplayHeight)
++            metadata["calcExpression"] = calc.modExpression
++            metadata["calcResultText"] = calc.modResultText
++            metadata["calcPanelHeight"] = Double(calc.bounds.height)
++            metadata["calcPanelWidth"] = Double(calc.bounds.width)
++        }
++        metadata["calcCandidate"] = calcCandidateBeforeAccept
++        metadata["calcCandidateNow"] = keyboard.modCalcCandidateText ?? ""
+         // hex-mod v4 patch26: 语音两态几何——录音面板/波形条/✕/✓/预览/地球键。
+         metadata["showsRecording"] = keyboard.showsRecording
+         metadata["planeAlpha"] = Double(keyboard.plane.alpha)
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -975,7 +975,7 @@
+         clipboardHistoryPanel?.frame = clipboardHistoryPanelFrame
+         toolbarEditPanel?.frame = clipboardHistoryPanelFrame // hex-mod
+         toolExpandPanel?.frame = clipboardHistoryPanelFrame // hex-mod v2
+-        calculatorPanel?.frame = clipboardHistoryPanelFrame // hex-mod
++        calculatorPanel?.frame = bounds // hex-mod v4 patch28: 计算器占满键盘高度，6 行按键才排得下
+         translatePanel?.frame = clipboardHistoryPanelFrame // hex-mod
+         updateFoldLayout() // hex-mod
+         t9Panel?.frame = clipboardHistoryPanelFrame // hex-mod
+@@ -1664,7 +1664,7 @@
+             self.insertFromPanel(result)
+         }
+         panel.onClose = { [weak self] in self?.closeCalculatorPanel() }
+-        panel.frame = clipboardHistoryPanelFrame
++        panel.frame = bounds // hex-mod v4 patch28
+         addSubview(panel)
+         calculatorPanel = panel
+         plane.isHidden = true
+@@ -1717,21 +1717,35 @@
+         syncPlaneVisibility() // hex-mod
+     }
+ 
+-    /// 算式候选点选：删掉输入框里的算式，插入「算式=结果」。
++    /// 算式候选点选：删掉输入框里的算式，只上屏结果（候选显示「算式=结果」）。
+     func acceptCalcSuggestion(_ suggestion: KeyboardSuggestion) -> Bool {
+         guard let calcSuggestion, suggestion == calcSuggestion, let expr = calcExpression,
+               let before = engine.target.documentContextBeforeInput,
+-              CalculatorEngine.trailingExpression(in: before)?.expression == expr
++              let calc = CalculatorEngine.trailingExpression(in: before), calc.expression == expr
+         else { return false }
+         keyFeedback()
+         engine.commitKeyboardComposition()
+         engine.forgetTextAroundKeys()
+         for _ in 0..<expr.utf16.count { engine.target.deleteBackward() }
+-        engine.target.insertText(suggestion.replacement)
++        // hex-mod v4 patch28: 点选只上屏结果（如 10-2 → 8），不保留算式。
++        engine.target.insertText(calc.result)
+         engine.textDidChange()
+         refreshStrip()
+-        crossScreenAutoSend(suggestion.replacement) // hex-mod
++        crossScreenAutoSend(calc.result) // hex-mod
+         return true
++    }
++
++    // hex-mod v4 patch28: 模拟器验证——输入算式、读候选、点选上屏。
++    var modCalcCandidateText: String? { calcSuggestion?.displayText }
++    func modSnapshotTypeCalcExpression(_ text: String) {
++        engine.target.insertText(text)
++        engine.textDidChange()
++        refreshStrip()
++    }
++    func modSnapshotAcceptCalc() {
++        if let calcSuggestion { _ = acceptCalcSuggestion(calcSuggestion) }
++    }
++
+     }
+ 
+     private var clipboardHistoryPanelFrame: CGRect {
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -342,6 +342,11 @@
+     shot kb-return-default.png 3 ${S}mod-return-send --pinyin-inner-layout
+     shot kb-return-commit.png 3 ${S}mod-return-commit --pinyin-inner-layout --mod-return-key send
+     shot kb-return-off.png 3 ${S}mod-return-send --pinyin-inner-layout --mod-return-key send --mod-return-send off
++    # hex-mod v4 patch28: 计算器内屏/折叠 + 输入内计算候选。
++    shot kb-calc-inner.png 3 ${S}mod-calculator --pinyin-inner-layout
++    shot kb-calc-fold.png 1 ${S}mod-calculator
++    shot kb-calc-candidate.png 3 ${S}mod-calc-candidate --pinyin-inner-layout
++    shot kb-calc-candidate-fold.png 1 ${S}mod-calc-candidate
+ 
+     # Gate 6: CPU sampling (host-side process cputime)
+     cpu_sample() {

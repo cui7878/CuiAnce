@@ -132,14 +132,20 @@ nonisolated enum CalculatorEngine {
 }
 
 // hex-mod: 计算器面板。按键输入算式，实时显示结果；「上屏」插入结果到输入框。
+// hex-mod v4 patch28: 确定性帧布局——内容居中限宽 560pt，显示区紧凑一行
+// 大字 + 一行结果，6 行按键按面板实际高度均分（不再用约束堆叠，内屏/
+// 折叠都不会溢出裁剪）；面板占满键盘高度（含工具条区）。
 @MainActor
 final class CalculatorPanelView: UIView {
     var onInsert: ((String) -> Void)?
     var onClose: (() -> Void)?
 
     private let style = PanelStyle.current()
+    private let titleLabel = UILabel()
+    private let doneButton = UIButton(type: .system)
     private let expressionLabel = UILabel()
     private let resultLabel = UILabel()
+    private var keyRows: [[UIButton]] = []
     private var expression = ""
     private var justEvaluated = false
 
@@ -149,128 +155,127 @@ final class CalculatorPanelView: UIView {
         ["4", "5", "6", "-"],
         ["1", "2", "3", "+"],
         ["⌫", "0", ".", "%"],
+        ["=", "上屏结果"],
     ]
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = style.background // hex-mod v2: 跟随主题
+        backgroundColor = style.background
+        clipsToBounds = true
 
-        let title = UILabel()
-        title.text = String(localized: "计算器")
-        title.font = .systemFont(ofSize: 15, weight: .semibold)
-        title.textColor = style.text
+        titleLabel.text = String(localized: "计算器")
+        titleLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        titleLabel.textColor = style.text
+        addSubview(titleLabel)
 
-        let done = UIButton(type: .system)
-        done.setTitle(String(localized: "完成"), for: .normal)
-        done.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
-        done.tintColor = style.accent
-        done.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
+        doneButton.setTitle(String(localized: "完成"), for: .normal)
+        doneButton.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
+        doneButton.tintColor = style.accent
+        doneButton.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
+        addSubview(doneButton)
 
-        let header = UIStackView(arrangedSubviews: [title, UIView(), done])
-        header.axis = .horizontal
-        header.alignment = .center
-        header.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(header)
-
-        expressionLabel.font = .systemFont(ofSize: 22)
+        expressionLabel.font = .systemFont(ofSize: 21)
         expressionLabel.textColor = style.text
         expressionLabel.textAlignment = .right
         expressionLabel.adjustsFontSizeToFitWidth = true
         expressionLabel.minimumScaleFactor = 0.5
-        expressionLabel.translatesAutoresizingMaskIntoConstraints = false
+        expressionLabel.numberOfLines = 1
         addSubview(expressionLabel)
 
-        resultLabel.font = .systemFont(ofSize: 16)
+        resultLabel.font = .systemFont(ofSize: 14)
         resultLabel.textColor = style.secondaryText
         resultLabel.textAlignment = .right
-        resultLabel.translatesAutoresizingMaskIntoConstraints = false
+        resultLabel.numberOfLines = 1
         addSubview(resultLabel)
 
-        let grid = UIStackView()
-        grid.axis = .vertical
-        grid.spacing = 8
-        grid.distribution = .fillEqually
-        grid.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(grid)
-
         for row in Self.rows {
-            let rowStack = UIStackView()
-            rowStack.axis = .horizontal
-            rowStack.spacing = 8
-            rowStack.distribution = .fillEqually
+            var buttons: [UIButton] = []
             for key in row {
-                rowStack.addArrangedSubview(makeKey(key))
+                let button = makeKey(key)
+                addSubview(button)
+                buttons.append(button)
             }
-            grid.addArrangedSubview(rowStack)
+            keyRows.append(buttons)
         }
-
-        let bottom = UIStackView()
-        bottom.axis = .horizontal
-        bottom.spacing = 8
-        bottom.distribution = .fillEqually
-        bottom.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(bottom)
-        let equals = makeKey("=")
-        equals.backgroundColor = style.key
-        equals.setTitleColor(style.accent, for: .normal)
-        bottom.addArrangedSubview(equals)
-        let insert = UIButton(type: .system)
-        insert.setTitle(String(localized: "上屏结果"), for: .normal)
-        insert.titleLabel?.font = .systemFont(ofSize: 17, weight: .semibold)
-        insert.backgroundColor = style.accent
-        insert.setTitleColor(.white, for: .normal)
-        insert.layer.cornerRadius = 10
-        insert.addTarget(self, action: #selector(insertTapped), for: .touchUpInside)
-        bottom.addArrangedSubview(insert)
-
-        NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: topAnchor, constant: 8),
-            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            header.heightAnchor.constraint(equalToConstant: 32),
-            expressionLabel.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 4),
-            expressionLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            expressionLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            expressionLabel.heightAnchor.constraint(equalToConstant: 30),
-            resultLabel.topAnchor.constraint(equalTo: expressionLabel.bottomAnchor, constant: 2),
-            resultLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            resultLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            resultLabel.heightAnchor.constraint(equalToConstant: 22),
-            grid.topAnchor.constraint(equalTo: resultLabel.bottomAnchor, constant: 8),
-            // hex-mod v3: 宽屏时网格居中限宽，按键尺寸保持原版比例。
-            grid.centerXAnchor.constraint(equalTo: centerXAnchor),
-            grid.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12),
-            grid.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
-            grid.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
-            grid.widthAnchor.constraint(equalTo: widthAnchor, constant: -24).withPriority(750),
-            // hex-mod v2: 网格底边锚到底部按钮行，行高均分填满，不再塌陷重叠。
-            grid.bottomAnchor.constraint(equalTo: bottom.topAnchor, constant: -8),
-            bottom.centerXAnchor.constraint(equalTo: centerXAnchor),
-            bottom.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12),
-            bottom.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
-            bottom.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
-            bottom.widthAnchor.constraint(equalTo: widthAnchor, constant: -24).withPriority(750),
-            bottom.heightAnchor.constraint(equalToConstant: 44),
-            bottom.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
-        ])
         refresh()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError() }
 
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let contentWidth = min(bounds.width - 24, 560)
+        let x0 = (bounds.width - contentWidth) / 2
+        let top: CGFloat = 6
+        let headerHeight: CGFloat = 26
+        let displayHeight: CGFloat = 28
+        let resultHeight: CGFloat = 18
+        let bottomInset: CGFloat = 8
+        let gap: CGFloat = 6
+
+        titleLabel.frame = CGRect(x: x0 + 4, y: top, width: 120, height: headerHeight)
+        doneButton.frame = CGRect(x: x0 + contentWidth - 64, y: top, width: 60, height: headerHeight)
+        var y = top + headerHeight + 2
+        expressionLabel.frame = CGRect(x: x0 + 4, y: y, width: contentWidth - 8, height: displayHeight)
+        y += displayHeight + 1
+        resultLabel.frame = CGRect(x: x0 + 4, y: y, width: contentWidth - 8, height: resultHeight)
+        y += resultHeight + 6
+
+        let rowsArea = bounds.height - y - bottomInset
+        let rowCount = CGFloat(keyRows.count)
+        let rowHeight = max(20, (rowsArea - gap * (rowCount - 1)) / rowCount)
+        let fontSize = min(20, max(13, rowHeight * 0.5))
+        for (r, row) in keyRows.enumerated() {
+            let rowY = y + CGFloat(r) * (rowHeight + gap)
+            let cols = CGFloat(row.count)
+            let keyWidth = (contentWidth - gap * (cols - 1)) / cols
+            for (c, button) in row.enumerated() {
+                button.frame = CGRect(
+                    x: x0 + CGFloat(c) * (keyWidth + gap), y: rowY,
+                    width: keyWidth, height: rowHeight)
+                button.titleLabel?.font = .systemFont(ofSize: fontSize, weight: button.currentTitle == "上屏结果" ? .semibold : .regular)
+                button.layer.cornerRadius = min(10, rowHeight * 0.28)
+            }
+        }
+    }
+
+    // hex-mod v4 patch28: 模拟器验证几何——面板宽度、行高、行数、全部
+    // 按键 frame 是否在面板 bounds 内（无裁剪断言）、显示区高度。
+    var modContentWidth: CGFloat { min(bounds.width - 24, 560) }
+    var modRowCount: Int { keyRows.count }
+    var modRowHeight: CGFloat { keyRows.first?.first?.frame.height ?? 0 }
+    var modDisplayHeight: CGFloat { expressionLabel.frame.height + resultLabel.frame.height }
+    var modAllKeysInBounds: Bool {
+        keyRows.flatMap { $0 }.allSatisfy { bounds.insetBy(dx: -0.5, dy: -0.5).contains($0.frame) && $0.frame.width > 10 && $0.frame.height >= 20 }
+    }
+    var modExpression: String { expression }
+    var modResultText: String { resultLabel.text ?? "" }
+
+    /// hex-mod v4 patch28: 模拟器验证用程序化点按。
+    func modTap(_ title: String) {
+        for row in keyRows {
+            for button in row where button.currentTitle == title {
+                keyTapped(button)
+                return
+            }
+        }
+    }
+
     private func makeKey(_ title: String) -> UIButton {
         let button = UIButton(type: .system)
         button.setTitle(title, for: .normal)
-        button.titleLabel?.font = .systemFont(ofSize: 20)
         button.titleLabel?.adjustsFontSizeToFitWidth = true
         button.titleLabel?.minimumScaleFactor = 0.7
         button.titleLabel?.lineBreakMode = .byTruncatingTail
-        button.backgroundColor = style.key
-        let operators: Set<String> = ["÷", "×", "-", "+", "%", "C", "⌫", "(", ")"]
-        button.setTitleColor(operators.contains(title) ? style.accent : style.keyText, for: .normal)
-        button.layer.cornerRadius = 10
-        button.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
+        let operators: Set<String> = ["÷", "×", "-", "+", "%", "C", "⌫", "(", ")", "="]
+        if title == "上屏结果" {
+            button.backgroundColor = style.accent
+            button.setTitleColor(.white, for: .normal)
+        } else {
+            button.backgroundColor = style.key
+            button.setTitleColor(operators.contains(title) ? style.accent : style.keyText, for: .normal)
+        }
         button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)
         return button
     }
@@ -287,6 +292,8 @@ final class CalculatorPanelView: UIView {
     @objc private func keyTapped(_ sender: UIButton) {
         guard let key = sender.currentTitle else { return }
         switch key {
+        case "上屏结果":
+            insertTapped()
         case "C":
             expression = ""
             justEvaluated = false
@@ -311,7 +318,7 @@ final class CalculatorPanelView: UIView {
         refresh()
     }
 
-    @objc private func insertTapped() {
+    private func insertTapped() {
         guard let result = CalculatorEngine.evaluate(expression) else { return }
         onInsert?(result)
     }

@@ -228,6 +228,7 @@ extension NSLayoutConstraint {
 @MainActor
 final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate {
     var onChange: (() -> Void)?
+    var onClearPinyinLearned: (() -> Void)? // hex-mod v4 patch29
     var onClose: (() -> Void)?
     var hasFullAccess: Bool
 
@@ -242,17 +243,9 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     private var twoColumn = false
     private var tools: [ToolbarTool] = []
 
-    private static let labKeys = [
-        KeyboardLocalSettings.Key.keyboardThemes,
-        KeyboardLocalSettings.Key.swipeTyping,
-        KeyboardLocalSettings.Key.twoThumbSelection,
-        KeyboardLocalSettings.Key.quickAccents,
-        KeyboardLocalSettings.Key.commaPeriodKeys,
-        KeyboardLocalSettings.Key.dvorakPunctuation,
-        KeyboardLocalSettings.Key.emojiShortcodes,
-        KeyboardLocalSettings.Key.hideWordSuggestions,
-        KeyboardLocalSettings.Key.numberRow,
-    ]
+    // hex-mod v4 patch29: 实验功能全量进键盘设置（与 App 实验页一一对应，
+    // 键盘侧存储为单一事实源，全能签下即时生效）。末行是动作行（重置）。
+    private static let labRowCount = 24 // hex-mod v4 patch29: 末两行为动作行
 
     init(hasFullAccess: Bool = false) {
         self.hasFullAccess = hasFullAccess
@@ -371,7 +364,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         case 2: return 5 // hex-mod v4: 末行语音边说边打
         case 3: return 6 // hex-mod v4: 末行回车发送开关（其前为键盘高度滑杆）
         case 4: return 2
-        case 5: return Self.labKeys.count
+        case 5: return Self.labRowCount // hex-mod v4 patch29
         case 6: return 5
         default: return 3
         }
@@ -384,7 +377,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
             String(localized: "翻译与双行候选"),
             String(localized: "键盘布局"),
             String(localized: "震动"),
-            String(localized: "实验室"),
+            String(localized: "实验功能"), // hex-mod v4 patch29
             String(localized: "跨屏传输"),
             String(localized: "状态与剪贴板"),
         ]
@@ -767,31 +760,93 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     }
 
     private func labCell(_ cell: UITableViewCell, row: Int) -> UITableViewCell {
+        // hex-mod v4 patch29: 实验页全部项目在键盘侧可调（存储走键盘侧优先
+        // 的设置结构，改动即时生效）。
         let settings = FullKeyboardSettings()
         let titles = [
-            String(localized: "键盘主题"),
-            String(localized: "滑行输入"),
-            String(localized: "双指选区"),
-            String(localized: "快捷重音"),
+            String(localized: "韩语键盘（두벌식）"),
+            String(localized: "简体拼音键盘"),
+            String(localized: "更多语言滑行输入"),
+            String(localized: "德语空间纠错"),
             String(localized: "逗号句号键"),
             String(localized: "Dvorak 标点"),
-            String(localized: "表情短代码"),
+            String(localized: "快捷重音"),
+            String(localized: "表情面板 ABC 键"),
+            String(localized: "双指选区"),
+            String(localized: "逐字删除滑行词"),
             String(localized: "隐藏候选词"),
+            String(localized: "表情短代码"),
+            String(localized: "滑行输入"),
             String(localized: "数字行"),
+            String(localized: "自适应触摸"),
+            String(localized: "按语言分别学习"),
+            String(localized: "双语听写"),
+            String(localized: "语音隔离"),
+            String(localized: "Hinglish（印地语拉丁字母）"),
+            String(localized: "Greeklish（希腊语拉丁字母）"),
+            String(localized: "多语言模型（Parakeet）"),
+            String(localized: "AI 清理听写"),
+            String(localized: "重置触摸学习"),
+            String(localized: "清除拼音学习词"),
+        ]
+        let secondaries: [String?] = [
+            String(localized: "在键盘语言中加入 한국어"),
+            String(localized: "在键盘语言中加入简体拼音"),
+            String(localized: "法语、波兰语等也可滑行输入"),
+            String(localized: "需同时开启空间纠错"),
+            nil, nil,
+            String(localized: "长按字母松开即上屏主重音"),
+            String(localized: "ABC 回到表情键原位"),
+            String(localized: "空格轨迹板上第二指选区"),
+            String(localized: "删除滑行词时逐字删"),
+            nil,
+            String(localized: "输入 :pizza 选表情"),
+            nil, nil,
+            String(localized: "学习你点按每个键的位置"),
+            String(localized: "学到的词按语言分开"),
+            String(localized: "第二语言复核，取更准结果"),
+            String(localized: "控制中心麦克风模式可用语音隔离"),
+            String(localized: "印地语听写用拉丁字母写出"),
+            String(localized: "希腊语听写用拉丁字母写出"),
+            String(localized: "25 种语言；模型在 Hex App 内下载"),
+            String(localized: "App 听写生效，需 Apple Intelligence"),
+            String(localized: "点按立即重置"),
+            String(localized: "点按清除简体拼音学到的词"),
         ]
         let values = [
-            settings.keyboardThemesEnabled,
-            settings.swipeTyping,
-            settings.twoThumbSelection,
-            settings.quickAccents,
+            settings.koreanKeyboard,
+            settings.pinyinKeyboard,
+            settings.swipeMoreLanguages,
+            settings.germanSpatialAutocorrect,
             settings.commaPeriodKeys,
             settings.dvorakPunctuation,
-            settings.emojiShortcodes,
+            settings.quickAccents,
+            settings.emojiLettersUnderEmojiKey,
+            settings.twoThumbSelection,
+            settings.deletesSwipedWordsLetterByLetter,
             settings.hideWordSuggestions,
+            settings.emojiShortcodes,
+            settings.swipeTyping,
             settings.numberRow,
+            AdaptiveTouchSettings().isEnabled,
+            TypingJournalSettings().learnsPerLanguage,
+            TwoLanguageDictationSettings().isEnabled,
+            VoiceIsolationSettings().isEnabled,
+            HinglishSettings().isEnabled,
+            GreeklishSettings().isEnabled,
+            MultilingualParakeetSettings().isEnabled,
+            AppleIntelligenceCleanupSettings().isEnabled,
+            false,
+            false,
         ]
-        cell.contentConfiguration = baseContent(cell, text: titles[row])
-        cell.accessoryView = switchAccessory(isOn: values[row], tag: row, action: #selector(labToggled(_:)))
+        cell.contentConfiguration = baseContent(cell, text: titles[row], secondary: secondaries[row])
+        if row >= Self.labRowCount - 2 {
+            cell.accessoryView = nil
+            cell.accessoryType = .disclosureIndicator
+            cell.selectionStyle = .default
+        } else {
+            cell.accessoryView = switchAccessory(isOn: values[row], tag: row, action: #selector(labToggled(_:)))
+        }
         return cell
     }
 
@@ -922,6 +977,17 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
             applyStyle()
             reload()
             onChange?()
+        case 5:
+            // hex-mod v4 patch29: 末两行动作——重置触摸学习 / 清除拼音学习词。
+            if indexPath.row == Self.labRowCount - 2 {
+                AdaptiveTouchSettings().requestReset()
+                hintLabel.text = String(localized: "触摸学习已重置。")
+                onChange?()
+            } else if indexPath.row == Self.labRowCount - 1 {
+                onClearPinyinLearned?()
+                hintLabel.text = String(localized: "拼音学习词已清除。")
+                onChange?()
+            }
         default:
             break
         }
@@ -1027,8 +1093,33 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     }
 
     @objc private func labToggled(_ sender: UISwitch) {
-        guard Self.labKeys.indices.contains(sender.tag) else { return }
-        KeyboardLocalSettings.setBool(sender.isOn, forKey: Self.labKeys[sender.tag])
+        // hex-mod v4 patch29: 写键盘侧优先的设置结构，键盘即时生效。
+        var settings = FullKeyboardSettings()
+        switch sender.tag {
+        case 0: settings.koreanKeyboard = sender.isOn
+        case 1: settings.pinyinKeyboard = sender.isOn
+        case 2: settings.swipeMoreLanguages = sender.isOn
+        case 3: settings.germanSpatialAutocorrect = sender.isOn
+        case 4: settings.commaPeriodKeys = sender.isOn
+        case 5: settings.dvorakPunctuation = sender.isOn
+        case 6: settings.quickAccents = sender.isOn
+        case 7: settings.emojiLettersUnderEmojiKey = sender.isOn
+        case 8: settings.twoThumbSelection = sender.isOn
+        case 9: settings.deletesSwipedWordsLetterByLetter = sender.isOn
+        case 10: settings.hideWordSuggestions = sender.isOn
+        case 11: settings.emojiShortcodes = sender.isOn
+        case 12: settings.swipeTyping = sender.isOn
+        case 13: settings.numberRow = sender.isOn
+        case 14: AdaptiveTouchSettings().isEnabled = sender.isOn
+        case 15: TypingJournalSettings().learnsPerLanguage = sender.isOn
+        case 16: TwoLanguageDictationSettings().isEnabled = sender.isOn
+        case 17: VoiceIsolationSettings().isEnabled = sender.isOn
+        case 18: HinglishSettings().isEnabled = sender.isOn
+        case 19: GreeklishSettings().isEnabled = sender.isOn
+        case 20: MultilingualParakeetSettings().isEnabled = sender.isOn
+        case 21: AppleIntelligenceCleanupSettings().isEnabled = sender.isOn
+        default: return
+        }
         onChange?()
     }
 

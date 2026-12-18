@@ -27,6 +27,25 @@ nonisolated enum KeyboardLocalSettings {
         static let liveDictationTyping = "liveDictationTyping" // hex-mod v4
         static let liveDictationPreview = "liveDictationPreview" // hex-mod v4
         static let returnSend = "returnSend" // hex-mod v4: 回车发送
+        // hex-mod v4 patch29: 实验功能键盘侧存储（全能签下 App Group 不通，
+        // 键盘消费的实验开关一律存扩展容器，键盘设置面板可调即时生效）。
+        static let koreanKeyboard = "exp.koreanKeyboard"
+        static let pinyinKeyboard = "exp.pinyinKeyboard"
+        static let swipeMoreLanguages = "exp.swipeMoreLanguages"
+        static let germanSpatialAutocorrect = "exp.germanSpatialAutocorrect"
+        static let emojiLetters = "exp.emojiLetters"
+        static let deletesSwipedLetterByLetter = "exp.deletesSwipedLetterByLetter"
+        static let bilingualCandidates = "exp.bilingualCandidates"
+        static let bilingualTargetLanguage = "exp.bilingualTargetLanguage"
+        static let adaptiveTouch = "exp.adaptiveTouch"
+        static let adaptiveTouchResetAt = "exp.adaptiveTouchResetAt"
+        static let learnsPerLanguage = "exp.learnsPerLanguage"
+        static let twoLanguageDictation = "exp.twoLanguageDictation"
+        static let voiceIsolation = "exp.voiceIsolation"
+        static let hinglish = "exp.hinglish"
+        static let greeklish = "exp.greeklish"
+        static let multilingualParakeet = "exp.multilingualParakeet"
+        static let aiCleanup = "exp.aiCleanup"
     }
 
     /// 当前进程是否为键盘扩展（.appex）。键盘侧设置只在扩展里读写，
@@ -129,6 +148,47 @@ nonisolated enum KeyboardLocalSettings {
     // returnKeyType 显示发送/搜索/前往/完成等文案，关闭时恒为换行箭头。
     static var returnSendEnabled: Bool {
         bool(forKey: Key.returnSend) ?? true
+    }
+
+    // hex-mod v4 patch29: 清除拼音学习词（Rime userdb）。全能签下扩展的
+    // userdb 可能落在扩展自己的 Library/Rime，App 侧清除够不着；键盘内
+    // 清除同时扫 App Group 与扩展本地两个目录。调用方须先释放 Rime
+    // 会话（KeyboardViewController 的 onPinyinClearRequested）。
+    @discardableResult
+    static func clearPinyinLearnedData() -> Int {
+        let files = FileManager.default
+        var removed = 0
+        var directories: [URL] = []
+        if let group = files.containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup) {
+            directories.append(group.appendingPathComponent("Library/Rime", isDirectory: true))
+        }
+        if let local = files.urls(for: .libraryDirectory, in: .userDomainMask).first {
+            directories.append(local.appendingPathComponent("Rime", isDirectory: true))
+        }
+        for directory in directories {
+            removed += removePinyinUserData(in: directory, using: files)
+        }
+        return removed
+    }
+
+    private static func removePinyinUserData(in directory: URL, using files: FileManager) -> Int {
+        var removed = 0
+        guard let entries = try? files.contentsOfDirectory(
+            at: directory, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey]
+        ) else { return 0 }
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if name == "build" { continue }
+            let properties = try? entry.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            let isDirectory = properties?.isDirectory == true
+            if name.hasSuffix(".userdb.old") || name.hasSuffix(".userdb.txt") ||
+                (name.hasSuffix(".userdb") && isDirectory) {
+                if (try? files.removeItem(at: entry)) != nil { removed += 1 }
+            } else if isDirectory && properties?.isSymbolicLink != true {
+                removed += removePinyinUserData(in: entry, using: files)
+            }
+        }
+        return removed
     }
 }
 

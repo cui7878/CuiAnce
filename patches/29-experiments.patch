@@ -1,0 +1,810 @@
+--- a/ios/HEXKeyboard/KeyboardViewController.swift
++++ b/ios/HEXKeyboard/KeyboardViewController.swift
+@@ -941,6 +941,11 @@
+             )
+             // hex-pinyin
+             keyboard.engine.pinyin.engine = pinyinEngine
++            // hex-mod v4 patch29: 键盘内清除拼音学习词——先释放 Rime 会话再删 userdb。
++            keyboard.onPinyinClearRequested = { [pinyinEngine] in
++                pinyinEngine.releaseSession()
++                KeyboardLocalSettings.clearPinyinLearnedData()
++            }
+             keyboard.engine.pinyin.liveTypingOwnsField = { [weak self] in self?.liveTyping.ownsField == true }
+             keyboard.onEnteringPinyin = { [weak self] in self?.dictationEdits.finish(nil) }
+             keyboard.hostController = self
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -1,4 +1,5 @@
+ #if targetEnvironment(simulator)
++import AVFoundation
+ import SwiftUI
+ import UIKit
+ 
+@@ -256,6 +257,20 @@
+             keyboard.modSnapshotTypeCalcExpression("10-2")
+             calcCandidateBeforeAccept = keyboard.modCalcCandidateText ?? ""
+             keyboard.modSnapshotAcceptCalc()
++        // hex-mod v4 patch29: 实验功能逐项断言电池。
++        case "mod-experiments":
++            runExperimentsBattery()
++        // hex-mod v4 patch29: 展开合并键盘开/关（内屏 split 断言）。
++        case "mod-join-on":
++            KeyboardLocalSettings.setBool(true, forKey: KeyboardLocalSettings.Key.joinsKeyboard)
++            keyboard.syncSettings()
++            keyboard.setNeedsLayout()
++            keyboard.layoutIfNeeded()
++        case "mod-join-off":
++            KeyboardLocalSettings.setBool(false, forKey: KeyboardLocalSettings.Key.joinsKeyboard)
++            keyboard.syncSettings()
++            keyboard.setNeedsLayout()
++            keyboard.layoutIfNeeded()
+         case "mod-translate":
+             keyboard.openTranslatePanel()
+         // hex-mod v4: 候选矩阵——删除重输后候选仍可见。
+@@ -437,6 +452,282 @@
+         updateComposer()
+     }
+ 
++
++    // hex-mod v4 patch29: 实验功能逐项开关前后行为断言。每一项：开→读回+
++    // 行为探针，关→读回+行为消失。结果进几何 experiments 字段，脚本判读。
++    private var experimentsResults: [String: [String: Any]] = [:]
++    private var calcCandidateBeforeAccept = ""
++    private var pinyinClearResult = false
++
++    private func recordExperiment(_ name: String, on: Bool, off: Bool, behavior: Bool, note: String = "") {
++        experimentsResults[name] = ["on": on, "off": off, "behavior": behavior, "note": note]
++    }
++
++    private func clearField() {
++        while !target.text.isEmpty { keyboard.engine.target.deleteBackward() }
++        keyboard.engine.textDidChange()
++        keyboard.modSnapshotRefreshStrip()
++    }
++
++    private func runExperimentsBattery() {
++        var settings = FullKeyboardSettings()
++        settings.spatialAutocorrect = true
++
++        // 韩语键盘
++        settings.koreanKeyboard = true
++        let koreanOn = FullKeyboardSettings().koreanKeyboard
++            && KeyboardLanguage.selectable(koreanEnabled: FullKeyboardSettings().koreanKeyboard).contains(.korean)
++        settings.koreanKeyboard = false
++        let koreanOff = !FullKeyboardSettings().koreanKeyboard
++            && !KeyboardLanguage.selectable(koreanEnabled: FullKeyboardSettings().koreanKeyboard).contains(.korean)
++        settings.koreanKeyboard = true
++        recordExperiment("korean", on: koreanOn, off: koreanOff, behavior: koreanOn && koreanOff)
++
++        // 简体拼音
++        settings.pinyinKeyboard = false
++        let pinyinOff = !FullKeyboardSettings().pinyinKeyboard
++            && !KeyboardLanguage.selectable(pinyinEnabled: FullKeyboardSettings().pinyinKeyboard).contains(.simplifiedPinyin)
++        settings.pinyinKeyboard = true
++        let pinyinOn = FullKeyboardSettings().pinyinKeyboard
++            && KeyboardLanguage.selectable(pinyinEnabled: FullKeyboardSettings().pinyinKeyboard).contains(.simplifiedPinyin)
++        recordExperiment("pinyin", on: pinyinOn, off: pinyinOff, behavior: pinyinOn && pinyinOff)
++
++        // 更多语言滑行
++        settings.swipeMoreLanguages = true
++        let swipeMoreOn = FullKeyboardSettings().swipesIn(.french)
++        settings.swipeMoreLanguages = false
++        let swipeMoreOff = !FullKeyboardSettings().swipesIn(.french)
++        recordExperiment("swipeMore", on: FullKeyboardSettings().swipeMoreLanguages == false, off: swipeMoreOff, behavior: swipeMoreOn && swipeMoreOff)
++
++        // 德语空间纠错
++        settings.germanSpatialAutocorrect = true
++        let germanOn = FullKeyboardSettings().typingModel(for: .german) != nil
++        settings.germanSpatialAutocorrect = false
++        let germanOff = FullKeyboardSettings().typingModel(for: .german) == nil
++        recordExperiment("germanSpatial", on: germanOn, off: germanOff, behavior: germanOn && germanOff)
++
++        // 逗号句号键（布局构建器断言）
++        settings.commaPeriodKeys = true
++        let commaLayout = KeyboardLayout(width: 390, commaPeriodKeys: FullKeyboardSettings().commaPeriodKeys)
++        let commaLabels = commaLayout.keys.map(\.label)
++        let commaOn = commaLabels.contains(",") && commaLabels.contains(".")
++        settings.commaPeriodKeys = false
++        let commaOffLayout = KeyboardLayout(width: 390, commaPeriodKeys: FullKeyboardSettings().commaPeriodKeys)
++        let commaOff = !commaOffLayout.keys.map(\.label).contains(",")
++        recordExperiment("commaPeriod", on: commaOn, off: commaOff, behavior: commaOn && commaOff)
++
++        // Dvorak 标点
++        settings.dvorakPunctuation = true
++        let dvorakLayout = KeyboardLayout(width: 390, language: .english, letters: .dvorak, dvorakPunctuation: FullKeyboardSettings().dvorakPunctuation)
++        let dvorakOn = dvorakLayout.hasDvorakPunctuationRow && dvorakLayout.keys.map(\.label).contains(";")
++        settings.dvorakPunctuation = false
++        let dvorakOffLayout = KeyboardLayout(width: 390, language: .english, letters: .dvorak, dvorakPunctuation: FullKeyboardSettings().dvorakPunctuation)
++        let dvorakOff = !dvorakOffLayout.hasDvorakPunctuationRow
++        recordExperiment("dvorakPunctuation", on: dvorakOn, off: dvorakOff, behavior: dvorakOn && dvorakOff)
++
++        // 快捷重音
++        settings.quickAccents = true
++        let accent = AccentCatalog.primaryVariant(for: "o", uppercase: false, language: .spanish)
++        let quickOn = FullKeyboardSettings().quickAccents && accent == "ó"
++        settings.quickAccents = false
++        let quickOff = !FullKeyboardSettings().quickAccents
++        recordExperiment("quickAccents", on: quickOn, off: quickOff, behavior: quickOn && quickOff)
++
++        // 双指选区 / 逐字删除滑行词（同步到引擎状态）
++        settings.twoThumbSelection = true
++        settings.deletesSwipedWordsLetterByLetter = true
++        keyboard.syncSettings()
++        let twoThumbOn = keyboard.engine.trackpadSelectionState.enabled
++        let deletesOn = keyboard.engine.deletesSwipedWordsLetterByLetter
++        settings.twoThumbSelection = false
++        settings.deletesSwipedWordsLetterByLetter = false
++        keyboard.syncSettings()
++        let twoThumbOff = !keyboard.engine.trackpadSelectionState.enabled
++        let deletesOff = !keyboard.engine.deletesSwipedWordsLetterByLetter
++        recordExperiment("twoThumb", on: twoThumbOn, off: twoThumbOff, behavior: twoThumbOn && twoThumbOff)
++        recordExperiment("deletesSwiped", on: deletesOn, off: deletesOff, behavior: deletesOn && deletesOff)
++
++        // 数字行（布局构建器）
++        settings.numberRow = true
++        let numberLayout = KeyboardLayout(width: 390, numberRow: FullKeyboardSettings().numberRow)
++        let numberOn = numberLayout.keys.contains { $0.row == 0 && $0.label == "1" }
++        settings.numberRow = false
++        let numberOffLayout = KeyboardLayout(width: 390, numberRow: FullKeyboardSettings().numberRow)
++        let numberOff = !numberOffLayout.keys.contains { $0.row == 0 && $0.label == "1" }
++        recordExperiment("numberRow", on: numberOn, off: numberOff, behavior: numberOn && numberOff)
++
++        // 展开合并键盘（布局 split 断言）
++        let joinedLayout = KeyboardLayout(width: 669, posture: .unfoldedTall, joinsUnfoldedKeyboard: true)
++        let splitLayout = KeyboardLayout(width: 669, posture: .unfoldedTall, joinsUnfoldedKeyboard: false)
++        recordExperiment("joinsUnfolded", on: !joinedLayout.isSplit, off: splitLayout.isSplit, behavior: !joinedLayout.isSplit && splitLayout.isSplit)
++
++        // 自适应触摸 + 重置
++        AdaptiveTouchSettings().isEnabled = true
++        var model = AdaptiveTouchModel()
++        let ctx = model.ensureContext(geometry: 42, regime: 0)
++        model.add(context: ctx, slot: 0, x: 0.1, y: 0.0, weight: 1)
++        let adaptiveOn = AdaptiveTouchSettings().isEnabled && model.contexts[ctx].accepted == 1
++        let resetBefore = AdaptiveTouchSettings().resetAt
++        AdaptiveTouchSettings().requestReset()
++        let adaptiveReset = AdaptiveTouchSettings().resetAt > resetBefore && AdaptiveTouchSettings().summary == nil
++        AdaptiveTouchSettings().isEnabled = false
++        let adaptiveOff = !AdaptiveTouchSettings().isEnabled
++        recordExperiment("adaptiveTouch", on: adaptiveOn, off: adaptiveOff, behavior: adaptiveOn && adaptiveOff)
++        recordExperiment("adaptiveReset", on: adaptiveReset, off: true, behavior: adaptiveReset)
++
++        // 按语言分别学习
++        TypingJournalSettings().learnsPerLanguage = true
++        var snapshot = TypingJournalSnapshot()
++        snapshot.dictationFixes = [
++            TypingJournalDictationFix(kind: .substituted, heard: "teh", inserted: "teh", meant: "the", count: 3, contradictions: 0, before: nil, after: nil, lastAt: 0, language: "en"),
++            TypingJournalDictationFix(kind: .substituted, heard: "udn", inserted: "udn", meant: "und", count: 3, contradictions: 0, before: nil, after: nil, lastAt: 0, language: "de"),
++        ]
++        let scoped = snapshot.dictationCorrections(disabled: [], language: "en")
++        let unscoped = snapshot.dictationCorrections(disabled: [], language: nil)
++        let learnsOn = TypingJournalSettings().learnsPerLanguage
++            && scoped.contains { $0.meant == "the" } && !scoped.contains { $0.meant == "und" }
++            && unscoped.contains { $0.meant == "und" }
++        TypingJournalSettings().learnsPerLanguage = false
++        let learnsOff = !TypingJournalSettings().learnsPerLanguage
++        recordExperiment("learnsPerLanguage", on: learnsOn, off: learnsOff, behavior: learnsOn && learnsOff)
++
++        // 双语听写（Parakeet 计划断言）
++        TwoLanguageDictationSettings().isEnabled = true
++        let twoPlan = KeyboardParakeetPlan.resolve(
++            isEnabled: true, fitsDevice: true,
++            twoLanguageEnabled: TwoLanguageDictationSettings().isEnabled,
++            multilingualLanguage: nil, wantedLanguage: "en",
++            keyboardLimit: nil, v2Downloaded: false, ultraDownloaded: false)
++        TwoLanguageDictationSettings().isEnabled = false
++        let twoPlanOff = KeyboardParakeetPlan.resolve(
++            isEnabled: true, fitsDevice: true,
++            twoLanguageEnabled: TwoLanguageDictationSettings().isEnabled,
++            multilingualLanguage: nil, wantedLanguage: "en",
++            keyboardLimit: nil, v2Downloaded: false, ultraDownloaded: false)
++        recordExperiment("twoLanguage", on: twoPlan == .twoLanguage, off: twoPlanOff != .twoLanguage, behavior: twoPlan == .twoLanguage && twoPlanOff != .twoLanguage)
++
++        // 语音隔离（音频会话模式断言）
++        VoiceIsolationSettings().isEnabled = true
++        let backend = AudioBackend()
++        try? backend.configureAudioSession(recordingFrom: nil)
++        let voiceOn = AVAudioSession.sharedInstance().mode == .voiceChat
++        VoiceIsolationSettings().isEnabled = false
++        try? backend.configureAudioSession(recordingFrom: nil)
++        let voiceOff = AVAudioSession.sharedInstance().mode == .measurement
++        recordExperiment("voiceIsolation", on: voiceOn, off: voiceOff, behavior: voiceOn && voiceOff)
++
++        // Hinglish / Greeklish
++        HinglishSettings().isEnabled = true
++        let hinglishOn = HinglishSettings().name(for: "hi-IN") == "Hinglish"
++        HinglishSettings().isEnabled = false
++        let hinglishOff = HinglishSettings().name(for: "hi-IN") == nil
++        recordExperiment("hinglish", on: hinglishOn, off: hinglishOff, behavior: hinglishOn && hinglishOff)
++        GreeklishSettings().isEnabled = true
++        let greeklishOn = GreeklishSettings().name(for: "el-GR") == "Greeklish"
++        GreeklishSettings().isEnabled = false
++        let greeklishOff = GreeklishSettings().name(for: "el-GR") == nil
++        recordExperiment("greeklish", on: greeklishOn, off: greeklishOff, behavior: greeklishOn && greeklishOff)
++
++        // 多语言模型（语言解析 + 计划断言；下载状态记录）
++        MultilingualParakeetSettings().isEnabled = true
++        let multiLanguage = MultilingualParakeetSettings().language(set: "en", keyboard: nil, preferred: ["en"])
++        let multiPlan = KeyboardParakeetPlan.resolve(
++            isEnabled: true, fitsDevice: true, twoLanguageEnabled: false,
++            multilingualLanguage: multiLanguage, wantedLanguage: "en",
++            keyboardLimit: nil, v2Downloaded: false, ultraDownloaded: false)
++        var multiOn = false
++        if case .multilingual = multiPlan { multiOn = multiLanguage == "en" }
++        MultilingualParakeetSettings().isEnabled = false
++        let multiOff = MultilingualParakeetSettings().language(set: "en", keyboard: nil, preferred: ["en"]) == nil
++        recordExperiment("multilingual", on: multiOn, off: multiOff, behavior: multiOn && multiOff,
++                         note: "downloadState=\(DictationController.shared.multilingualDownload.state)")
++
++        // AI 清理（开关接线 + 可用性记录）
++        AppleIntelligenceCleanupSettings().isEnabled = true
++        let cleanupOn = AppleIntelligenceCleanupSettings().isEnabled
++        AppleIntelligenceCleanupSettings().isEnabled = false
++        let cleanupOff = !AppleIntelligenceCleanupSettings().isEnabled
++        let availability = AppleIntelligenceCleanupAvailability.current
++        recordExperiment("aiCleanup", on: cleanupOn, off: cleanupOff, behavior: cleanupOn && cleanupOff,
++                         note: "available=\(availability.isAvailable) reason=\(availability.reason ?? "")")
++
++        // 英文模式行为组：隐藏候选 / 表情短代码 / 滑行 / 表情 ABC
++        keyboard.engine.language = .english
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        settings.hideWordSuggestions = false
++        keyboard.syncSettings()
++        clearField()
++        type("hell")
++        let suggestionsOff = keyboard.modSuggestionTexts
++        settings.hideWordSuggestions = true
++        keyboard.syncSettings()
++        keyboard.modSnapshotRefreshStrip()
++        let hideOn = keyboard.modHidesWordSuggestions && keyboard.modSuggestionTexts.isEmpty
++        settings.hideWordSuggestions = false
++        keyboard.syncSettings()
++        recordExperiment("hideSuggestions", on: hideOn, off: !suggestionsOff.isEmpty, behavior: hideOn && !suggestionsOff.isEmpty,
++                         note: "offSuggestions=\(suggestionsOff)")
++
++        settings.emojiShortcodes = true
++        keyboard.syncSettings()
++        clearField()
++        keyboard.engine.target.insertText(":pizza")
++        keyboard.engine.textDidChange()
++        keyboard.modSnapshotRefreshStrip()
++        let shortcodeOn = keyboard.modSuggestionTexts.contains("🍕")
++        settings.emojiShortcodes = false
++        keyboard.syncSettings()
++        keyboard.modSnapshotRefreshStrip()
++        let shortcodeOff = !keyboard.modSuggestionTexts.contains("🍕")
++        recordExperiment("emojiShortcodes", on: shortcodeOn, off: shortcodeOff, behavior: shortcodeOn && shortcodeOff,
++                         note: "texts=\(keyboard.modSuggestionTexts)")
++
++        settings.swipeTyping = true
++        keyboard.syncSwipeTyping()
++        let swipeOn = keyboard.modSwipeActive
++        settings.swipeTyping = false
++        keyboard.syncSwipeTyping()
++        let swipeOff = !keyboard.modSwipeActive
++        settings.swipeTyping = true
++        recordExperiment("swipeTyping", on: swipeOn, off: swipeOff, behavior: swipeOn && swipeOff)
++
++        settings.emojiLettersUnderEmojiKey = true
++        keyboard.syncSettings()
++        keyboard.openEmojiPanel()
++        keyboard.layoutIfNeeded()
++        let aligned = keyboard.modEmojiLettersAlignment()
++        let emojiOn = aligned.map { abs($0.abc - $0.emoji) < 40 } ?? false
++        keyboard.closeEmojiPanel()
++        settings.emojiLettersUnderEmojiKey = false
++        keyboard.syncSettings()
++        keyboard.openEmojiPanel()
++        keyboard.layoutIfNeeded()
++        let leading = keyboard.modEmojiLettersAlignment()
++        let emojiOff = leading.map { $0.abc < $0.emoji - 40 } ?? false
++        keyboard.closeEmojiPanel()
++        recordExperiment("emojiLetters", on: emojiOn, off: emojiOff, behavior: emojiOn && emojiOff,
++                         note: "on=\(String(describing: aligned)) off=\(String(describing: leading))")
++
++        // 双语候选（开关接线；双排行为由 kb-inner-bilingual 门禁覆盖）
++        settings.bilingualCandidates = true
++        let bilingualOn = FullKeyboardSettings().bilingualCandidates
++        settings.bilingualCandidates = false
++        let bilingualOff = !FullKeyboardSettings().bilingualCandidates
++        recordExperiment("bilingual", on: bilingualOn, off: bilingualOff, behavior: bilingualOn && bilingualOff)
++
++        // 清除拼音学习词
++        pinyinClearResult = keyboard.modSnapshotClearPinyinLearned()
++        recordExperiment("pinyinClear", on: pinyinClearResult, off: true, behavior: pinyinClearResult)
++
++        // 恢复拼音模式并打开设置面板实验区截图
++        keyboard.engine.language = .simplifiedPinyin
++        keyboard.syncSettings()
++        keyboard.openToolbarEditPanel()
++        keyboard.layoutIfNeeded()
++        keyboard.toolbarEditPanel?.scrollToFraction(0.85)
++    }
++
+     private func updateComposer() {
+         let text = NSMutableAttributedString(string: target.text.isEmpty && target.marked.isEmpty
+                                              ? "  信息" : "  " + target.text)
+@@ -504,6 +795,9 @@
+         }
+         metadata["calcCandidate"] = calcCandidateBeforeAccept
+         metadata["calcCandidateNow"] = keyboard.modCalcCandidateText ?? ""
++        // hex-mod v4 patch29: 实验功能逐项断言结果。
++        if !experimentsResults.isEmpty { metadata["experiments"] = experimentsResults }
++        metadata["pinyinClearResult"] = pinyinClearResult
+         // hex-mod v4 patch26: 语音两态几何——录音面板/波形条/✕/✓/预览/地球键。
+         metadata["showsRecording"] = keyboard.showsRecording
+         metadata["planeAlpha"] = Double(keyboard.plane.alpha)
+--- a/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
++++ b/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
+@@ -53,6 +53,19 @@
+ 
+     var body: some View {
+         SettingsPageScaffold(title: "Experiments") {
++            // hex-mod v4 patch29: 全能签企业签名下 App 与键盘的 App Group 不通，
++            // 键盘类实验在本页改动进不了键盘；键盘设置「实验功能」里改即时生效。
++            // 听写类（多语言模型、AI 清理）在本页改动对 App 听写生效。
++            SettingsCard {
++                Text(String(localized: "键盘类实验功能请在键盘设置中调整：打开键盘 → 工具栏「键盘设置」→「实验功能」，改动即时生效。本页的听写类开关（多语言模型、AI 清理等）对 Hex App 听写生效。"))
++                    .font(.caption)
++                    .foregroundStyle(.secondary)
++                    .frame(maxWidth: .infinity, alignment: .leading)
++                    .padding(.horizontal, 16)
++                    .padding(.vertical, 10)
++            }
++            .padding(.bottom, 8)
++
+             dictationSection
+             languagesSection
+             layoutSection
+@@ -244,34 +257,24 @@
+ 
+             SettingsDivider()
+ 
+-            SettingsToggleRow(
+-                title: String(localized: "Keyboard themes"),
+-                isOn: keyboardBinding(\.keyboardThemesEnabled)
+-            )
+-
+-            // hex-mod v2: 企业签名下主 App 开关可能不同步到键盘，引导去键盘内设置。
+-            Text(String(localized: "键盘内设置更可靠：长按工具栏或点工具栏「键盘设置」，可在键盘里直接切换主题、合并键盘与震动强度。"))
++            // hex-mod v4 patch29: 原版没有整面板「主题」，只有「按键颜色」。
++            // 按键颜色在键盘设置里调整（只染按键，背景保持系统外观）。
++            HStack {
++                SettingsRowLabel(title: String(localized: "按键颜色"))
++                Spacer(minLength: 8)
++                Text(String(localized: "在键盘设置中调整"))
++                    .font(.system(size: 14))
++                    .foregroundStyle(.secondary)
++            }
++            .padding(.horizontal, 16)
++            .frame(minHeight: 50)
++
++            Text(String(localized: "打开键盘 → 工具栏「键盘设置」→「按键颜色」：开关与颜色（勃艮第红、深棕、墨青等）只改变按键颜色，背景与面板保持系统外观。"))
+                 .font(.caption)
+                 .foregroundStyle(.secondary)
+                 .frame(maxWidth: .infinity, alignment: .leading)
+                 .padding(.horizontal, 16)
+                 .padding(.vertical, 6)
+-
+-            if keyboardThemesOn {
+-                SettingsDivider()
+-                KeyboardThemeRow(
+-                    theme: Binding(
+-                        get: {
+-                            _ = revision
+-                            return FullKeyboardSettings().keyboardTheme
+-                        },
+-                        set: { value in
+-                            FullKeyboardSettings().keyboardTheme = value
+-                            revision += 1
+-                        }
+-                    )
+-                )
+-            }
+ 
+             // Only relevant on foldable hardware (iPhone Duo): hide on slab iPhones.
+             if FullKeyboardView.isFoldable {
+--- a/ios/HEXShared/AppleIntelligenceCleanupSettings.swift
++++ b/ios/HEXShared/AppleIntelligenceCleanupSettings.swift
+@@ -14,7 +14,7 @@
+ 
+     /// Experiment: one on-device pass fixes misheard words after dictation. Off by default.
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Key.cleanup) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.cleanup) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.aiCleanup) ?? defaults?.bool(forKey: Key.cleanup) ?? false } // hex-mod v4 patch29
++        nonmutating set { defaults?.set(newValue, forKey: Key.cleanup); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.aiCleanup) }
+     }
+ }
+--- a/ios/HEXShared/DictationPipeline.swift
++++ b/ios/HEXShared/DictationPipeline.swift
+@@ -56,8 +56,9 @@
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        // hex-mod v4 patch29: 键盘侧存储优先（全能签下 App Group 不通时键盘内开关生效）。
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.hinglish) ?? defaults?.bool(forKey: Self.enabledKey) ?? false }
++        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.hinglish) }
+     }
+ 
+     /// "Hinglish" for Hindi while the experiment is on; nil for other languages, or while off.
+@@ -96,8 +97,9 @@
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        // hex-mod v4 patch29: 键盘侧存储优先（全能签下 App Group 不通时键盘内开关生效）。
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.greeklish) ?? defaults?.bool(forKey: Self.enabledKey) ?? false }
++        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.greeklish) }
+     }
+ 
+     /// "Greeklish" for Greek while the experiment is on; nil for other languages, or while off.
+--- a/ios/HEXShared/FullKeyboard/AdaptiveTouch.swift
++++ b/ios/HEXShared/FullKeyboard/AdaptiveTouch.swift
+@@ -19,15 +19,16 @@
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Key.enabled) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.enabled) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.adaptiveTouch) ?? defaults?.bool(forKey: Key.enabled) ?? false } // hex-mod v4 patch29
++        nonmutating set { defaults?.set(newValue, forKey: Key.enabled); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.adaptiveTouch) }
+     }
+ 
+     /// When Reset touch learning (or Delete what Hex learned) last ran: a keyboard holding
+     /// older averages, in memory or on disk, drops them.
+     var resetAt: TimeInterval {
+-        get { defaults?.double(forKey: Key.resetAt) ?? 0 }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.resetAt) }
++        // hex-mod v4 patch29: 重置信号也走键盘侧存储，键盘内重置即时生效。
++        get { max(KeyboardLocalSettings.double(forKey: KeyboardLocalSettings.Key.adaptiveTouchResetAt) ?? 0, defaults?.double(forKey: Key.resetAt) ?? 0) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.resetAt); KeyboardLocalSettings.setDouble(newValue, forKey: KeyboardLocalSettings.Key.adaptiveTouchResetAt) }
+     }
+ 
+     /// What the keyboard last reported, for Settings: the most taps learned on one keyboard
+@@ -611,7 +612,7 @@
+         let generation = model.generation
+         settings.summary = (Int(model.contexts.map(\.accepted).max() ?? 0), model.contexts.contains(where: \.inUse))
+         Self.writer.async {
+-            let resetAt = UserDefaults(suiteName: KeyboardBridge.appGroup)?.double(forKey: AdaptiveTouchSettings.Key.resetAt) ?? 0
++            let resetAt = AdaptiveTouchSettings().resetAt // hex-mod v4 patch29: 含键盘侧重置信号
+             guard resetAt <= generation else {
+                 try? FileManager.default.removeItem(at: url)
+                 return
+--- a/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift
++++ b/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift
+@@ -75,6 +75,7 @@
+     private let grid: UICollectionView
+     private let categoryBar: EmojiCategoryBar
+     private let lettersKey = PanelKeyButton()
++    var modLettersKeyFrame: CGRect { lettersKey.frame } // hex-mod v4 patch29
+     private let deleteKey = PanelKeyButton()
+     private let callout = KeyCalloutView()
+     private let tonePicker = AccentCalloutView()
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -28,6 +28,8 @@
+         #if targetEnvironment(simulator)
+         if PinyinKeyboardExperiment.isSnapshotProcess { return true } // hex-pinyin
+         #endif
++        // hex-mod v4 patch29: 键盘侧存储优先。
++        if let local = KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.koreanKeyboard) { return local }
+         return UserDefaults(suiteName: KeyboardBridge.appGroup)?.bool(forKey: key) ?? false
+     }
+ 
+@@ -38,6 +40,7 @@
+         if PinyinKeyboardExperiment.isSnapshotProcess { return true } // hex-pinyin
+         #endif
+         guard let defaults else { return isEnabled }
++        if let local = KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.koreanKeyboard) { return local } // hex-mod v4 patch29
+         return defaults.object(forKey: key) as? Bool ?? false
+     }
+ }
+@@ -199,15 +202,16 @@
+     /// exactly as before (the dictionary engine, and no word list for the letter odds, the
+     /// strip or a bilingual partner). Stored as `experiments.germanSpatialAutocorrect`.
+     var germanSpatialAutocorrect: Bool {
+-        get { defaults?.object(forKey: Key.germanSpatialAutocorrect) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.germanSpatialAutocorrect) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.germanSpatialAutocorrect) ?? (defaults?.object(forKey: Key.germanSpatialAutocorrect) as? Bool ?? false) } // hex-mod v4 patch29 键盘侧优先
++        nonmutating set { defaults?.set(newValue, forKey: Key.germanSpatialAutocorrect); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.germanSpatialAutocorrect) }
+     }
+ 
+     // hex-pinyin
+     var pinyinKeyboard: Bool {
+-        get { PinyinKeyboardExperiment.isEnabled(in: defaults) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.pinyinKeyboard) ?? PinyinKeyboardExperiment.isEnabled(in: defaults) } // hex-mod v4 patch29
+         nonmutating set {
+             defaults?.set(newValue, forKey: PinyinKeyboardExperiment.key)
++            KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.pinyinKeyboard)
+             if newValue { TypingLogSettings(defaults: defaults).isEnabled = false }
+         }
+     }
+@@ -217,8 +221,8 @@
+     /// in the field (`HangulComposer`). Off by default: 한국어 isn't offered, Automatic never
+     /// picks it, and a stored "ko" is ignored.
+     var koreanKeyboard: Bool {
+-        get { defaults?.object(forKey: Key.koreanKeyboard) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.koreanKeyboard) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.koreanKeyboard) ?? (defaults?.object(forKey: Key.koreanKeyboard) as? Bool ?? false) } // hex-mod v4 patch29
++        nonmutating set { defaults?.set(newValue, forKey: Key.koreanKeyboard); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.koreanKeyboard) }
+     }
+ 
+     /// The typing model the keyboard may read `language`'s taps with: its bundled model, with
+@@ -289,8 +293,8 @@
+     /// panel) keeps ABC at the bar's leading end. Stored as
+     /// `experiments.emojiLettersUnderEmojiKey`.
+     var emojiLettersUnderEmojiKey: Bool {
+-        get { defaults?.object(forKey: Key.emojiLettersUnderEmojiKey) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.emojiLettersUnderEmojiKey) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.emojiLetters) ?? (defaults?.object(forKey: Key.emojiLettersUnderEmojiKey) as? Bool ?? false) } // hex-mod v4 patch29
++        nonmutating set { defaults?.set(newValue, forKey: Key.emojiLettersUnderEmojiKey); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.emojiLetters) }
+     }
+ 
+     /// Settings › Experiments › Keyboard themes: the full keyboard draws its own opaque
+@@ -330,20 +334,20 @@
+     /// `experiments.twoThumbSelection`; off, a second finger is ignored as it always was.
+     var twoThumbSelection: Bool {
+         get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.twoThumbSelection) ?? (defaults?.object(forKey: Key.twoThumbSelection) as? Bool ?? false) } // hex-mod v2 键盘侧优先
+-        nonmutating set { defaults?.set(newValue, forKey: Key.twoThumbSelection) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.twoThumbSelection); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.twoThumbSelection) }
+     }
+ 
+     /// hex-mod: 双语候选（主 App 实验页开关；键盘侧另有扩展容器开关，
+     /// 全能签环境以键盘侧为准）。默认关。
+     var bilingualCandidates: Bool {
+-        get { defaults?.object(forKey: Key.bilingualCandidates) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.bilingualCandidates) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.bilingualCandidates) ?? (defaults?.object(forKey: Key.bilingualCandidates) as? Bool ?? false) } // hex-mod v4 patch29
++        nonmutating set { defaults?.set(newValue, forKey: Key.bilingualCandidates); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.bilingualCandidates) }
+     }
+ 
+     /// hex-mod: 双语候选目标语言（BCP 47），默认英文。
+     var bilingualTargetLanguage: String {
+-        get { defaults?.string(forKey: Key.bilingualTargetLanguage) ?? "en" }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.bilingualTargetLanguage) }
++        get { KeyboardLocalSettings.string(forKey: KeyboardLocalSettings.Key.bilingualTargetLanguage) ?? defaults?.string(forKey: Key.bilingualTargetLanguage) ?? "en" } // hex-mod v4 patch29
++        nonmutating set { defaults?.set(newValue, forKey: Key.bilingualTargetLanguage); KeyboardLocalSettings.setString(newValue, forKey: KeyboardLocalSettings.Key.bilingualTargetLanguage) }
+     }
+ 
+     /// Settings › Experiments › Hide word suggestions: the strip above the keys stops suggesting
+@@ -355,7 +359,7 @@
+     /// Stored as `experiments.hideWordSuggestions`; off, the strip suggests exactly as it did.
+     var hideWordSuggestions: Bool {
+         get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.hideWordSuggestions) ?? (defaults?.object(forKey: Key.hideWordSuggestions) as? Bool ?? false) } // hex-mod v2 键盘侧优先
+-        nonmutating set { defaults?.set(newValue, forKey: Key.hideWordSuggestions) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.hideWordSuggestions); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.hideWordSuggestions) }
+     }
+ 
+     /// Settings › Keyboard › Swipe typing: slide through a word's letters to type it, on the
+@@ -365,7 +369,7 @@
+     /// true is on and false off, so testers who turned it off keep it off.
+     var swipeTyping: Bool {
+         get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.swipeTyping) ?? (defaults?.object(forKey: Key.swipeTyping) as? Bool ?? true) } // hex-mod v2 键盘侧优先
+-        nonmutating set { defaults?.set(newValue, forKey: Key.swipeTyping) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.swipeTyping); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.swipeTyping) }
+     }
+ 
+     /// Settings › Experiments › Swipe typing in more languages: a swipe reads the layout
+@@ -373,8 +377,8 @@
+     /// `swipesIn(_:)`). Off by default, like every experiment. Stored as
+     /// `experiments.swipeMoreLanguages`; off, only English and Spanish swipe as before.
+     var swipeMoreLanguages: Bool {
+-        get { defaults?.object(forKey: Key.swipeMoreLanguages) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.swipeMoreLanguages) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.swipeMoreLanguages) ?? (defaults?.object(forKey: Key.swipeMoreLanguages) as? Bool ?? false) } // hex-mod v4 patch29
++        nonmutating set { defaults?.set(newValue, forKey: Key.swipeMoreLanguages); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.swipeMoreLanguages) }
+     }
+ 
+     /// Settings › Experiments › Delete swiped words letter by letter: delete right after a swipe
+@@ -384,8 +388,8 @@
+     /// Off by default, like every experiment. Stored as
+     /// `experiments.swipeDeleteLetterByLetter`; off, delete takes the whole word back as before.
+     var deletesSwipedWordsLetterByLetter: Bool {
+-        get { defaults?.object(forKey: Key.swipeDeleteLetterByLetter) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.swipeDeleteLetterByLetter) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.deletesSwipedLetterByLetter) ?? (defaults?.object(forKey: Key.swipeDeleteLetterByLetter) as? Bool ?? false) } // hex-mod v4 patch29
++        nonmutating set { defaults?.set(newValue, forKey: Key.swipeDeleteLetterByLetter); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.deletesSwipedLetterByLetter) }
+     }
+ 
+     /// Settings › Keyboard › Hex key: Right (false, the default) or Left. Left puts the Hex key
+@@ -402,7 +406,7 @@
+     /// row below stays where it was (`KeyboardMetrics.withNumberRow`).
+     var numberRow: Bool {
+         get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.numberRow) ?? (defaults?.bool(forKey: Key.numberRow) ?? false) } // hex-mod v2
+-        nonmutating set { defaults?.set(newValue, forKey: Key.numberRow) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.numberRow); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.numberRow) }
+     }
+ 
+     /// Settings › Experiments › Join the keyboard when unfolded: on the Duo unfolded and held
+@@ -415,7 +419,7 @@
+         // 键盘侧设置里明确选择分开时才分开。键盘侧存储优先，主 App 的实验开关在
+         // 全能签环境下读不到，不再作为回退（旧回退默认关是 v2 真机仍分开的根因）。
+         get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.joinsKeyboard) ?? true }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.joinKeyboardWhenUnfolded) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.joinKeyboardWhenUnfolded); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.joinsKeyboard) } // hex-mod v4 patch29
+     }
+ 
+     /// Settings › Experiments › Dvorak punctuation keys (off by default): English's Dvorak
+@@ -423,7 +427,7 @@
+     /// bar, which type `<`, `>` and `:` with shift. Stored as `experiments.dvorakPunctuation`.
+     var dvorakPunctuation: Bool {
+         get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.dvorakPunctuation) ?? (defaults?.bool(forKey: Key.dvorakPunctuation) ?? false) } // hex-mod v2
+-        nonmutating set { defaults?.set(newValue, forKey: Key.dvorakPunctuation) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.dvorakPunctuation); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.dvorakPunctuation) }
+     }
+ 
+     /// Settings › Experiments › Comma and period keys (off by default): a comma just left of the
+@@ -432,7 +436,7 @@
+     /// aren't added again. Stored as `experiments.commaPeriodKeys`.
+     var commaPeriodKeys: Bool {
+         get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.commaPeriodKeys) ?? (defaults?.bool(forKey: Key.commaPeriodKeys) ?? false) } // hex-mod v2
+-        nonmutating set { defaults?.set(newValue, forKey: Key.commaPeriodKeys) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.commaPeriodKeys); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.commaPeriodKeys) }
+     }
+ 
+     // hex-pinyin
+@@ -448,7 +452,7 @@
+     /// `experiments.quickAccents`.
+     var quickAccents: Bool {
+         get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.quickAccents) ?? (defaults?.bool(forKey: Key.quickAccents) ?? false) } // hex-mod v2
+-        nonmutating set { defaults?.set(newValue, forKey: Key.quickAccents) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.quickAccents); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.quickAccents) }
+     }
+ 
+     /// Settings › Experiments › Emoji shortcodes: the strip offers emoji for a ":name" typed
+@@ -459,7 +463,7 @@
+     /// `experiments.emojiShortcodes`.
+     var emojiShortcodes: Bool {
+         get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.emojiShortcodes) ?? (defaults?.object(forKey: Key.emojiShortcodes) as? Bool ?? false) } // hex-mod v2 键盘侧优先
+-        nonmutating set { defaults?.set(newValue, forKey: Key.emojiShortcodes) }
++        nonmutating set { defaults?.set(newValue, forKey: Key.emojiShortcodes); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.emojiShortcodes) }
+     }
+ 
+     /// Settings › Keyboard › Auto-start: when the dictation bar starts dictating by itself.
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -133,6 +133,7 @@
+     private let undoChip = UIButton(type: .custom)
+     private let slotButtons: [SlotButton] = [SlotButton(), SlotButton(), SlotButton()]
+     private var currentSuggestions: [KeyboardSuggestion] = []
++    var modSuggestionTexts: [String] { currentSuggestions.map(\.displayText) } // hex-mod v4 patch29
+     private var showsUndo = false
+     private var statusText: String?
+     private var clipboard: KeyboardClipboardOffer?
+--- a/ios/HEXShared/FullKeyboard/TypingJournal.swift
++++ b/ios/HEXShared/FullKeyboard/TypingJournal.swift
+@@ -35,8 +35,8 @@
+     /// language you typed or dictated them in. Off by default, like every experiment: one
+     /// shared list and one shared learning, exactly as before.
+     var learnsPerLanguage: Bool {
+-        get { defaults?.bool(forKey: Key.learnsPerLanguage) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.learnsPerLanguage) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.learnsPerLanguage) ?? defaults?.bool(forKey: Key.learnsPerLanguage) ?? false } // hex-mod v4 patch29
++        nonmutating set { defaults?.set(newValue, forKey: Key.learnsPerLanguage); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.learnsPerLanguage) }
+     }
+ 
+     /// Learned dictation fixes you switched off in Typing insights (their ids).
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -166,6 +166,7 @@
+     var clipboardHistoryPanel: ClipboardHistoryPanelView?
+     // hex-mod: 工具栏编辑/计算器/翻译面板。
+     var toolbarEditPanel: ToolbarEditPanelView?
++    var onPinyinClearRequested: (() -> Void)? // hex-mod v4 patch29: 宿主释放 Rime 会话后清除学习词
+     // hex-mod v2: 「更多」展开面板（未固定工具）。
+     var toolExpandPanel: ToolExpandPanelView?
+     var calculatorPanel: CalculatorPanelView?
+@@ -1639,6 +1640,7 @@
+             self.refreshReturnKey() // hex-mod v4: 回车发送开关即时生效
+             self.setNeedsLayout()
+         }
++        panel.onClearPinyinLearned = { [weak self] in self?.onPinyinClearRequested?() } // hex-mod v4 patch29
+         panel.onClose = { [weak self] in self?.closeToolbarEditPanel() }
+         panel.frame = clipboardHistoryPanelFrame
+         addSubview(panel)
+@@ -1746,6 +1748,34 @@
+         if let calcSuggestion { _ = acceptCalcSuggestion(calcSuggestion) }
+     }
+ 
++    // hex-mod v4 patch29: 实验功能验证探针。
++    var modBottomRowLabels: [String] {
++        let keys = engine.layout.keys
++        guard let maxRow = keys.map(\.row).max() else { return [] }
++        return keys.filter { $0.row == maxRow }.sorted { $0.frame.minX < $1.frame.minX }.map(\.label)
++    }
++    var modHidesWordSuggestions: Bool { hidesWordSuggestions }
++    var modSuggestionTexts: [String] { stripView.modSuggestionTexts }
++    var modSwipeActive: Bool { plane.swipe != nil }
++    func modEmojiLettersAlignment() -> (abc: CGFloat, emoji: CGFloat)? {
++        guard let panel = emojiPanel, let emojiKey = engine.layout.key(.emoji) else { return nil }
++        let abc = panel.convert(panel.modLettersKeyFrame, to: self)
++        return (abc.midX, emojiKey.frame.midX)
++    }
++    func modSnapshotRefreshStrip() { refreshStrip() }
++
++    // hex-mod v4 patch29: 模拟器验证——造一个假 userdb 文件，清除后应消失。
++    func modSnapshotClearPinyinLearned() -> Bool {
++        let files = FileManager.default
++        guard let local = files.urls(for: .libraryDirectory, in: .userDomainMask).first else { return false }
++        let dir = local.appendingPathComponent("Rime", isDirectory: true)
++        try? files.createDirectory(at: dir, withIntermediateDirectories: true)
++        let marker = dir.appendingPathComponent("snapshot.userdb.txt")
++        try? Data("x".utf8).write(to: marker)
++        let existed = files.fileExists(atPath: marker.path)
++        onPinyinClearRequested?()
++        KeyboardLocalSettings.clearPinyinLearnedData()
++        return existed && !files.fileExists(atPath: marker.path)
+     }
+ 
+     private var clipboardHistoryPanelFrame: CGRect {
+--- a/ios/HEXShared/MultilingualParakeetSettings.swift
++++ b/ios/HEXShared/MultilingualParakeetSettings.swift
+@@ -28,8 +28,9 @@
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        // hex-mod v4 patch29: 键盘侧存储优先（全能签下 App Group 不通时键盘内开关生效）。
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.multilingualParakeet) ?? defaults?.bool(forKey: Self.enabledKey) ?? false }
++        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.multilingualParakeet) }
+     }
+ 
+     /// Turned off by the person, as stored: never set reads false here, and so does an App
+--- a/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
++++ b/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
+@@ -13,6 +13,8 @@
+         #endif
+         // hex-mod: 全能签企业签名会破坏 App Group，键盘读不到主 App 写下的开关。
+         // 未写过该键时默认开（开箱可用）；只有明确存了 false 才关。
++        // hex-mod v4 patch29: 键盘侧存储优先（键盘设置面板可关）。
++        if let local = KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.pinyinKeyboard) { return local }
+         return defaults?.object(forKey: key) as? Bool ?? true
+     }
+ 
+--- a/ios/HEXShared/TwoLanguageDictationSettings.swift
++++ b/ios/HEXShared/TwoLanguageDictationSettings.swift
+@@ -16,8 +16,9 @@
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        // hex-mod v4 patch29: 键盘侧存储优先（全能签下 App Group 不通时键盘内开关生效）。
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.twoLanguageDictation) ?? defaults?.bool(forKey: Self.enabledKey) ?? false }
++        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.twoLanguageDictation) }
+     }
+ 
+     /// Simulator scenes pass `--experiment-two-language-dictation` to turn the experiment on.
+--- a/ios/HEXShared/VoiceIsolationSettings.swift
++++ b/ios/HEXShared/VoiceIsolationSettings.swift
+@@ -16,8 +16,9 @@
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        // hex-mod v4 patch29: 键盘侧存储优先（全能签下 App Group 不通时键盘内开关生效）。
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.voiceIsolation) ?? defaults?.bool(forKey: Self.enabledKey) ?? false }
++        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.voiceIsolation) }
+     }
+ 
+     /// Simulator scenes pass `--experiment-voice-isolation` to turn the experiment on.
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -347,6 +347,11 @@
+     shot kb-calc-fold.png 1 ${S}mod-calculator
+     shot kb-calc-candidate.png 3 ${S}mod-calc-candidate --pinyin-inner-layout
+     shot kb-calc-candidate-fold.png 1 ${S}mod-calc-candidate
++    # hex-mod v4 patch29: 实验功能逐项断言 + 展开合并开/关。
++    shot kb-experiments.png 3 ${S}mod-experiments --pinyin-inner-layout
++    shot kb-experiments-fold.png 1 ${S}mod-experiments
++    shot kb-join-on.png 3 ${S}mod-join-on --pinyin-inner-layout
++    shot kb-join-off.png 3 ${S}mod-join-off --pinyin-inner-layout
+ 
+     # Gate 6: CPU sampling (host-side process cputime)
+     cpu_sample() {
