@@ -237,12 +237,19 @@ final class CalculatorPanelView: UIView {
             resultLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
             resultLabel.heightAnchor.constraint(equalToConstant: 22),
             grid.topAnchor.constraint(equalTo: resultLabel.bottomAnchor, constant: 8),
-            grid.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            grid.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            // hex-mod v3: 宽屏时网格居中限宽，按键尺寸保持原版比例。
+            grid.centerXAnchor.constraint(equalTo: centerXAnchor),
+            grid.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12),
+            grid.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+            grid.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+            grid.widthAnchor.constraint(equalTo: widthAnchor, constant: -24).withPriority(750),
             // hex-mod v2: 网格底边锚到底部按钮行，行高均分填满，不再塌陷重叠。
             grid.bottomAnchor.constraint(equalTo: bottom.topAnchor, constant: -8),
-            bottom.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12),
-            bottom.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12),
+            bottom.centerXAnchor.constraint(equalTo: centerXAnchor),
+            bottom.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 12),
+            bottom.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -12),
+            bottom.widthAnchor.constraint(lessThanOrEqualToConstant: 560),
+            bottom.widthAnchor.constraint(equalTo: widthAnchor, constant: -24).withPriority(750),
             bottom.heightAnchor.constraint(equalToConstant: 44),
             bottom.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10),
         ])
@@ -261,7 +268,7 @@ final class CalculatorPanelView: UIView {
         button.titleLabel?.lineBreakMode = .byTruncatingTail
         button.backgroundColor = style.key
         let operators: Set<String> = ["÷", "×", "-", "+", "%", "C", "⌫", "(", ")"]
-        button.setTitleColor(operators.contains(title) ? style.accent : style.text, for: .normal)
+        button.setTitleColor(operators.contains(title) ? style.accent : style.keyText, for: .normal)
         button.layer.cornerRadius = 10
         button.heightAnchor.constraint(greaterThanOrEqualToConstant: 36).isActive = true
         button.addTarget(self, action: #selector(keyTapped(_:)), for: .touchUpInside)

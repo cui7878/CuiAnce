@@ -255,7 +255,7 @@ final class T9PanelView: UIView {
         let button = UIButton(type: .system)
         var title = AttributedString(main)
         title.font = .systemFont(ofSize: 20, weight: .medium)
-        title.foregroundColor = style.text
+        title.foregroundColor = style.keyText
         if !sub.isEmpty {
             var subText = AttributedString("\n" + sub)
             subText.font = .systemFont(ofSize: 10)
@@ -281,7 +281,7 @@ final class T9PanelView: UIView {
             button.setTitle(syllable, for: .normal)
             button.titleLabel?.font = .systemFont(ofSize: 15)
             button.backgroundColor = style.card
-            button.setTitleColor(style.text, for: .normal)
+            button.setTitleColor(style.keyText, for: .normal)
             button.layer.cornerRadius = 8
             button.contentEdgeInsets = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
             button.addTarget(self, action: #selector(syllableTapped(_:)), for: .touchUpInside)

@@ -72,7 +72,7 @@ final class ClipboardHistoryPanelView: UIView, UITableViewDataSource, UITableVie
 
         codeButton.titleLabel?.font = .systemFont(ofSize: 14, weight: .semibold)
         codeButton.backgroundColor = style.key
-        codeButton.setTitleColor(style.text, for: .normal)
+        codeButton.setTitleColor(style.keyText, for: .normal)
         codeButton.layer.cornerRadius = 10
         codeButton.isHidden = true
         codeButton.addTarget(self, action: #selector(codeTapped), for: .touchUpInside)

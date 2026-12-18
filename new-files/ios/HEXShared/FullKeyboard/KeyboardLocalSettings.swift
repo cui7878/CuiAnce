@@ -90,25 +90,50 @@ nonisolated enum KeyboardLocalSettings {
     }
 }
 
-// hex-mod v2: 新增功能面板（计算器/剪贴板/翻译/设置/展开面板）的配色跟随
-// 当前键盘主题，与原版键盘设计语言一致；自动主题时用系统色。
+// hex-mod v3: 新增功能面板（计算器/剪贴板/翻译/设置/展开面板）的配色与
+// 原版键盘一致——背景跟随系统外观（浅色浅灰、深色深灰，禁止主题色/纯黑
+// 铺底），主题色只染按键与强调色；非 mod 主题沿用其自身配色。
 @MainActor
 struct PanelStyle {
     var background: UIColor
     var card: UIColor
     var key: UIColor
+    /// hex-mod v3: 按键底色上的字色（mod 主题按键为深色，字色恒为浅色）。
+    var keyText: UIColor = .label
     var text: UIColor
     var secondaryText: UIColor
     var separator: UIColor
     var accent: UIColor
 
+    /// hex-mod v3: 由 FullKeyboardView.applyAppearance 同步的键盘外观
+    /// （键盘扩展里 UITraitCollection.current 不可靠）。
+    static var appearanceIsDark: Bool?
+
     static func current() -> PanelStyle {
-        if let colors = KeyboardThemeStore.shared.effectiveTheme.colors {
+        let theme = KeyboardThemeStore.shared.effectiveTheme
+        // hex-mod v3: mod 主题（深棕/墨青）面板底色跟随外观，与原版键盘底色
+        // 同一逻辑（FullKeyboardPalette.backdrop）；按键仍用主题色。
+        if theme.keepsSystemBackground, let colors = theme.colors {
+            let isDark = appearanceIsDark ?? (UITraitCollection.current.userInterfaceStyle == .dark)
+            let palette = FullKeyboardPalette(isDark: isDark, theme: theme)
+            return PanelStyle(
+                background: palette.backdrop,
+                card: palette.popupFill,
+                key: colors.keyFill,
+                keyText: palette.keyText,
+                text: palette.textBase,
+                secondaryText: palette.textMuted,
+                separator: palette.separator,
+                accent: colors.actionFill
+            )
+        }
+        if let colors = theme.colors {
             let ink: UIColor = colors.isDark ? .white : .black
             return PanelStyle(
                 background: colors.background,
                 card: colors.popupFill,
                 key: colors.keyFill,
+                keyText: ink,
                 text: ink,
                 secondaryText: ink.withAlphaComponent(0.62),
                 separator: ink.withAlphaComponent(0.14),

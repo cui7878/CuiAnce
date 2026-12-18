@@ -111,7 +111,7 @@ final class TranslatePanelView: UIView {
         button.setTitle(title, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 15, weight: .semibold)
         button.backgroundColor = style.key
-        button.setTitleColor(style.text, for: .normal)
+        button.setTitleColor(style.keyText, for: .normal)
         button.layer.cornerRadius = 10
         button.addTarget(self, action: action, for: .touchUpInside)
     }
