@@ -1,0 +1,19 @@
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -388,6 +388,7 @@
+     }
+ 
+     private func runDictationLoop() {
++        let target = self.target
+         guard let typing = LiveFieldTyping(target: target) else { return }
+         func cycle() {
+             for words in ["你", "你好", "你好世", "你好世界"] { typing.show(words) }
+@@ -609,7 +610,7 @@
+ 
+         // 语音隔离（音频会话模式断言）
+         VoiceIsolationSettings().isEnabled = true
+-        let backend = AudioBackend()
++        let backend = SystemAudioManager()
+         try? backend.configureAudioSession(recordingFrom: nil)
+         let voiceOn = AVAudioSession.sharedInstance().mode == .voiceChat
+         VoiceIsolationSettings().isEnabled = false
