@@ -55,6 +55,9 @@ jobs:
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
           APP=$(find build/sim-dd -name 'LinkParse.app' -path '*iphonesimulator*' | head -1)
           echo "SIM APP: $APP"
+          git clone --depth 1 https://github.com/ChrisThoma/devicehubctl.git /tmp/devicehubctl
+          (cd /tmp/devicehubctl && swift build -c release)
+          DHC=/tmp/devicehubctl/.build/release/devicehubctl
           xcrun simctl list devices available | tee sim-shots/devices.txt
           DUO=$(xcrun simctl list devices available | grep -i 'duo' | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
           echo "DUO UDID: $DUO"
@@ -63,11 +66,18 @@ jobs:
           xcrun simctl install "$DUO" "$APP"
           xcrun simctl launch "$DUO" com.xolny.linkparse
           sleep 5
-          xcrun simctl io "$DUO" screenshot --display=3 sim-shots/inner.png || xcrun simctl io "$DUO" screenshot sim-shots/inner.png
-          xcrun simctl io "$DUO" screenshot --display=1 sim-shots/folded.png || true
           DATA=$(xcrun simctl get_app_container "$DUO" com.xolny.linkparse data)
-          cp "$DATA/Documents/geometry.json" sim-shots/geometry.json || echo "geometry.json missing" | tee sim-shots/geometry-missing.txt
-          cat sim-shots/geometry.json || true
+          cp "$DATA/Documents/geometry.json" sim-shots/geometry-folded.json || echo "geometry-folded missing" | tee sim-shots/geometry-folded-missing.txt
+          xcrun simctl io "$DUO" screenshot --display=1 sim-shots/folded.png || true
+          "$DHC" "$DUO" hinge 180 3
+          sleep 5
+          xcrun simctl io "$DUO" screenshot --display=3 sim-shots/inner.png || xcrun simctl io "$DUO" screenshot sim-shots/inner.png
+          cp "$DATA/Documents/geometry.json" sim-shots/geometry-inner.json || echo "geometry-inner missing" | tee sim-shots/geometry-inner-missing.txt
+          "$DHC" "$DUO" hinge 0 3 || true
+          sleep 3
+          cp "$DATA/Documents/geometry.json" sim-shots/geometry.json || true
+          cat sim-shots/geometry-inner.json || true
+          cat sim-shots/geometry-folded.json || true
           ls -lh sim-shots/
 
       - name: Build unsigned archive
