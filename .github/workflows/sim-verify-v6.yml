@@ -1,0 +1,69 @@
+name: Simulator Verify (HexPinyin Lite Mod)
+
+# 在 iOS Simulator 上构建并截图验证五项必修：
+# 主 App 展开全宽 / 键盘底色按原版 / 展开合并键盘 / 面板排版 / 双行候选。
+# 设备近似：iPhone 17 Pro Max ≈ Duo 折叠，iPad Pro 13-inch ≈ Duo 展开宽度；
+# 键盘场景另用 --pinyin-inner-layout 精确注入 Duo 展开几何 951×669。
+# 截图作为 artifact sim-shots 上传。
+# v6 修订（2026-12-18 晚）：boot() 诊断输出改走 stderr，命令替换只捕获 UDID（本地桩模拟验证）；其余同 v5。
+# v2 修订（2026-12-18 晚）：macos-26 runner 连续两次未抢到（容量），改 macos-15；
+# 自动选最新 Xcode 26（若有）；设备名动态挑选（17 Pro Max / Pro Max / 任意 iPhone，
+# iPad Pro 13 / Pro / 任意 iPad），截图失败也上传已有图便于诊断。
+
+on:
+  push:
+    branches: [hexpinyin-lite-mod]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sim-verify:
+    runs-on: macos-26
+    timeout-minutes: 150
+    steps:
+      - name: Checkout mod repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: mod
+
+      - name: Checkout upstream HexPinyin tag
+        uses: actions/checkout@v4
+        with:
+          repository: kikozheng27-creator/HexPinyin
+          ref: v9.0.0-pinyin.20261204
+          path: hex
+
+      - name: Select newest Xcode 26 if available
+        run: |
+          XC=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
+          xcodebuild -version
+          xcrun simctl list devices available | head -n 60
+
+      - name: Apply mod patches and new files
+        working-directory: hex
+        run: |
+          set -euo pipefail
+          for p in ../mod/patches/*.patch; do
+            echo "== $p"
+            git apply --whitespace=nowarn "$p"
+          done
+          cp -R ../mod/new-files/ios/. ios/
+          git status --short
+
+      - name: Prepare third_party at locked commits
+        run: |
+          set -euo pipefail
+          mkdir -p third_party
+          while IFS=$'\t' read -r path url commit _rest; do
+            case "$path" in ''|'#'*|asset) continue ;; esac
+            echo "== $path @ $commit"
+            git clone --quiet "$url" "third_party/$path"
+            git -C "third_party/$path" checkout --quiet "$commit"
+          done < hex/pinyin/third-party.lock
+          (cd third_party/librime && bash install-boost.sh)
+          mkdir -p third_party/models/octagram
+          curl -fsSL --retry 3 -o third_party/models/octagram/zh-hans-t-essay-bgw-compact.gram \
+            "https://github.com/lotem/rime-octagram-data/releases/download/20260712/zh-hans-t-essay-bgw-compact.gram"
