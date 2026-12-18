@@ -1,0 +1,332 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 42eac7e..e866a32 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -44,6 +44,8 @@ final class PinyinSnapshotCanvas: UIView {
+         } else {
+             autocorrect = nil
+         }
++        // hex-mod v3: 模拟器验证场景的启动参数——主题/合并/双行种子。
++        Self.applyModLaunchArguments()
+         keyboard = FullKeyboardView(model: model, target: target, autocorrect: autocorrect)
+         if autocorrect != nil { keyboard.engine.autocorrect.setVocabulary([]) }
+         let language: KeyboardLanguage = state.hasPrefix("regression-") ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin
+@@ -127,6 +129,24 @@ final class PinyinSnapshotCanvas: UIView {
+         writeGeometry(scale: scale)
+     }
+ 
++    /// hex-mod v3: --mod-theme <rawValue> 选主题；--mod-joins on|off 写键盘侧
++    /// 合并开关；--mod-bilingual-seed 写入双行候选缓存种子并开启双行。
++    private static func applyModLaunchArguments() {
++        let args = ProcessInfo.processInfo.arguments
++        if let i = args.firstIndex(of: "--mod-theme"), i + 1 < args.count,
++           let theme = KeyboardTheme(rawValue: args[i + 1]) {
++            KeyboardThemeStore.shared.select(theme)
++        }
++        if let i = args.firstIndex(of: "--mod-joins"), i + 1 < args.count {
++            KeyboardLocalSettings.setBool(args[i + 1] == "on", forKey: KeyboardLocalSettings.Key.joinsKeyboard)
++        }
++        if args.contains("--mod-bilingual-seed") {
++            BilingualSettingsStore.shared.setEnabled(true)
++            BilingualSettingsStore.shared.store(
++                ["你好": "hello", "你": "you", "拟": "plan"], language: "en")
++        }
++    }
++
+     private func tap(_ kind: KeyKind) {
+         guard let key = keyboard.engine.layout.key(kind) else {
+             preconditionFailure("Snapshot key missing: \(kind)")
+@@ -142,7 +162,9 @@ final class PinyinSnapshotCanvas: UIView {
+ 
+     private func applyScenario() {
+         let engine = keyboard.engine
+-        switch state {
++        // hex-mod v3: 场景名可带 -dark 后缀（深色外观由外层 preferredColorScheme 决定）。
++        let scenario = state.hasSuffix("-dark") ? String(state.dropLast("-dark".count)) : state
++        switch scenario {
+         case "idle", "regression-english":
+             break
+         case "composing", "expanded", "expanded-paged":
+@@ -173,6 +195,17 @@ final class PinyinSnapshotCanvas: UIView {
+             keyboard.openEmojiPanel()
+         case "regression-suggestions":
+             type("hell")
++        // hex-mod v3: 模拟器逐项验证场景。
++        case "mod-typing", "mod-bilingual", "mod-joined", "mod-split":
++            type("nihao")
++        case "mod-settings":
++            keyboard.openToolbarEditPanel()
++        case "mod-calculator":
++            keyboard.openCalculatorPanel()
++        case "mod-translate":
++            keyboard.openTranslatePanel()
++        case "mod-clipboard":
++            keyboard.openClipboardHistoryPanel()
+         default:
+             preconditionFailure("Unknown keyboard snapshot: \(state)")
+         }
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardPalette.swift b/ios/HEXShared/FullKeyboard/FullKeyboardPalette.swift
+index d629bae..76b9bcd 100644
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardPalette.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardPalette.swift
+@@ -15,16 +15,20 @@ struct FullKeyboardPalette: Equatable {
+ 
+     init(isDark: Bool, theme: KeyboardTheme = .automatic) {
+         self.theme = theme
+-        // A theme decides light or dark for itself: White is light whatever the field asked
+-        // for, and every dark theme is dark.
+-        self.isDark = theme.colors?.isDark ?? isDark
++        // hex-mod v3: the mod themes （深棕/墨青） keep the original keyboard background —
++        // the system platter follows the field's appearance exactly as Automatic does —
++        // and tint only the keys. Every other theme decides light or dark for itself:
++        // White is light whatever the field asked for, and every dark theme is dark.
++        self.isDark = theme.keepsSystemBackground ? isDark : (theme.colors?.isDark ?? isDark)
+     }
+ 
+     /// The theme's colours, nil for Automatic.
+     private var colors: KeyboardThemeColors? { theme.colors }
+ 
+     /// The keyboard draws an opaque panel behind its keys instead of showing iOS's glass.
+-    var drawsOwnBackground: Bool { theme.colors != nil }
++    /// hex-mod v3: the mod themes never draw their own panel — iOS's glass platter shows
++    /// through, light grey in light appearance and dark in dark, as the original does.
++    var drawsOwnBackground: Bool { theme.colors != nil && !theme.keepsSystemBackground }
+ 
+     static func isDark(traits: UITraitCollection) -> Bool {
+         traits.userInterfaceStyle == .dark
+@@ -41,7 +45,16 @@ struct FullKeyboardPalette: Equatable {
+ 
+     /// The panel behind the keys: a stand-in for the system Liquid Glass platter in standalone
+     /// snapshot scenes, or a theme's own opaque background.
+-    var backdrop: UIColor { colors?.background ?? (isDark ? Self.rgb(0x17181A) : Self.rgb(0xDFE1E6)) }
++    var backdrop: UIColor {
++        // hex-mod v3: mod themes use the appearance-based stand-in, never a fixed black.
++        if theme.keepsSystemBackground { return isDark ? Self.rgb(0x17181A) : Self.rgb(0xDFE1E6) }
++        return colors?.background ?? (isDark ? Self.rgb(0x17181A) : Self.rgb(0xDFE1E6))
++    }
++
++    /// hex-mod v3: key glyphs stay light on the mod themes' dark keys in either
++    /// appearance, while strip and candidate ink follow the appearance (textBase).
++    var keyText: UIColor { theme.keepsSystemBackground ? .white : textBase }
++    var keyTextMuted: UIColor { theme.keepsSystemBackground ? UIColor(white: 1, alpha: 0.62) : textMuted }
+ 
+     var textBase: UIColor { isDark ? .white : .black }
+     var textMuted: UIColor { isDark ? UIColor(white: 1, alpha: 0.56) : Self.rgb(0x525763) }
+@@ -60,16 +73,30 @@ struct FullKeyboardPalette: Equatable {
+     var spaceHeldFill: UIColor { colors?.spaceHeldFill ?? (isDark ? UIColor(white: 1, alpha: 0.1) : Self.rgb(0xF2F2F7)) }
+     /// Secondary fill for non-key chips and the recording panel's cancel pill.
+     var functionFill: UIColor { isDark ? UIColor(white: 1, alpha: 0.09) : UIColor(white: 0, alpha: 0.065) }
+-    var keyShadow: UIColor { colors?.keyShadow ?? .clear }
++    var keyShadow: UIColor {
++        // hex-mod v3: dark mod keys on the light platter keep a soft shadow, as white
++        // keys do on Apple's light keyboard.
++        if theme.keepsSystemBackground { return isDark ? .clear : UIColor(white: 0, alpha: 0.18) }
++        return colors?.keyShadow ?? .clear
++    }
+ 
+     /// Opaque so balloons and menus float cleanly over the strip and neighbouring keys.
+-    var popupFill: UIColor { colors?.popupFill ?? (isDark ? Self.rgb(0x4E5056) : .white) }
++    var popupFill: UIColor {
++        if theme.keepsSystemBackground { return isDark ? Self.rgb(0x4E5056) : .white }
++        return colors?.popupFill ?? (isDark ? Self.rgb(0x4E5056) : .white)
++    }
+     /// The key pop-up's and the accent callout's bubble: white, or in dark Apple's neutral grey
+     /// (63 at its top, lightening downward).
+-    var bubbleFill: UIColor { colors?.bubbleFill ?? (isDark ? Self.rgb(0x3F3F41) : .white) }
++    var bubbleFill: UIColor {
++        if theme.keepsSystemBackground { return isDark ? Self.rgb(0x3F3F41) : .white }
++        return colors?.bubbleFill ?? (isDark ? Self.rgb(0x3F3F41) : .white)
++    }
+     var bubbleShadow: UIColor { UIColor(white: 0, alpha: isDark ? 0.3 : 0.1) }
+     /// The accent callout's selected option: a grey square behind it (227, 227, 230; 87 in dark).
+-    var accentSelectFill: UIColor { colors?.accentSelectFill ?? (isDark ? Self.rgb(0x57575A) : Self.rgb(0xE3E3E6)) }
++    var accentSelectFill: UIColor {
++        if theme.keepsSystemBackground { return isDark ? Self.rgb(0x57575A) : Self.rgb(0xE3E3E6) }
++        return colors?.accentSelectFill ?? (isDark ? Self.rgb(0x57575A) : Self.rgb(0xE3E3E6))
++    }
+     var popupBorder: UIColor { isDark ? UIColor(white: 1, alpha: 0.14) : UIColor(white: 0, alpha: 0.08) }
+     var popupShadow: UIColor { UIColor(white: 0, alpha: isDark ? 0.42 : 0.18) }
+ 
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+index c7c8bbb..aac223c 100644
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -411,8 +411,10 @@ struct FullKeyboardSettings {
+     /// at the same row heights and unfoldedTall's side inset. Off by default. Stored as
+     /// `experiments.joinKeyboardWhenUnfolded`.
+     var joinsKeyboardWhenUnfolded: Bool {
+-        // hex-mod v2: 键盘侧开关优先（展开时合并键盘，键盘内设置即时生效）。
+-        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.joinsKeyboard) ?? (defaults?.bool(forKey: Key.joinKeyboardWhenUnfolded) ?? false) }
++        // hex-mod v3: 展开时默认合并为完整键盘（与原版展开形态一致）；只有用户在
++        // 键盘侧设置里明确选择分开时才分开。键盘侧存储优先，主 App 的实验开关在
++        // 全能签环境下读不到，不再作为回退（旧回退默认关是 v2 真机仍分开的根因）。
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.joinsKeyboard) ?? true }
+         nonmutating set { defaults?.set(newValue, forKey: Key.joinKeyboardWhenUnfolded) }
+     }
+ 
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+CustomKey.swift b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+CustomKey.swift
+index 3488f86..fe226de 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+CustomKey.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+CustomKey.swift
+@@ -5,10 +5,10 @@ extension KeyboardKeyPlaneView {
+     func drawCustomKeyLabel(in frame: CGRect, palette: FullKeyboardPalette) {
+         let text = engine.customKeyText
+         let font = PinyinPunctuationGlyph.fittedFont(text, font: .systemFont(ofSize: 19), width: max(1, frame.width - 6))
+-        drawText(text, in: frame, font: font, color: palette.textBase)
++        drawText(text, in: frame, font: font, color: palette.keyText)
+         if engine.customKeyShowsOpenGlyph {
+             let corner = CGRect(x: frame.maxX - 13, y: frame.minY + 3, width: 10, height: 10)
+-            drawSymbol("arrow.up.right", in: corner, color: palette.textMuted, pointSize: 8)
++            drawSymbol("arrow.up.right", in: corner, color: palette.keyTextMuted, pointSize: 8)
+         }
+     }
+ }
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+Pinyin.swift b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+Pinyin.swift
+index bd25c5b..c01c81e 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+Pinyin.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView+Pinyin.swift
+@@ -21,7 +21,7 @@ extension KeyboardKeyPlaneView {
+     }
+ 
+     func drawPinyinSpaceLabel(in frame: CGRect, palette: FullKeyboardPalette) {
+-        let color = palette.isDark ? palette.textMuted : UIColor(white: 0.72, alpha: 1)
++        let color = palette.theme.keepsSystemBackground ? palette.keyTextMuted : (palette.isDark ? palette.textMuted : UIColor(white: 0.72, alpha: 1))
+         let attributes: [NSAttributedString.Key: Any] = [
+             .font: UIFont.systemFont(ofSize: 11),
+             .foregroundColor: color,
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
+index c64f017..16c1b34 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
+@@ -133,8 +133,8 @@ final class KeyboardKeyPlaneView: UIView {
+                     let font = UIFont.systemFont(ofSize: 18, weight: .regular)
+                     let half = labelFrame.height / 2
+                     // hex-pinyin
+-                    drawText(shownKeyLabel(upper, key: key, curlQuotes: false), in: CGRect(x: labelFrame.minX, y: labelFrame.minY + 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.textBase)
+-                    drawText(shownKeyLabel(lower, key: key, curlQuotes: false), in: CGRect(x: labelFrame.minX, y: labelFrame.midY - 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.textBase)
++                    drawText(shownKeyLabel(upper, key: key, curlQuotes: false), in: CGRect(x: labelFrame.minX, y: labelFrame.minY + 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.keyText)
++                    drawText(shownKeyLabel(lower, key: key, curlQuotes: false), in: CGRect(x: labelFrame.minX, y: labelFrame.midY - 0.2 * half, width: labelFrame.width, height: half), font: font, color: palette.keyText)
+                     continue
+                 }
+                 var label = shownKeyLabel(engine.keycapLabel(for: key), key: key) // hex-pinyin
+@@ -152,7 +152,7 @@ final class KeyboardKeyPlaneView: UIView {
+                 if !isLandscape, layout.layer == .letters, label.first?.isLetter == true {
+                     drawLetter(label, in: labelFrame, style: style, capital: isUpperLetter)
+                 } else {
+-                    drawText(label, in: labelFrame, font: style.font, color: palette.textBase, yOffset: style.yOffset)
++                    drawText(label, in: labelFrame, font: style.font, color: palette.keyText, yOffset: style.yOffset)
+                 }
+             case .custom: // hex-pinyin
+                 let fill = pressed.contains(.custom) ? palette.functionHeldFill : palette.keyFill // hex-pinyin
+@@ -173,7 +173,7 @@ final class KeyboardKeyPlaneView: UIView {
+                     spaceLabel,
+                     in: labelFrame,
+                     font: .systemFont(ofSize: isLandscape ? 13 : 14.5, weight: .regular),
+-                    color: palette.textMuted
++                    color: palette.keyTextMuted
+                 )
+             case .returnKey:
+                 let isPressed = pressed.contains(.returnKey) && returnIsEnabled
+@@ -191,7 +191,7 @@ final class KeyboardKeyPlaneView: UIView {
+                 } else if activeAction {
+                     .white
+                 } else {
+-                    palette.textBase
++                    palette.keyText
+                 }
+                 context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
+                 guard showGlyphs() else { continue }
+@@ -217,12 +217,12 @@ final class KeyboardKeyPlaneView: UIView {
+                     case .locked: "capslock.fill"
+                     }
+                 }
+-                drawSymbol(symbol, in: labelFrame, color: palette.textBase, pointSize: isLandscape ? 18 : 19, yOffset: isLandscape ? -0.16 : 0.67)
++                drawSymbol(symbol, in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 18 : 19, yOffset: isLandscape ? -0.16 : 0.67)
+             case .delete:
+                 let lit = pressed.contains(.delete)
+                 context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+                 guard showGlyphs() else { continue }
+-                drawSymbol(lit ? "delete.left.fill" : "delete.left", in: labelFrame, color: palette.textBase, pointSize: isLandscape ? 18.5 : 19, yOffset: isLandscape ? -0.16 : 0.33)
++                drawSymbol(lit ? "delete.left.fill" : "delete.left", in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 18.5 : 19, yOffset: isLandscape ? -0.16 : 0.33)
+             case .layerSwitch:
+                 let lit = pressed.contains(key.kind)
+                 context.fillKeycap(frame, fill: lit ? palette.keyHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+@@ -236,12 +236,12 @@ final class KeyboardKeyPlaneView: UIView {
+                     : key.label == "#+=" ? LabelStyle.symbolsPageKey
+                     : LabelStyle(size: 15.5, yOffset: 0)
+                 style = style.scaled(by: labelScale)
+-                drawText(key.label, in: labelFrame, font: style.font, color: palette.textBase, yOffset: style.yOffset)
++                drawText(key.label, in: labelFrame, font: style.font, color: palette.keyText, yOffset: style.yOffset)
+             case .globe:
+                 let lit = pressed.contains(.globe)
+                 context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+                 guard showGlyphs() else { continue }
+-                drawSymbol("globe", in: labelFrame, color: palette.textBase, pointSize: isLandscape ? 16 : 19, yOffset: isLandscape ? 0 : -1)
++                drawSymbol("globe", in: labelFrame, color: palette.keyText, pointSize: isLandscape ? 16 : 19, yOffset: isLandscape ? 0 : -1)
+             case .emoji:
+                 let lit = pressed.contains(.emoji)
+                 let fill = lit ? palette.functionHeldFill : palette.keyFill
+@@ -252,7 +252,7 @@ final class KeyboardKeyPlaneView: UIView {
+                 let lit = pressed.contains(.dismiss)
+                 context.fillKeycap(frame, fill: lit ? palette.functionHeldFill : palette.keyFill, shadow: palette.keyShadow, radius: radius)
+                 guard showGlyphs() else { continue }
+-                drawSymbol("keyboard.chevron.compact.down", in: labelFrame, color: palette.textBase, pointSize: 19, yOffset: 0)
++                drawSymbol("keyboard.chevron.compact.down", in: labelFrame, color: palette.keyText, pointSize: 19, yOffset: 0)
+             }
+         }
+     }
+@@ -284,7 +284,7 @@ final class KeyboardKeyPlaneView: UIView {
+     /// Each key's letter also strays up to about 0.6 pt from that, in a pattern that differs from
+     /// one iPhone to the next, so it isn't modelled.
+     private func drawLetter(_ text: String, in frame: CGRect, style: LabelStyle, capital: Bool) {
+-        let attributes: [NSAttributedString.Key: Any] = [.font: style.font, .foregroundColor: palette.textBase]
++        let attributes: [NSAttributedString.Key: Any] = [.font: style.font, .foregroundColor: palette.keyText]
+         let size = (text as NSString).size(withAttributes: attributes)
+         let nudge: CGFloat = traitCollection.displayScale >= 3 ? (capital ? 0 : 0.17) : (capital ? 0.23 : 0.55)
+         (text as NSString).draw(
+@@ -302,7 +302,7 @@ final class KeyboardKeyPlaneView: UIView {
+     /// wide, its top 0.5 below the centre at the corners and 1.5 in the middle, its bottom an arc
+     /// 6.5 down; teeth a 1 pt band 1 under its top, always the light colour.
+     private func drawEmojiFace(in frame: CGRect, diameter: CGFloat, context: CGContext, keyFill: UIColor) {
+-        let ink = palette.textBase.cgColor
++        let ink = palette.keyText.cgColor
+         context.saveGState()
+         context.translateBy(x: frame.midX, y: frame.midY - 0.67)
+         let k = diameter / 19
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+index 53c387f..daeeffd 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+@@ -42,6 +42,11 @@ nonisolated enum KeyboardTheme: String, CaseIterable, Sendable {
+         case .inkTeal: KeyboardThemeColors.inkTeal
+         }
+     }
++
++    /// hex-mod v3: the mod themes tint only the keys; the keyboard background stays
++    /// the original system platter that follows the appearance (light grey in light
++    /// mode, dark in dark), exactly as Automatic renders.
++    var keepsSystemBackground: Bool { self == .cocoa || self == .inkTeal }
+ }
+ 
+ /// One theme's colours. The hex values are kept rather than UIColors so the type stays an
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index f640713..6449945 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -1040,6 +1040,7 @@ final class FullKeyboardView: UIView {
+         let isDark = appearanceOverride
+             ?? FullKeyboardPalette.isDark(traits: traitCollection)
+         let next = FullKeyboardPalette(isDark: isDark, theme: keyboardTheme)
++        PanelStyle.appearanceIsDark = next.isDark // hex-mod v3
+         // A theme paints its own opaque panel, so the system glass behind the keys never
+         // shows through. The panel, not this view, keeps the glass panel's corners;
+         // Automatic leaves both clear as before.
+@@ -1174,7 +1175,7 @@ final class FullKeyboardView: UIView {
+             statusText: status,
+             clipboard: clipboardOffer,
+             fullAccessHint: showsFullAccessHint && !model.hasFullAccess,
+-            notice: allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? modelNotice ?? bilingualNotice,
++            notice: allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? bilingualNotice ?? modelNotice,
+             candidates: engine.pinyin.candidates,
+             pinyinPanelExpanded: engine.isPinyinPanelExpanded,
+             // hex-mod: 有完全访问才有剪贴板历史入口。
