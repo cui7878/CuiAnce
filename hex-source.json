@@ -3,7 +3,7 @@
   "identifier": "io.github.hexpinyin.lite.mod.source",
   "subtitle": "Hex 拼音 Lite 改版：一键更新源",
   "description": "HexPinyin Lite 改版 IPA 更新源，含中文拼音、剪切板历史、离线翻译、计算器、跨屏传输。",
-  "iconURL": "https://raw.githubusercontent.com/cui7878/CuiAnce/hexpinyin-lite-mod/hex-source-icon.png",
+  "iconURL": "https://github.com/cui7878.png",
   "website": "https://github.com/cui7878/CuiAnce",
   "apps": [
     {
@@ -12,7 +12,7 @@
       "developerName": "Muse",
       "subtitle": "中文拼音 + 听写 + 剪切板 + 翻译",
       "localizedDescription": "HexPinyin Lite 改版：中文拼音默认开（雾凇词库）、中文听写、剪切板历史、离线翻译、计算器、双语候选、跨屏传输、Duo 折叠切换、深棕/墨青主题。未签名 IPA，需用全能签企业证书签名安装。",
-      "iconURL": "https://raw.githubusercontent.com/cui7878/CuiAnce/hexpinyin-lite-mod/hex-source-icon.png",
+      "iconURL": "https://github.com/cui7878.png",
       "tintColor": "2D1509",
       "category": "utilities",
       "versions": [
