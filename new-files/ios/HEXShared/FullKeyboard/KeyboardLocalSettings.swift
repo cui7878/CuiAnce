@@ -23,6 +23,9 @@ nonisolated enum KeyboardLocalSettings {
         static let dictationTranslateTarget = "dictationTranslateTarget"
         static let verificationCodeChip = "verificationCodeChip"
         static let dismissedCodeChangeCount = "dismissedCodeChangeCount"
+        static let heightScale = "heightScale" // hex-mod v4: 键盘高度系数
+        static let liveDictationTyping = "liveDictationTyping" // hex-mod v4
+        static let liveDictationPreview = "liveDictationPreview" // hex-mod v4
     }
 
     /// 当前进程是否为键盘扩展（.appex）。键盘侧设置只在扩展里读写，
@@ -34,6 +37,18 @@ nonisolated enum KeyboardLocalSettings {
     private struct File: Codable {
         var bools: [String: Bool] = [:]
         var strings: [String: String] = [:]
+        var doubles: [String: Double] = [:] // hex-mod v4
+
+        enum CodingKeys: String, CodingKey { case bools, strings, doubles }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            bools = try container.decodeIfPresent([String: Bool].self, forKey: .bools) ?? [:]
+            strings = try container.decodeIfPresent([String: String].self, forKey: .strings) ?? [:]
+            doubles = try container.decodeIfPresent([String: Double].self, forKey: .doubles) ?? [:]
+        }
     }
 
     private static let lock = NSLock()
@@ -87,6 +102,26 @@ nonisolated enum KeyboardLocalSettings {
         var file = loadLocked()
         file.strings[key] = value
         saveLocked(file)
+    }
+
+    // hex-mod v4: 键盘高度系数（0.7–1.3，默认 1.0）。
+    static func double(forKey key: String) -> Double? {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked().doubles[key]
+    }
+
+    static func setDouble(_ value: Double, forKey key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var file = loadLocked()
+        file.doubles[key] = value
+        saveLocked(file)
+    }
+
+    static var heightScale: CGFloat {
+        let value = double(forKey: Key.heightScale) ?? 1.0
+        return CGFloat(min(1.3, max(0.7, value)))
     }
 }
 

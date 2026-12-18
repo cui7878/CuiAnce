@@ -126,13 +126,36 @@ final class BilingualTranslator {
         case unavailable
     }
 
-    /// 批量翻译候选词（中文→目标语言）。先查缓存，缺的走端侧语言包。
+    // hex-mod v4（发热修复）：语言包状态与 TranslationSession 按目标语言缓存复用。
+    // 此前每次候选修订都新建会话并查询语言可用性——每键stroke 的会话 churn
+    // 是键盘发热的主热源。常用词先查内置词典，词典全覆盖时不碰框架。
+    private var statusCache: [String: LanguageAvailability.Status] = [:]
+    private var sessions: [String: TranslationSession] = [:]
+
+    /// 词典即时命中（同步）：缓存 + 内置常用词词典。供打字时先显示。
+    static func immediateHits(words: [String], targetLanguage: String) -> [String: String] {
+        let store = BilingualSettingsStore.shared
+        var result: [String: String] = [:]
+        for word in words {
+            if let hit = store.cached(word, language: targetLanguage) {
+                result[word] = hit
+            } else if targetLanguage == "en", let hit = Self.commonDictionary[word] {
+                result[word] = hit
+            }
+        }
+        return result
+    }
+
+    /// 批量翻译候选词（中文→目标语言）。先查缓存与词典，缺的走端侧语言包。
     func translate(words: [String], targetLanguage: String) async -> Outcome {
         let store = BilingualSettingsStore.shared
         var result: [String: String] = [:]
         var missing: [String] = []
         for word in words {
             if let hit = store.cached(word, language: targetLanguage) {
+                result[word] = hit
+            } else if targetLanguage == "en", let hit = Self.commonDictionary[word] {
+                // hex-mod v4: 词典优先——常用词永不触发框架状态查询。
                 result[word] = hit
             } else {
                 missing.append(word)
@@ -141,7 +164,13 @@ final class BilingualTranslator {
         guard !missing.isEmpty else { return .translated(result) }
         let source = Locale.Language(identifier: "zh-Hans")
         let target = Locale.Language(identifier: targetLanguage)
-        let status = await LanguageAvailability().status(from: source, to: target)
+        let status: LanguageAvailability.Status
+        if let cached = statusCache[targetLanguage] {
+            status = cached
+        } else {
+            status = await LanguageAvailability().status(from: source, to: target)
+            statusCache[targetLanguage] = status
+        }
         switch status {
         case .installed:
             break
@@ -155,7 +184,14 @@ final class BilingualTranslator {
         // hex-mod: TranslationSession(installedSource:) 需 iOS 26+。
         guard #available(iOS 26.0, *) else { return .unavailable }
         do {
-            let session = TranslationSession(installedSource: source, target: target)
+            // hex-mod v4: 会话按语言复用，不再每批新建。
+            let session: TranslationSession
+            if let existing = sessions[targetLanguage] {
+                session = existing
+            } else {
+                session = TranslationSession(installedSource: source, target: target)
+                sessions[targetLanguage] = session
+            }
             let requests = missing.map { TranslationSession.Request(sourceText: $0) }
             var fresh: [String: String] = [:]
             for try await response in try await session.translate(batch: requests) {

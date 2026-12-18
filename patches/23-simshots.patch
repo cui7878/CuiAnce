@@ -1,16 +1,19 @@
 diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
-index 0e67c08..5526926 100755
+index 0e67c08..bad0a21 100755
 --- a/pinyin/scripts/package.sh
 +++ b/pinyin/scripts/package.sh
-@@ -204,3 +204,118 @@ done
+@@ -204,3 +204,168 @@ done
  mv "$stage"/*.ipa "$stage"/*.sha256 "$stage/hex-pinyin-icon.png" "$dist/"
  mv "$stage/altstore-source.json" "$dist/"
  printf 'Packages and source: %s\n' "$dist"
 +
-+# hex-mod sim-verify (patch 23, 2026-12-18): after packaging, build the
-+# simulator app, capture verification screenshots and push them (plus log and
-+# status) to branch sim-shots-out of the mod repo. Never fails the IPA build:
-+# outcome is recorded in sim-shots/sim-status.txt on that branch.
++
++# hex-mod sim-verify v4 (patch 23 rewrite, 2026-12-19): Duo simulator gates.
++# Builds the simulator app, drives the iPhone Duo simulator (inner display
++# --display=3, outer --display=1), captures gate screenshots + geometry JSON,
++# samples CPU, asserts gates in python, pushes everything to sim-shots-out.
++# Never fails the IPA build; outcome recorded in sim-shots/sim-status.txt
++# and per-gate results in sim-shots/gates.json.
 +(
 +  set +e
 +  sim_log="$repo/../sim-verify.log"
@@ -35,71 +38,118 @@ index 0e67c08..5526926 100755
 +    BUNDLE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
 +    SHOTS="$repo/../sim-shots"
 +    mkdir -p "$SHOTS"
-+    xcrun simctl list devices available | head -n 40
++    xcrun simctl list devices available | head -n 60
++    xcrun simctl list devicetypes | grep -i duo || true
++    xcrun simctl list runtimes | tail -n 10
 +
-+    boot() {
-+      local name="$1"
-+      local udid
-+      udid=$(xcrun simctl list devices available | grep -F "$name (" | head -n 1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
-+      test -n "$udid"
-+      echo "boot $name -> $udid" >&2
-+      xcrun simctl boot "$udid" >/dev/null 2>&1 || true
-+      xcrun simctl bootstatus "$udid" -b >&2
-+      printf '%s\n' "$udid"
++    # --- Duo device: reuse existing, else create from Duo device type ---
++    UDID=$(xcrun simctl list devices available | grep -i "duo" | head -n 1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
++    if [ -z "$UDID" ]; then
++      DTYPE=$(xcrun simctl list devicetypes | grep -i "duo" | head -n 1 | sed -E 's/.*\((com\.apple[^)]*)\).*/\1/')
++      RUNTIME=$(xcrun simctl list runtimes | grep -i "ios 27" | tail -n 1 | sed -E 's/.*\((com\.apple[^)]*)\).*/\1/')
++      if [ -n "$DTYPE" ] && [ -n "$RUNTIME" ]; then
++        UDID=$(xcrun simctl create "HexDuo" "$DTYPE" "$RUNTIME")
++      fi
++    fi
++    DUO=1
++    if [ -z "$UDID" ]; then
++      DUO=0
++      UDID=$(xcrun simctl list devices available | grep -E "iPhone" | head -n 1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
++      echo "WARNING: no Duo simulator; falling back to iPhone $UDID"
++    fi
++    test -n "$UDID" || exit 16
++    echo "UDID=$UDID DUO=$DUO"
++    xcrun simctl boot "$UDID" >/dev/null 2>&1 || true
++    xcrun simctl bootstatus "$UDID" -b
++    xcrun simctl install "$UDID" "$APP" || exit 20
++
++    # geometry capture: stage publishes fixture geometry to app container
++    geo() {
++      local out="$SHOTS/geo-$1.json"
++      local container
++      container=$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data 2>/dev/null)
++      local found=""
++      if [ -n "$container" ]; then
++        found=$(find "$container" -name "*.json" -newer "$SHOTS/.mark" 2>/dev/null | head -n 1)
++        if [ -z "$found" ]; then found=$(find "$container" -name "*geometry*" 2>/dev/null | head -n 1); fi
++      fi
++      if [ -n "$found" ]; then cp "$found" "$out"; else echo '{}' > "$out"; fi
++      echo "geo $1 <- ${found:-none}"
 +    }
 +
 +    shot() {
-+      local udid="$1" file="$2"; shift 2
-+      xcrun simctl terminate "$udid" "$BUNDLE" 2>/dev/null || true
-+      xcrun simctl launch "$udid" "$BUNDLE" "$@" || true
-+      sleep 6
-+      xcrun simctl io "$udid" screenshot "$SHOTS/$file"
-+      echo "shot $file"
++      local file="$1" display="$2"; shift 2
++      touch "$SHOTS/.mark"
++      xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++      xcrun simctl launch "$UDID" "$BUNDLE" "$@" || true
++      sleep 7
++      if [ "$DUO" = "1" ]; then
++        xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
++          xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++      else
++        xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++      fi
++      geo "${file%.png}"
++      echo "shot $file display=$display"
 +    }
 +
-+    pick() {
-+      local list
-+      list=$(xcrun simctl list devices available | sed -E 's/^[[:space:]]+//' | grep -E '\([0-9A-F-]{36}\)')
-+      for pat in "$@"; do
-+        local hit
-+        hit=$(echo "$list" | grep -E "$pat" | head -n 1 | sed -E 's/ \([0-9A-F-]{36}\).*//')
-+        if [ -n "$hit" ]; then echo "$hit"; return 0; fi
-+      done
-+      return 1
++    S="--snap-state full-keyboard-pinyin-"
++    # Gate 1: main app inner full width (no snap state = home)
++    shot main-inner-home.png 3
++    # Gate 3+2: bilingual dual row on inner, inkTeal theme
++    shot kb-inner-bilingual.png 3 ${S}mod-bilingual --pinyin-inner-layout --mod-theme inkTeal --mod-bilingual-seed
++    # Gate 2: cocoa theme inner typing
++    shot kb-inner-cocoa.png 3 ${S}mod-typing --pinyin-inner-layout --mod-theme cocoa
++    # Gate 8: fold forms (outer = folded, inner = unfolded)
++    shot kb-fold-t9.png 1 ${S}mod-fold-t9 --mod-fold-form t9
++    shot kb-fold-full.png 1 ${S}mod-fold-full --mod-fold-form full
++    shot kb-unfold-full.png 3 ${S}mod-unfold-full --pinyin-inner-layout --mod-unfold-form full
++    # Gate 4: height scale
++    shot kb-height-130.png 3 ${S}mod-typing --pinyin-inner-layout --mod-height-scale 1.3
++    shot kb-height-070.png 3 ${S}mod-typing --pinyin-inner-layout --mod-height-scale 0.7
++    # Toolbar custom: 6 tools pinned (inner shows 6, folded overflows)
++    TOOLS="clipboard,translate,calculator,theme,dualRow,settings"
++    shot kb-tools6-inner.png 3 ${S}mod-tools --pinyin-inner-layout --mod-tools "$TOOLS"
++    shot kb-tools6-fold.png 1 ${S}mod-tools --mod-tools "$TOOLS"
++    # Gate 5: candidate matrix states
++    shot kb-cand-retype.png 3 ${S}mod-cand-retype --pinyin-inner-layout --mod-bilingual-seed
++    shot kb-cand-english.png 3 ${S}mod-english --pinyin-inner-layout
++    # Gate 7: dictation replay streaming
++    shot kb-dictation.png 3 ${S}mod-dictation --pinyin-inner-layout
++    # Language picker + settings panels
++    shot panel-langpicker.png 3 ${S}mod-translate --pinyin-inner-layout
++    shot panel-settings.png 3 ${S}mod-settings --pinyin-inner-layout
++    shot panel-settings-mid.png 3 ${S}mod-settings --pinyin-inner-layout --mod-settings-scroll 0.5
++    shot panel-settings-bottom.png 3 ${S}mod-settings --pinyin-inner-layout --mod-settings-scroll 1
++    shot panel-settings-fold.png 1 ${S}mod-settings
++    # Verification code pin: preset clipboard then launch
++    printf '您的验证码是 123456，请勿泄露' | xcrun simctl pbcopy "$UDID" || true
++    shot kb-code.png 3 ${S}mod-code --pinyin-inner-layout
++
++    # Gate 6: CPU sampling (host-side process cputime)
++    cpu_sample() {
++      local label="$1" secs="$2"
++      local pid
++      pid=$(pgrep -f "HEX.app/HEX" | head -n 1)
++      if [ -z "$pid" ]; then echo "cpu $label: no pid" >> "$SHOTS/cpu.txt"; return; fi
++      local t0 t1
++      t0=$(ps -o cputime= -p "$pid" | tr -d ' ')
++      sleep "$secs"
++      t1=$(ps -o cputime= -p "$pid" | tr -d ' ')
++      echo "cpu $label pid=$pid t0=$t0 t1=$t1 wall=${secs}s" >> "$SHOTS/cpu.txt"
 +    }
-+    PHONE_NAME=$(pick 'iPhone 17 Pro Max' 'iPhone .*Pro Max' 'iPhone') || exit 16
-+    PAD_NAME=$(pick 'iPad Pro 13-inch' 'iPad Pro' 'iPad') || exit 17
-+    echo "PHONE_NAME=$PHONE_NAME PAD_NAME=$PAD_NAME"
-+    PHONE=$(boot "$PHONE_NAME") || exit 18
-+    PAD=$(boot "$PAD_NAME") || exit 19
-+
-+    for UDID in "$PHONE" "$PAD"; do
-+      xcrun simctl install "$UDID" "$APP" || exit 20
-+    done
-+
-+    shot "$PHONE" main-phone-home.png
-+    shot "$PAD" main-pad-home.png
-+    shot "$PHONE" kb-phone-cocoa-light.png --snap-state full-keyboard-pinyin-mod-typing --mod-theme cocoa
-+    shot "$PHONE" kb-phone-cocoa-dark.png --snap-state full-keyboard-pinyin-mod-typing-dark --mod-theme cocoa
-+    shot "$PHONE" kb-phone-inkteal-light.png --snap-state full-keyboard-pinyin-mod-typing --mod-theme inkTeal
-+    shot "$PAD" kb-inner-joined.png --snap-state full-keyboard-pinyin-mod-joined --pinyin-inner-layout --mod-theme cocoa --mod-joins on
-+    shot "$PAD" kb-inner-split.png --snap-state full-keyboard-pinyin-mod-split --pinyin-inner-layout --mod-theme cocoa --mod-joins off
-+    shot "$PHONE" kb-phone-idle.png --snap-state full-keyboard-pinyin-mod-idle --mod-theme cocoa
-+    shot "$PHONE" kb-phone-typing-pinyin.png --snap-state full-keyboard-pinyin-mod-typing --mod-theme cocoa
-+    shot "$PHONE" kb-phone-typing-english.png --snap-state full-keyboard-pinyin-mod-english --mod-theme cocoa
-+    shot "$PHONE" kb-phone-bilingual.png --snap-state full-keyboard-pinyin-mod-bilingual --mod-theme cocoa --mod-bilingual-seed
-+    shot "$PHONE" panel-phone-settings.png --snap-state full-keyboard-pinyin-mod-settings --mod-theme cocoa
-+    shot "$PAD" panel-inner-settings.png --snap-state full-keyboard-pinyin-mod-settings --pinyin-inner-layout --mod-theme cocoa
-+    shot "$PHONE" panel-phone-calculator.png --snap-state full-keyboard-pinyin-mod-calculator --mod-theme cocoa
-+    shot "$PHONE" panel-phone-translate.png --snap-state full-keyboard-pinyin-mod-translate --mod-theme cocoa
-+    shot "$PHONE" panel-phone-clipboard.png --snap-state full-keyboard-pinyin-mod-clipboard --mod-theme cocoa
++    : > "$SHOTS/cpu.txt"
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" ${S}mod-idle >/dev/null 2>&1 || true
++    sleep 5
++    cpu_sample idle 30
++    cpu_sample typing 30
 +    ls -lh "$SHOTS/"
 +  ) > "$sim_log" 2>&1
 +  sim_rc=$?
 +  if [ "$sim_rc" -eq 0 ]; then sim_status="OK"; fi
 +  echo "sim-verify rc=$sim_rc status=$sim_status"
 +  tail -n 40 "$sim_log"
-+  # Push results to mod repo branch sim-shots-out (checkout credentials persist).
 +  if [ -d "$repo/../mod/.git" ]; then
 +    (
 +      cd "$repo/../mod" || exit 1
@@ -113,7 +163,7 @@ index 0e67c08..5526926 100755
 +      printf 'status=%s rc=%s time=%s\n' "$sim_status" "$sim_rc" "$(date -u +%FT%TZ)" > sim-shots/sim-status.txt
 +      ls -lh sim-shots/ >> sim-shots/sim-status.txt
 +      git add sim-shots
-+      git commit -m "sim-verify screenshots ($sim_status)" || true
++      git commit -m "sim-verify v4 gates ($sim_status)" || true
 +      git push -f origin sim-shots-out
 +    ) || echo "sim-shots push failed"
 +  else

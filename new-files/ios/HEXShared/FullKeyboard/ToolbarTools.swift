@@ -1,7 +1,7 @@
 import UIKit
 
-// hex-mod v2: 可定制工具栏（微信输入法形态）。工具分两层：最多 4 个固定在
-// 工具栏上，其余收进「更多」展开面板。固定集合与顺序存键盘扩展自己的容器
+// hex-mod v2/v4: 可定制工具栏。勾选的工具按顺序显示在工具栏（无数量上限，
+// 超出条带宽度的自动收进「更多」展开面板；内屏宽可放更多）。勾选集合与顺序存键盘扩展自己的容器
 // （Library/ToolbarTools.json），不依赖 App Group。键盘内「键盘设置」面板
 // 同时承载主题、双行候选、语音翻译、布局、震动、实验室、跨屏与状态设置，
 // 全部键盘侧存储、即时生效（企业签名下主 App 设置进不了键盘）。
@@ -96,7 +96,7 @@ final class ToolbarToolStore {
         return tools
     }
 
-    /// 固定在工具栏上的工具（按 orderedTools 顺序，最多 maxPinned 个）。
+    /// 勾选显示在工具栏上的工具（按 orderedTools 顺序；v4 起无数量上限）。
     var pinnedTools: [ToolbarTool] {
         loadIfNeeded()
         let pinned = Set(file.pinned ?? [])
@@ -107,21 +107,46 @@ final class ToolbarToolStore {
         pinnedTools.contains(tool)
     }
 
-    /// 工具栏上实际显示的工具（已固定且满足权限条件）。
-    func visibleTools(hasFullAccess: Bool) -> [ToolbarTool] {
-        pinnedTools.filter { !$0.needsFullAccess || hasFullAccess }
+    /// hex-mod v4: 工具栏自定义——用户勾选哪些工具显示、拖动排序（存扩展侧）；
+    /// 工具栏按勾选顺序显示，超出条带宽度的自动进「更多」溢出面板。
+    /// 条带最近一次宽度（条带布局时写入，展开面板据此算溢出）。
+    var lastStripWidth: CGFloat = 0
+
+    /// 每个工具槽宽（与条带布局一致）。
+    static let toolSlotWidth: CGFloat = 40
+    /// 给建议/候选区保留的最小宽度，工具区不超过其余部分。
+    static let reservedSuggestionWidth: CGFloat = 180
+
+    /// 按宽度切分：shown 直接显示在工具栏，overflow 进「更多」。
+    func fittedTools(width: CGFloat, hasFullAccess: Bool) -> (shown: [ToolbarTool], overflow: [ToolbarTool]) {
+        let selected = pinnedTools.filter { !$0.needsFullAccess || hasFullAccess }
+        let unselected = orderedTools.filter { !isPinned($0) && (!$0.needsFullAccess || hasFullAccess) }
+        guard width > 0 else { return (selected, unselected) }
+        var slots = Int((width - Self.reservedSuggestionWidth) / Self.toolSlotWidth)
+        slots = max(1, slots)
+        // 需要「更多」按钮时占一个槽：先按含更多按钮算可显示数。
+        let needsMore = selected.count > slots || !unselected.isEmpty
+        let shownCount = needsMore ? max(0, slots - 1) : min(selected.count, slots)
+        let shown = Array(selected.prefix(shownCount))
+        let overflow = Array(selected.dropFirst(shownCount)) + unselected
+        return (shown, overflow)
     }
 
-    /// 展开面板里的工具（未固定且满足权限条件）。
+    /// 工具栏上实际显示的工具（勾选且放得下当前宽度）。
+    func visibleTools(hasFullAccess: Bool) -> [ToolbarTool] {
+        fittedTools(width: lastStripWidth, hasFullAccess: hasFullAccess).shown
+    }
+
+    /// 展开面板里的工具（溢出 + 未勾选）。
     func expandTools(hasFullAccess: Bool) -> [ToolbarTool] {
-        orderedTools.filter { !isPinned($0) && (!$0.needsFullAccess || hasFullAccess) }
+        fittedTools(width: lastStripWidth, hasFullAccess: hasFullAccess).overflow
     }
 
     func hasUnpinnedTools(hasFullAccess: Bool) -> Bool {
         !expandTools(hasFullAccess: hasFullAccess).isEmpty
     }
 
-    /// 固定/取消固定。固定已满时返回 false（不改动）。
+    /// 勾选/取消显示（无数量上限，超出宽度自动溢出）。恒成功。
     @discardableResult
     func togglePin(_ tool: ToolbarTool) -> Bool {
         loadIfNeeded()
@@ -129,12 +154,23 @@ final class ToolbarToolStore {
         if pinned.contains(tool.rawValue) {
             pinned.removeAll { $0 == tool.rawValue }
         } else {
-            guard pinnedTools.count < Self.maxPinned else { return false }
             pinned.append(tool.rawValue)
         }
         file.pinned = pinned
         save()
         return true
+    }
+
+    /// hex-mod v4: 模拟器验证用——直接设定勾选集合与顺序。
+    func setPinnedTools(_ tools: [ToolbarTool]) {
+        loadIfNeeded()
+        file.pinned = tools.map(\.rawValue)
+        var order = tools.map(\.rawValue)
+        for tool in ToolbarTool.allCases where !order.contains(tool.rawValue) {
+            order.append(tool.rawValue)
+        }
+        file.order = order
+        save()
     }
 
     func move(from source: Int, to destination: Int) {
@@ -203,6 +239,10 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     private let doneButton = UIButton(type: .system)
     private let hintLabel = UILabel()
     private let table = UITableView(frame: .zero, style: .plain)
+    // hex-mod v4: 内屏（regular 宽度）双列——左列分组 0–3、右列分组 4–7，
+    // 折叠单列全分组。两列各自滚动，调节更方便。
+    private let tableB = UITableView(frame: .zero, style: .plain)
+    private var twoColumn = false
     private var tools: [ToolbarTool] = []
 
     private static let labKeys = [
@@ -235,51 +275,69 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     private func setup() {
         titleLabel.text = String(localized: "键盘设置")
         titleLabel.font = .systemFont(ofSize: 17, weight: .semibold)
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(titleLabel)
 
         doneButton.setTitle(String(localized: "完成"), for: .normal)
         doneButton.titleLabel?.font = .systemFont(ofSize: 16, weight: .semibold)
         doneButton.addTarget(self, action: #selector(doneTapped), for: .touchUpInside)
-        doneButton.translatesAutoresizingMaskIntoConstraints = false
         addSubview(doneButton)
 
         hintLabel.text = String(localized: "所有设置保存在键盘内，改动即时生效。")
         hintLabel.font = .systemFont(ofSize: 13)
         hintLabel.numberOfLines = 0
-        hintLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(hintLabel)
 
-        table.dataSource = self
-        table.delegate = self
-        table.rowHeight = UITableView.automaticDimension
-        table.estimatedRowHeight = 54
-        table.separatorInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
-        table.register(UITableViewCell.self, forCellReuseIdentifier: "row")
+        for t in [table, tableB] {
+            t.dataSource = self
+            t.delegate = self
+            t.rowHeight = UITableView.automaticDimension
+            t.estimatedRowHeight = 56
+            t.separatorInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+            t.register(UITableViewCell.self, forCellReuseIdentifier: "row")
+            t.contentInset.bottom = 24
+            t.verticalScrollIndicatorInsets.bottom = 24
+            addSubview(t)
+        }
         table.isEditing = true
         table.allowsSelectionDuringEditing = true
-        table.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(table)
 
-        NSLayoutConstraint.activate([
-            titleLabel.topAnchor.constraint(equalTo: topAnchor, constant: 10),
-            titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            doneButton.centerYAnchor.constraint(equalTo: titleLabel.centerYAnchor),
-            doneButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            hintLabel.topAnchor.constraint(equalTo: titleLabel.bottomAnchor, constant: 2),
-            hintLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            hintLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            table.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 6),
-            // hex-mod v3: 展开宽屏时内容区放宽并居中（上限 680），不再窄列贴边。
-            table.centerXAnchor.constraint(equalTo: centerXAnchor),
-            table.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor),
-            table.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
-            table.widthAnchor.constraint(lessThanOrEqualToConstant: 680),
-            table.widthAnchor.constraint(equalTo: widthAnchor, multiplier: 1).withPriority(750),
-            table.bottomAnchor.constraint(equalTo: bottomAnchor),
-        ])
+        // hex-mod v4: 设置面板重排（frame 布局）——标题/提示/列表共用同一
+        // 内容列（宽屏居中、上限 880、两侧等边距）；内屏双列、折叠单列；
+        // 列表底部留安全区 + 内容内边距，滚动到底最后一行完整可见不被裁。
         applyStyle()
         reload()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let contentW = min(bounds.width, 880)
+        let x0 = (bounds.width - contentW) / 2
+        let top = safeAreaInsets.top + 10
+        titleLabel.frame = CGRect(x: x0 + 16, y: top, width: contentW - 120, height: 24)
+        doneButton.frame = CGRect(x: x0 + contentW - 76, y: top - 2, width: 60, height: 28)
+        hintLabel.frame = CGRect(x: x0 + 16, y: top + 26, width: contentW - 32, height: 18)
+        let listTop = top + 50
+        let listHeight = max(0, bounds.height - listTop - safeAreaInsets.bottom)
+        let wide = bounds.width >= 700
+        if wide != twoColumn {
+            twoColumn = wide
+            table.reloadData()
+            tableB.reloadData()
+        }
+        if twoColumn {
+            let colW = (contentW - 16) / 2
+            table.frame = CGRect(x: x0, y: listTop, width: colW, height: listHeight)
+            tableB.frame = CGRect(x: x0 + colW + 16, y: listTop, width: colW, height: listHeight)
+            tableB.isHidden = false
+        } else {
+            table.frame = CGRect(x: x0, y: listTop, width: contentW, height: listHeight)
+            tableB.isHidden = true
+        }
+    }
+
+    /// hex-mod v4: 双列时把列内分组号映射为真实分组号（左 0–3、右 4–7）。
+    private func realSection(_ tableView: UITableView, _ section: Int) -> Int {
+        twoColumn && tableView === tableB ? section + 4 : section
     }
 
     private func applyStyle() {
@@ -287,6 +345,8 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         backgroundColor = style.background
         table.backgroundColor = style.background
         table.separatorColor = style.separator
+        tableB.backgroundColor = style.background
+        tableB.separatorColor = style.separator
         titleLabel.textColor = style.text
         hintLabel.textColor = style.secondaryText
         doneButton.tintColor = style.accent
@@ -295,20 +355,24 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     func reload() {
         tools = ToolbarToolStore.shared.orderedTools
         table.reloadData()
+        tableB.reloadData()
     }
 
     @objc private func doneTapped() { onClose?() }
 
     // MARK: - Sections
 
-    func numberOfSections(in tableView: UITableView) -> Int { 8 }
+    func numberOfSections(in tableView: UITableView) -> Int {
+        // hex-mod v4: 双列每列 4 组；单列左表 8 组、右表空。
+        twoColumn ? 4 : (tableView === table ? 8 : 0)
+    }
 
     func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
-        switch section {
+        switch realSection(tableView, section) {
         case 0: return tools.count
         case 1: return KeyboardTheme.allCases.count
-        case 2: return 4
-        case 3: return 4
+        case 2: return 5 // hex-mod v4: 末行语音边说边打
+        case 3: return 5 // hex-mod v4: 末行键盘高度滑杆
         case 4: return 2
         case 5: return Self.labKeys.count
         case 6: return 5
@@ -318,7 +382,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     func tableView(_ tableView: UITableView, viewForHeaderInSection section: Int) -> UIView? {
         let titles = [
-            String(localized: "工具栏（点按固定，拖动排序）"),
+            String(localized: "工具栏（点按勾选，拖动排序）"),
             String(localized: "主题"),
             String(localized: "翻译与双行候选"),
             String(localized: "键盘布局"),
@@ -330,7 +394,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         let view = UIView()
         view.backgroundColor = style.background
         let label = UILabel()
-        label.text = titles[section]
+        label.text = titles[realSection(tableView, section)]
         label.font = .systemFont(ofSize: 12, weight: .semibold)
         label.textColor = style.secondaryText
         label.translatesAutoresizingMaskIntoConstraints = false
@@ -344,17 +408,27 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     func tableView(_ tableView: UITableView, heightForHeaderInSection section: Int) -> CGFloat { 32 }
 
-    // hex-mod v3: 行高下限与原版设置列表一致，避免挤压。
+    // hex-mod v4: 行高自适应内容（此前 max(52, automaticDimension) 实际恒为
+    // 52，双行文案被挤压裁切）；估算高 56 保证滚动定位准确。
     func tableView(_ tableView: UITableView, heightForRowAt indexPath: IndexPath) -> CGFloat {
-        max(52, UITableView.automaticDimension)
+        UITableView.automaticDimension
+    }
+
+    /// hex-mod v4: 模拟器验证用——滚到内容比例位置（0=顶、1=底）。
+    func scrollToFraction(_ fraction: CGFloat) {
+        layoutIfNeeded()
+        for t in [table, tableB] where !t.isHidden {
+            let maxOffset = max(0, t.contentSize.height - t.bounds.height + t.contentInset.bottom)
+            t.setContentOffset(CGPoint(x: 0, y: maxOffset * min(1, max(0, fraction))), animated: false)
+        }
     }
 
     func tableView(_ tableView: UITableView, viewForFooterInSection section: Int) -> UIView? {
-        guard section == 0 else { return nil }
+        guard realSection(tableView, section) == 0 else { return nil }
         let view = UIView()
         view.backgroundColor = style.background
         let label = UILabel()
-        label.text = String(localized: "最多固定 4 个到工具栏，未固定的收在工具栏「更多」里。")
+        label.text = String(localized: "点按勾选显示在工具栏的工具，拖动排序；超出宽度的自动收进「更多」。")
         label.font = .systemFont(ofSize: 11)
         label.textColor = style.secondaryText
         label.numberOfLines = 0
@@ -370,7 +444,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     }
 
     func tableView(_ tableView: UITableView, heightForFooterInSection section: Int) -> CGFloat {
-        section == 0 ? 34 : 0
+        realSection(tableView, section) == 0 ? 34 : 0
     }
 
     // MARK: - Cells
@@ -424,7 +498,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
         let cell = tableView.dequeueReusableCell(withIdentifier: "row", for: indexPath)
-        switch indexPath.section {
+        switch realSection(tableView, indexPath.section) {
         case 0: return toolCell(cell, row: indexPath.row)
         case 1: return themeCell(cell, row: indexPath.row)
         case 2: return translationCell(cell, row: indexPath.row)
@@ -442,7 +516,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         var content = baseContent(
             cell,
             text: tool.title,
-            secondary: pinned ? String(localized: "已固定到工具栏") : String(localized: "在展开面板"),
+            secondary: pinned ? String(localized: "显示在工具栏") : String(localized: "在「更多」里"),
             symbol: tool.symbolName
         )
         content.imageProperties.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 15, weight: .medium)
@@ -478,7 +552,12 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         let size = CGSize(width: 28, height: 28)
         return UIGraphicsImageRenderer(size: size).image { context in
             let rect = CGRect(origin: .zero, size: size)
-            (theme.colors?.background ?? UIColor.secondarySystemBackground).setFill()
+            // hex-mod v4: mod 主题底色保持系统托盘，色块外圈用系统底色、
+            // 内圈用按键色（此前外圈用主题 background，深棕/墨青显示为黑方块）。
+            let outer = theme.keepsSystemBackground
+                ? UIColor.secondarySystemBackground
+                : (theme.colors?.background ?? UIColor.secondarySystemBackground)
+            outer.setFill()
             context.fill(rect)
             (theme.colors?.keyFill ?? UIColor.label).setFill()
             context.fill(rect.insetBy(dx: 6, dy: 9))
@@ -521,6 +600,20 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
                 tag: row,
                 action: #selector(voiceTranslateToggled(_:))
             )
+        case 4:
+            // hex-mod v4: 语音边说边打——听写文字流式直接进输入框（键盘侧设置，
+            // 默认开；此前存 App Group，全能签下键盘读不到而恒关）。
+            cell.contentConfiguration = baseContent(
+                cell,
+                text: String(localized: "语音边说边打"),
+                secondary: String(localized: "听写时文字直接输入到输入框"),
+                symbol: "mic.fill"
+            )
+            cell.accessoryView = switchAccessory(
+                isOn: LiveDictationSettings().typesIntoField,
+                tag: row,
+                action: #selector(liveTypingToggled(_:))
+            )
         default:
             cell.contentConfiguration = baseContent(cell, text: String(localized: "语音翻译语言"))
             let codes = ["en", "ja", "ko", "fr", "de", "es", "zh"]
@@ -544,6 +637,30 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         let fold = FoldLayoutSettingsStore.shared
         switch row {
         case 0:
+            // hex-mod v4: 折叠时形态（九宫格/全键盘自由选）。
+            cell.contentConfiguration = baseContent(
+                cell,
+                text: String(localized: "折叠时形态"),
+                secondary: String(localized: "折叠窄屏时用哪种键盘")
+            )
+            cell.accessoryView = segmentedAccessory(
+                items: FoldLayoutSettingsStore.Form.allCases.map(\.title),
+                selected: FoldLayoutSettingsStore.Form.allCases.firstIndex(of: fold.foldedForm) ?? 0,
+                action: #selector(foldedFormChanged(_:))
+            )
+        case 1:
+            // hex-mod v4: 展开时形态（九宫格/全键盘自由选）。
+            cell.contentConfiguration = baseContent(
+                cell,
+                text: String(localized: "展开时形态"),
+                secondary: String(localized: "展开宽屏时用哪种键盘")
+            )
+            cell.accessoryView = segmentedAccessory(
+                items: FoldLayoutSettingsStore.Form.allCases.map(\.title),
+                selected: FoldLayoutSettingsStore.Form.allCases.firstIndex(of: fold.unfoldedForm) ?? 1,
+                action: #selector(unfoldedFormChanged(_:))
+            )
+        case 2:
             cell.contentConfiguration = baseContent(
                 cell,
                 text: String(localized: "展开时合并键盘"),
@@ -554,21 +671,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
                 tag: row,
                 action: #selector(joinsKeyboardToggled(_:))
             )
-        case 1:
-            cell.contentConfiguration = baseContent(
-                cell,
-                text: String(localized: "折叠自动切换"),
-                secondary: String(localized: "折叠用九宫格，展开用全键盘")
-            )
-            cell.accessoryView = switchAccessory(isOn: fold.autoSwitch, tag: row, action: #selector(foldAutoToggled(_:)))
-        case 2:
-            cell.contentConfiguration = baseContent(cell, text: String(localized: "布局锁定"))
-            cell.accessoryView = segmentedAccessory(
-                items: FoldLayoutSettingsStore.Lock.allCases.map(\.title),
-                selected: FoldLayoutSettingsStore.Lock.allCases.firstIndex(of: fold.lock) ?? 0,
-                action: #selector(foldLockChanged(_:))
-            )
-        default:
+        case 3:
             cell.contentConfiguration = baseContent(cell, text: String(localized: "折叠宽度阈值"))
             let label = UILabel()
             label.text = "\(Int(fold.widthThreshold))pt"
@@ -585,6 +688,31 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
             stack.spacing = 10
             stack.alignment = .center
             stack.frame = CGRect(x: 0, y: 0, width: 150, height: 32)
+            cell.accessoryView = stack
+        default:
+            // hex-mod v4: 键盘高度调节（70%–130%，步进 5%，松手即时生效）。
+            cell.contentConfiguration = baseContent(
+                cell,
+                text: String(localized: "键盘高度"),
+                secondary: String(localized: "调节键盘整体高度")
+            )
+            let label = UILabel()
+            label.text = "\(Int((KeyboardLocalSettings.heightScale * 100).rounded()))%"
+            label.font = .systemFont(ofSize: 13)
+            label.textColor = style.secondaryText
+            label.tag = 41
+            let slider = UISlider()
+            slider.minimumValue = 0.7
+            slider.maximumValue = 1.3
+            slider.value = Float(KeyboardLocalSettings.heightScale)
+            slider.tintColor = style.accent
+            slider.addTarget(self, action: #selector(heightScaleChanged(_:)), for: .valueChanged)
+            slider.addTarget(self, action: #selector(heightScaleEnded(_:)), for: [.touchUpInside, .touchUpOutside])
+            let stack = UIStackView(arrangedSubviews: [label, slider])
+            stack.axis = .horizontal
+            stack.spacing = 10
+            stack.alignment = .center
+            stack.frame = CGRect(x: 0, y: 0, width: 190, height: 32)
             cell.accessoryView = stack
         }
         return cell
@@ -734,7 +862,7 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
     // MARK: - Reorder & selection
 
     func tableView(_ tableView: UITableView, canMoveRowAt indexPath: IndexPath) -> Bool {
-        indexPath.section == 0
+        realSection(tableView, indexPath.section) == 0
     }
 
     func tableView(_ tableView: UITableView, editingStyleForRowAt indexPath: IndexPath) -> UITableViewCell.EditingStyle {
@@ -761,16 +889,14 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
 
     func tableView(_ tableView: UITableView, didSelectRowAt indexPath: IndexPath) {
         tableView.deselectRow(at: indexPath, animated: false)
-        switch indexPath.section {
+        switch realSection(tableView, indexPath.section) {
         case 0:
             let tool = tools[indexPath.row]
-            if ToolbarToolStore.shared.togglePin(tool) {
-                hintLabel.text = String(localized: "所有设置保存在键盘内，改动即时生效。")
-                reload()
-                onChange?()
-            } else {
-                hintLabel.text = String(localized: "最多固定 4 个到工具栏，先取消一个再固定。")
-            }
+            // hex-mod v4: 勾选无上限，超出宽度自动溢出到「更多」。
+            ToolbarToolStore.shared.togglePin(tool)
+            hintLabel.text = String(localized: "所有设置保存在键盘内，改动即时生效。")
+            reload()
+            onChange?()
         case 1:
             KeyboardThemeStore.shared.select(KeyboardTheme.allCases[indexPath.row])
             applyStyle()
@@ -788,6 +914,28 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         onChange?()
     }
 
+    // hex-mod v4: 语音边说边打开关（键盘侧存储）。
+    @objc private func liveTypingToggled(_ sender: UISwitch) {
+        var settings = LiveDictationSettings()
+        settings.typesIntoField = sender.isOn
+        onChange?()
+    }
+
+    // hex-mod v4: 高度滑杆——拖动只更新百分比，松手落盘并即时生效。
+    @objc private func heightScaleChanged(_ sender: UISlider) {
+        let snapped = (sender.value / 0.05).rounded() * 0.05
+        if let label = sender.superview?.viewWithTag(41) as? UILabel {
+            label.text = "\(Int((snapped * 100).rounded()))%"
+        }
+    }
+
+    @objc private func heightScaleEnded(_ sender: UISlider) {
+        let snapped = (sender.value / 0.05).rounded() * 0.05
+        sender.value = snapped
+        KeyboardLocalSettings.setDouble(Double(snapped), forKey: KeyboardLocalSettings.Key.heightScale)
+        onChange?()
+    }
+
     @objc private func voiceTranslateToggled(_ sender: UISwitch) {
         var settings = DictationTranslationSettings()
         settings.isEnabled = sender.isOn
@@ -799,15 +947,18 @@ final class ToolbarEditPanelView: UIView, UITableViewDataSource, UITableViewDele
         onChange?()
     }
 
-    @objc private func foldAutoToggled(_ sender: UISwitch) {
-        FoldLayoutSettingsStore.shared.setAutoSwitch(sender.isOn)
+    // hex-mod v4: 折叠/展开形态选择。
+    @objc private func foldedFormChanged(_ sender: UISegmentedControl) {
+        let forms = FoldLayoutSettingsStore.Form.allCases
+        guard forms.indices.contains(sender.selectedSegmentIndex) else { return }
+        FoldLayoutSettingsStore.shared.setFoldedForm(forms[sender.selectedSegmentIndex])
         onChange?()
     }
 
-    @objc private func foldLockChanged(_ sender: UISegmentedControl) {
-        let locks = FoldLayoutSettingsStore.Lock.allCases
-        guard locks.indices.contains(sender.selectedSegmentIndex) else { return }
-        FoldLayoutSettingsStore.shared.setLock(locks[sender.selectedSegmentIndex])
+    @objc private func unfoldedFormChanged(_ sender: UISegmentedControl) {
+        let forms = FoldLayoutSettingsStore.Form.allCases
+        guard forms.indices.contains(sender.selectedSegmentIndex) else { return }
+        FoldLayoutSettingsStore.shared.setUnfoldedForm(forms[sender.selectedSegmentIndex])
         onChange?()
     }
 

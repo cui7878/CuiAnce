@@ -1,0 +1,577 @@
+diff --git a/ios/HEXKeyboard/KeyboardLiveDictation.swift b/ios/HEXKeyboard/KeyboardLiveDictation.swift
+index be12d4b..c55d212 100644
+--- a/ios/HEXKeyboard/KeyboardLiveDictation.swift
++++ b/ios/HEXKeyboard/KeyboardLiveDictation.swift
+@@ -102,6 +102,23 @@ final class KeyboardLiveDictation {
+         stop()
+     }
+ 
++    // hex-mod v4: 键盘出现时预热——提前解析听写语言与模型安装状态并缓存，
++    // 录音启动不再花 resolve 时间（此前首字要等语言解析+模型状态查询）。
++    @MainActor private static var prewarmed: (picked: SpeechLanguage?, installed: Bool)?
++
++    @MainActor
++    static func prewarm() {
++        guard #available(iOS 26.0, *), prewarmed == nil else { return }
++        Task {
++            let picked = await AppleSpeechLanguages.resolve(settings: LanguageSettings())
++            var installed = false
++            if let picked {
++                installed = await AssetInventory.status(forModules: [AppleSpeechModule(picked).module]) == .installed
++            }
++            prewarmed = (picked, installed)
++        }
++    }
++
+     /// Finds the language the dictation will be transcribed in and starts Apple's recogniser
+     /// for it, only if its model is already on the iPhone.
+     private func resolve() {
+@@ -111,11 +128,18 @@ final class KeyboardLiveDictation {
+         }
+         let rate = sampleRate
+         resolving = Task { [weak self] in
+-            let settings = LanguageSettings()
+-            let picked = await AppleSpeechLanguages.resolve(settings: settings)
++            // hex-mod v4: 预热命中时直接用缓存，跳过语言解析与状态查询。
++            let picked: SpeechLanguage?
+             var installed = false
+-            if let picked {
+-                installed = await AssetInventory.status(forModules: [AppleSpeechModule(picked).module]) == .installed
++            if let warm = Self.prewarmed {
++                picked = warm.picked
++                installed = warm.installed
++            } else {
++                let settings = LanguageSettings()
++                picked = await AppleSpeechLanguages.resolve(settings: settings)
++                if let picked {
++                    installed = await AssetInventory.status(forModules: [AppleSpeechModule(picked).module]) == .installed
++                }
+             }
+             guard let self, !self.stopped else { return }
+             guard let picked, installed else {
+diff --git a/ios/HEXKeyboard/KeyboardViewController.swift b/ios/HEXKeyboard/KeyboardViewController.swift
+index 39a0eab..fe9075b 100644
+--- a/ios/HEXKeyboard/KeyboardViewController.swift
++++ b/ios/HEXKeyboard/KeyboardViewController.swift
+@@ -194,6 +194,8 @@ final class KeyboardViewController: UIInputViewController {
+ 
+     override func viewDidAppear(_ animated: Bool) {
+         super.viewDidAppear(animated)
++        // hex-mod v4: 预热听写语言解析，录音启动不再等 resolve。
++        KeyboardLiveDictation.prewarm()
+         // hex-pinyin: UIKit can cancel a disappearance without another viewWillAppear.
+         if !isShown, fullKeyboard?.engine.pinyin.isDisappearing == true {
+             showKeyboardSurface()
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 7efc2a7..7c81680 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -145,6 +145,26 @@ final class PinyinSnapshotCanvas: UIView {
+             BilingualSettingsStore.shared.store(
+                 ["你好": "hello", "你": "you", "拟": "plan"], language: "en")
+         }
++        // hex-mod v4: --mod-height-scale <0.7–1.3> 写高度系数；
++        // --mod-fold-form/--mod-unfold-form t9|full 写折叠/展开形态。
++        if let i = args.firstIndex(of: "--mod-height-scale"), i + 1 < args.count,
++           let value = Double(args[i + 1]) {
++            KeyboardLocalSettings.setDouble(value, forKey: KeyboardLocalSettings.Key.heightScale)
++        }
++        if let i = args.firstIndex(of: "--mod-fold-form"), i + 1 < args.count,
++           let form = FoldLayoutSettingsStore.Form(rawValue: args[i + 1]) {
++            FoldLayoutSettingsStore.shared.setFoldedForm(form)
++        }
++        if let i = args.firstIndex(of: "--mod-unfold-form"), i + 1 < args.count,
++           let form = FoldLayoutSettingsStore.Form(rawValue: args[i + 1]) {
++            FoldLayoutSettingsStore.shared.setUnfoldedForm(form)
++        }
++        // hex-mod v4: --mod-tools a,b,c 设定工具栏勾选组合（验证自定义生效）。
++        if let i = args.firstIndex(of: "--mod-tools"), i + 1 < args.count {
++            let tools = args[i + 1].split(separator: ",")
++                .compactMap { ToolbarTool(rawValue: String($0)) }
++            ToolbarToolStore.shared.setPinnedTools(tools)
++        }
+     }
+ 
+     private func tap(_ kind: KeyKind) {
+@@ -201,14 +221,38 @@ final class PinyinSnapshotCanvas: UIView {
+         case "mod-english":
+             // hex-mod v3: 英文打字态——建议出现时工具栏应隐藏、建议栏全宽。
+             type("hell")
+-        case "mod-idle":
++        case "mod-idle", "mod-tools":
+             break
+         case "mod-settings":
+             keyboard.openToolbarEditPanel()
++            // hex-mod v4: --mod-settings-scroll <0..1> 滚到上/中/下段验证无裁切。
++            if let i = ProcessInfo.processInfo.arguments.firstIndex(of: "--mod-settings-scroll"),
++               i + 1 < ProcessInfo.processInfo.arguments.count,
++               let fraction = Double(ProcessInfo.processInfo.arguments[i + 1]) {
++                keyboard.layoutIfNeeded()
++                keyboard.toolbarEditPanel?.scrollToFraction(CGFloat(fraction))
++            }
+         case "mod-calculator":
+             keyboard.openCalculatorPanel()
+         case "mod-translate":
+             keyboard.openTranslatePanel()
++        // hex-mod v4: 候选矩阵——删除重输后候选仍可见。
++        case "mod-cand-retype":
++            type("nihao")
++            tap(.delete)
++            tap(.delete)
++            type("ma")
++        // hex-mod v4: 折叠/展开形态——场景本身只负责触发布局判定，
++        // 形态由 --mod-fold-form/--mod-unfold-form 参数决定。
++        case "mod-fold-t9", "mod-fold-full", "mod-unfold-full":
++            break
++        // hex-mod v4: 验证码置顶——剪贴板由脚本预置，触发采集后截条带。
++        case "mod-code":
++            keyboard.keyboardDidAppear()
++        // hex-mod v4: 听写流式直达——replay 步骤喂 LiveFieldTyping，
++        // 记录首字延迟与停录前已流式上屏、最终文本无重复。
++        case "mod-dictation":
++            runDictationReplay()
+         case "mod-clipboard":
+             keyboard.openClipboardHistoryPanel()
+         default:
+@@ -253,6 +297,28 @@ final class PinyinSnapshotCanvas: UIView {
+         precondition(laterPageCandidateVisible, "Snapshot later-page candidate is outside the bar viewport")
+     }
+ 
++    // hex-mod v4: 听写 replay 验证（模拟器测路径与上屏延迟；真实 ASR
++    // 首字延迟的绝对毫秒需真机复核，几何里分开标注）。
++    private var dictationFirstInsertMs: Double = -1
++    private var dictationStreamedBeforeStop = false
++    private var dictationFinalText = ""
++
++    private func runDictationReplay() {
++        guard let typing = LiveFieldTyping(target: target) else { return }
++        let start = Date()
++        for words in ["你", "你好", "你好世", "你好世界"] {
++            typing.show(words)
++            if dictationFirstInsertMs < 0, !target.text.isEmpty {
++                dictationFirstInsertMs = Date().timeIntervalSince(start) * 1000
++            }
++        }
++        dictationStreamedBeforeStop = !target.text.isEmpty
++        _ = typing.takeBack()
++        target.insertText("你好世界。")
++        dictationFinalText = target.text
++        updateComposer()
++    }
++
+     private func updateComposer() {
+         let text = NSMutableAttributedString(string: target.text.isEmpty && target.marked.isEmpty
+                                              ? "  信息" : "  " + target.text)
+@@ -279,7 +345,36 @@ final class PinyinSnapshotCanvas: UIView {
+             "pinyinExperiment": PinyinKeyboardExperiment.isEnabled,
+             "fitScale": scale, "split": layout.isSplit,
+             "substitute": substitutesInnerGeometry,
++            // hex-mod v4: 门禁断言字段。
++            "candidateCount": keyboard.engine.pinyin.candidates?.itemCount ?? 0,
++            "translationsCount": keyboard.stripView.candidateTranslations.count,
++            "t9Active": keyboard.modT9Active,
++            "foldedForm": FoldLayoutSettingsStore.shared.foldedForm.rawValue,
++            "unfoldedForm": FoldLayoutSettingsStore.shared.unfoldedForm.rawValue,
++            "heightScale": Double(KeyboardLocalSettings.heightScale),
++            "themeName": KeyboardThemeStore.shared.effectiveTheme.rawValue,
++            "dictationFirstInsertMs": dictationFirstInsertMs,
++            "dictationStreamedBeforeStop": dictationStreamedBeforeStop,
++            "dictationFinalText": dictationFinalText,
++            "shownTools": keyboard.stripView.modShownToolNames,
++            "overflowTools": keyboard.stripView.modOverflowToolNames,
+         ]
++        if let bar = keyboard.stripView.subviews.compactMap({ $0 as? PinyinCandidateScrollView }).first {
++            metadata["dualRowVisibleCount"] = bar.dualRowVisibleCount
++            metadata["visibleCandidateCount"] = bar.visibleCandidateCount
++        }
++        // hex-mod v4: 键间隙采样点（相邻两键中点，换算到屏幕坐标），
++        // 脚本据此断言底色中性灰（主题只染按键不染底）。
++        let row0 = layout.keys.filter { $0.row == 0 }.sorted { $0.frame.minX < $1.frame.minX }
++        if row0.count >= 2 {
++            let a = row0[0].frame
++            let b = row0[1].frame
++            let point = CGPoint(x: (a.maxX + b.minX) / 2, y: a.midY)
++            let inWindow = keyboard.convert(point, to: nil)
++            metadata["gapPoint"] = [inWindow.x, inWindow.y]
++            metadata["keyPoint"] = [keyboard.convert(CGPoint(x: a.midX, y: a.midY), to: nil).x,
++                                    keyboard.convert(CGPoint(x: a.midX, y: a.midY), to: nil).y]
++        }
+         if substitutesInnerGeometry {
+             let rect = marker.convert(marker.bounds, to: screen.coordinateSpace)
+             metadata["marker"] = [rect.minX, rect.minY, rect.width, rect.height]
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardLayout.swift b/ios/HEXShared/FullKeyboard/KeyboardLayout.swift
+index 35be9e9..fa9b709 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardLayout.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardLayout.swift
+@@ -554,6 +554,22 @@ nonisolated struct KeyboardMetrics: Equatable, Sendable {
+         return fitted
+     }
+ 
++    /// hex-mod v4: 键盘高度调节——键高、行距、数字行等比缩放，候选条不变。
++    func scaled(by scale: CGFloat) -> KeyboardMetrics {
++        guard abs(scale - 1) > 0.001 else { return self }
++        var scaled = KeyboardMetrics(
++            side: side, gap: gap, rowGap: rowGap * scale, keyHeight: keyHeight * scale,
++            stripTop: stripTop, stripHeight: stripHeight, stripBottom: stripBottom,
++            keysTop: keysTop, keysBottom: keysBottom, cornerRadius: cornerRadius,
++            bottomRowTrim: bottomRowTrim * scale, bottomRowReturnColumn: bottomRowReturnColumn,
++            bottomRowLeadColumn: bottomRowLeadColumn,
++            modifierLetterRatio: modifierLetterRatio, pad: pad, accentCellWidth: accentCellWidth,
++            numberRowHeight: numberRowHeight * scale
++        )
++        scaled.appleBar = appleBar
++        return scaled
++    }
++
+     var stripArea: CGFloat { stripTop + stripHeight + stripBottom }
+     /// Row 4's keycap height.
+     var bottomRowHeight: CGFloat { keyHeight - bottomRowTrim }
+@@ -685,6 +701,8 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
+             orientation, innerWidth: innerWidth, posture: posture, windowInset: windowInset, phoneSize: phoneSize, pad: pad,
+             numberRow: numberRow, joinsUnfoldedKeyboard: joinsUnfoldedKeyboard
+         )
++        // hex-mod v4: 键盘高度系数（设置面板滑杆，键盘侧存储）。
++        metrics = metrics.scaled(by: KeyboardLocalSettings.heightScale)
+         if let availableHeight { metrics = metrics.fitted(toHeight: availableHeight) }
+         self.metrics = metrics
+         if metrics.pad?.isDocked == true {
+@@ -766,7 +784,9 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
+         pad: KeyboardPadPlacement? = nil,
+         numberRow: Bool = false
+     ) -> CGFloat {
+-        KeyboardMetrics.for(orientation, posture: posture, phoneSize: phoneSize, pad: pad, numberRow: numberRow).totalHeight
++        // hex-mod v4: 高度系数同步进首选高度，宿主据此给键盘留高。
++        KeyboardMetrics.for(orientation, posture: posture, phoneSize: phoneSize, pad: pad, numberRow: numberRow)
++            .scaled(by: KeyboardLocalSettings.heightScale).totalHeight
+     }
+ 
+     /// `KeyboardKey.row` for Settings › Keyboard › Number row's digits (row 1 is 0, the strip's
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+index d339078..5c9795e 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -538,10 +538,19 @@ final class KeyboardStripView: UIView {
+ 
+     /// 工具配置变化后刷新按钮显隐与布局（编辑面板回调）。
+     func refreshTools() {
++        ToolbarToolStore.shared.lastStripWidth = bounds.width // hex-mod v4
+         refreshToolButtons()
+         setNeedsLayout()
+     }
+ 
++    /// hex-mod v4: 当前工具栏实际显示的工具名（模拟器门禁断言用）。
++    var modShownToolNames: [String] {
++        ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess).map(\.rawValue)
++    }
++    var modOverflowToolNames: [String] {
++        ToolbarToolStore.shared.expandTools(hasFullAccess: toolsFullAccess).map(\.rawValue)
++    }
++
+     private func refreshToolButtons() {
+         let visible = ToolbarToolStore.shared.visibleTools(hasFullAccess: toolsFullAccess)
+         // hex-mod: 空闲留白模式下工具按钮也隐藏。
+@@ -659,6 +668,11 @@ final class KeyboardStripView: UIView {
+ 
+     override func layoutSubviews() {
+         super.layoutSubviews()
++        // hex-mod v4: 宽度变化（折叠/展开）时按新宽度重算工具溢出。
++        if abs(ToolbarToolStore.shared.lastStripWidth - bounds.width) > 1 {
++            ToolbarToolStore.shared.lastStripWidth = bounds.width
++            refreshToolButtons()
++        }
+         let midY = contentCenterY
+         place(statusLabel, CGRect(x: 16, y: max(0, midY - 12), width: max(0, bounds.width - 32), height: 24))
+         let chipH = min(34, max(18, min(bounds.height - 2 * pillInset, chipHeight ?? .infinity)))
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+index daeeffd..6f46fab 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+@@ -290,11 +290,14 @@ final class KeyboardThemeStore {
+     }
+ 
+     /// hex-mod v2: 工具栏主题按钮——循环切换到下一个主题并立即生效。
++    /// hex-mod v4: 按钮只在「自动 / 深棕 / 墨青」间循环。原版具名主题
++    /// （Forest/Ember 等）会染键盘底色，与 mod 主题外观相近，一次误触就落到
++    /// 染底主题（真机实证）；其余主题仍可在设置列表里选（原版对等保留）。
+     @discardableResult
+     func cycleNext() -> KeyboardTheme {
+-        let all = KeyboardTheme.allCases
+-        let index = all.firstIndex(of: effectiveTheme) ?? 0
+-        let next = all[(index + 1) % all.count]
++        let cycle: [KeyboardTheme] = [.automatic, .cocoa, .inkTeal]
++        let index = cycle.firstIndex(of: effectiveTheme) ?? -1
++        let next = cycle[(index + 1) % cycle.count]
+         select(next)
+         return next
+     }
+diff --git a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+index 2e7632b..528e748 100644
+--- a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
++++ b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+@@ -251,6 +251,11 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+ 
+     #if DEBUG
+     var totalCandidateControlCount: Int { visibleButtons.count + reusableButtons.count }
++    /// hex-mod v4: 可见候选里双行（中文+译文）完整显示的个数，模拟器门禁断言用。
++    var dualRowVisibleCount: Int {
++        visibleButtons.values.filter { $0.translation != nil && $0.bounds.height > 0 }.count
++    }
++    var visibleCandidateCount: Int { visibleButtons.count }
+     #endif
+ 
+     @MainActor
+@@ -260,6 +265,45 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+         // hex-mod: 双语候选译文与下半部点选回调。
+         private(set) var translation: String?
+         var onTranslationTap: ((String) -> Void)?
++        // hex-mod v4: 双行候选改用按钮内显式双标签。此前用 attributedTitle
++        // 两行文字会被 makeButton 的 titleTextAttributesTransformer 强制整串
++        // 17pt，两行合计约 40.6pt 超过候选行高被裁剪——候选看似消失。
++        private let primaryLabel = UILabel()
++        private let translationLabel = UILabel()
++
++        override init(frame: CGRect) {
++            super.init(frame: frame)
++            for label in [primaryLabel, translationLabel] {
++                label.textAlignment = .center
++                label.lineBreakMode = .byTruncatingTail
++                label.isHidden = true
++                label.isUserInteractionEnabled = false
++                addSubview(label)
++            }
++            primaryLabel.font = UIFont.systemFont(ofSize: 14)
++            primaryLabel.adjustsFontSizeToFitWidth = true
++            primaryLabel.minimumScaleFactor = 0.7
++            translationLabel.font = PinyinCandidateScrollView.translationFont
++            translationLabel.adjustsFontSizeToFitWidth = true
++            translationLabel.minimumScaleFactor = 0.7
++        }
++
++        @available(*, unavailable)
++        required init?(coder: NSCoder) { fatalError() }
++
++        override func layoutSubviews() {
++            super.layoutSubviews()
++            guard !primaryLabel.isHidden else { return }
++            let inset = PinyinCandidateScrollView.textInset
++            let width = max(0, bounds.width - 2 * inset)
++            let primaryHeight = ceil(primaryLabel.font.lineHeight)
++            let translationHeight = ceil(translationLabel.font.lineHeight)
++            let total = primaryHeight + translationHeight
++            let top = max(0, (bounds.height - total) / 2)
++            primaryLabel.frame = CGRect(x: inset, y: top, width: width, height: primaryHeight)
++            translationLabel.frame = CGRect(
++                x: inset, y: top + primaryHeight, width: width, height: translationHeight)
++        }
+ 
+         override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+             guard binding != nil, super.beginTracking(touch, with: event) else { return false }
+@@ -294,23 +338,21 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+             binding = (item.action, revision)
+             self.translation = translation
+             if let translation {
+-                // hex-mod: 双行候选——上行中文词，下行小字译文。
+-                var text = AttributedString(item.text)
+-                // hex-mod v2: 双行候选中文略小并可缩放截断，避免长词溢出。
+-                text.font = UIFont.systemFont(ofSize: 14)
+-                text.foregroundColor = ink
+-                var sub = AttributedString("\n" + translation)
+-                sub.font = PinyinCandidateScrollView.translationFont
+-                sub.foregroundColor = ink.withAlphaComponent(0.6)
+-                text.append(sub)
+-                configuration?.attributedTitle = text
++                // hex-mod v4: 双行候选——上行中文词，下行小字译文（显式双标签，
++                // 不走按钮标题，避免 transformer 强制字号裁剪）。点上行上屏
++                // 中文、点下行上屏译文（touchesEnded 按下半部判定）。
++                configuration?.attributedTitle = nil
+                 configuration?.title = nil
+-                titleLabel?.numberOfLines = 2
+-                titleLabel?.textAlignment = .center
+-                titleLabel?.lineBreakMode = .byTruncatingTail
+-                titleLabel?.adjustsFontSizeToFitWidth = true
+-                titleLabel?.minimumScaleFactor = 0.7
++                primaryLabel.text = item.text
++                primaryLabel.textColor = ink
++                translationLabel.text = translation
++                translationLabel.textColor = ink.withAlphaComponent(0.6)
++                primaryLabel.isHidden = false
++                translationLabel.isHidden = false
++                setNeedsLayout()
+             } else {
++                primaryLabel.isHidden = true
++                translationLabel.isHidden = true
+                 configuration?.attributedTitle = nil
+                 configuration?.title = item.text
+                 titleLabel?.numberOfLines = 1
+@@ -323,6 +365,8 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+         func unbind() {
+             binding = nil
+             translation = nil // hex-mod
++            primaryLabel.isHidden = true // hex-mod v4
++            translationLabel.isHidden = true // hex-mod v4
+             if let touch = trackingTouch { touchesCancelled([touch], with: nil) }
+             // Cancelling an idle system button still makes its next title fade in.
+             if isTracking { cancelTracking(with: nil) }
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 6449945..263cfe5 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -1232,16 +1232,16 @@ final class FullKeyboardView: UIView {
+         let key = "\(state.revision)|\(language)|" + words.joined(separator: ",")
+         guard key != bilingualWordsKey else { return }
+         bilingualWordsKey = key
+-        // 先显示缓存命中的译文，缺的异步补齐。
+-        var cached: [String: String] = [:]
+-        for word in words {
+-            if let hit = store.cached(word, language: language) { cached[word] = hit }
+-        }
++        // hex-mod v4: 先显示缓存+词典即时命中的译文，缺的防抖后异步补齐。
++        let cached = BilingualTranslator.immediateHits(words: words, targetLanguage: language)
+         stripView.candidateTranslations = cached
+         guard cached.count < words.count else { return }
+         bilingualTask?.cancel()
+         bilingualTask = Task { [weak self] in
+-            guard let self else { return }
++            // hex-mod v4（发热修复）：250ms 防抖——连续打字时只翻译停顿后的
++            // 最终候选，不再每个按键都 spawn 翻译任务。
++            try? await Task.sleep(for: .milliseconds(250))
++            guard !Task.isCancelled, let self, self.bilingualWordsKey == key else { return }
+             let outcome = await self.bilingualTranslator.translate(words: words, targetLanguage: language)
+             guard !Task.isCancelled, self.bilingualWordsKey == key else { return }
+             switch outcome {
+@@ -1470,6 +1470,9 @@ final class FullKeyboardView: UIView {
+         t9Panel?.isHidden = !t9Active || toolPanelOpen
+     }
+ 
++    /// hex-mod v4: 当前是否九宫格形态（模拟器门禁几何断言用）。
++    var modT9Active: Bool { t9Active }
++
+     // hex-mod: 折叠/展开判定（宽度阈值）与九宫格显隐；切换不丢组字。
+     private func updateFoldLayout() {
+         let shouldUseT9 = FoldLayoutSettingsStore.shared.usesT9(width: bounds.width)
+@@ -1498,8 +1501,15 @@ final class FullKeyboardView: UIView {
+             panel.onReturn = { [weak self] in self?.t9Return() }
+             panel.onPunctuation = { [weak self] punctuation in self?.t9Punctuation(punctuation) }
+             panel.onSwitchToFull = { [weak self] in
+-                FoldLayoutSettingsStore.shared.setLock(.full)
+-                self?.updateFoldLayout()
++                // hex-mod v4: 把当前折叠状态的形态设为全键盘（另一状态不受影响）。
++                guard let self else { return }
++                let store = FoldLayoutSettingsStore.shared
++                if store.isFolded(width: self.bounds.width) {
++                    store.setFoldedForm(.full)
++                } else {
++                    store.setUnfoldedForm(.full)
++                }
++                self.updateFoldLayout()
+             }
+             panel.frame = clipboardHistoryPanelFrame
+             insertSubview(panel, aboveSubview: plane)
+@@ -1673,25 +1683,32 @@ final class FullKeyboardView: UIView {
+         guard !showsRecording, emojiPanel == nil else { return }
+         keyFeedback()
+         closeAllToolPanels()
++        // hex-mod v4: 翻译按键只弹语言选择。选好语言即开启双行候选：
++        // 输入与原生一致，候选下行显示译文，点译文直接上屏。
+         let panel = TranslatePanelView()
+-        panel.onInsert = { [weak self] text in
++        panel.onSelectLanguage = { [weak self] code in
+             guard let self else { return }
++            BilingualSettingsStore.shared.setTargetLanguage(code)
++            BilingualSettingsStore.shared.setEnabled(true)
++            self.bilingualPackMissing = false
+             self.closeTranslatePanel()
+-            self.insertFromPanel(text)
++            self.refreshStrip()
++            let name = BilingualSettingsStore.languages.first { $0.code == code }?.name ?? code
++            self.showCrossDeviceStatus(String(localized: "翻译候选：\(name)"))
+         }
+-        panel.onReplace = { [weak self] text in
+-            // 选中文本时 insertText 直接替换选区。
++        panel.onDisable = { [weak self] in
+             guard let self else { return }
++            BilingualSettingsStore.shared.setEnabled(false)
+             self.closeTranslatePanel()
+-            self.insertFromPanel(text)
++            self.refreshStrip()
++            self.showCrossDeviceStatus(String(localized: "翻译候选已关闭"))
+         }
+         panel.onClose = { [weak self] in self?.closeTranslatePanel() }
+         panel.frame = clipboardHistoryPanelFrame
+         addSubview(panel)
+         translatePanel = panel
+         plane.isHidden = true
+-        let (source, kind) = translateSource()
+-        panel.start(source: source, kind: kind)
++        panel.start()
+     }
+ 
+     func closeTranslatePanel() {
+@@ -1702,21 +1719,6 @@ final class FullKeyboardView: UIView {
+         syncPlaneVisibility() // hex-mod
+     }
+ 
+-    /// 翻译原文：选中文本 > 剪贴板（完全访问）> 光标前最后一句。
+-    private func translateSource() -> (String, TranslatePanelView.SourceKind) {
+-        if let selected = engine.target.selectedText,
+-           !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+-            return (selected, .selection)
+-        }
+-        if model.hasFullAccess, let clip = KeyboardClipboardTracker.read(.general),
+-           !clip.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+-            return (clip, .clipboard)
+-        }
+-        let before = engine.target.documentContextBeforeInput ?? ""
+-        let sentence = before.split(whereSeparator: { ".。!！?？\n".contains($0) }).last.map(String.init) ?? before
+-        return (sentence.trimmingCharacters(in: .whitespacesAndNewlines), .context)
+-    }
+-
+     /// 算式候选点选：删掉输入框里的算式，插入「算式=结果」。
+     func acceptCalcSuggestion(_ suggestion: KeyboardSuggestion) -> Bool {
+         guard let calcSuggestion, suggestion == calcSuggestion, let expr = calcExpression,
+diff --git a/ios/HEXShared/LiveDictation.swift b/ios/HEXShared/LiveDictation.swift
+index 2a8eae3..a249966 100644
+--- a/ios/HEXShared/LiveDictation.swift
++++ b/ios/HEXShared/LiveDictation.swift
+@@ -133,14 +133,37 @@ nonisolated struct LiveDictationSettings {
+         self.defaults = defaults
+     }
+ 
++    // hex-mod v4: 企业签名（全能签）下键盘读不到 App Group，这两个开关此前
++    // 恒为默认值——边说边打恒关，听写只剩停录后整段上屏（慢且不直达输入框）。
++    // 改为键盘扩展侧存储优先；边说边打在键盘侧默认开（用户要求直接进输入框）。
+     var showsPreview: Bool {
+-        get { defaults?.object(forKey: Self.previewKey) as? Bool ?? true }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.previewKey) }
++        get {
++            if KeyboardLocalSettings.isExtensionProcess {
++                return KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.liveDictationPreview) ?? true
++            }
++            return defaults?.object(forKey: Self.previewKey) as? Bool ?? true
++        }
++        nonmutating set {
++            if KeyboardLocalSettings.isExtensionProcess {
++                KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.liveDictationPreview)
++            }
++            defaults?.set(newValue, forKey: Self.previewKey)
++        }
+     }
+ 
+     var typesIntoField: Bool {
+-        get { defaults?.object(forKey: Self.typingKey) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.typingKey) }
++        get {
++            if KeyboardLocalSettings.isExtensionProcess {
++                return KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.liveDictationTyping) ?? true
++            }
++            return defaults?.object(forKey: Self.typingKey) as? Bool ?? false
++        }
++        nonmutating set {
++            if KeyboardLocalSettings.isExtensionProcess {
++                KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.liveDictationTyping)
++            }
++            defaults?.set(newValue, forKey: Self.typingKey)
++        }
+     }
+ 
+     /// Either switch needs live words while recording.

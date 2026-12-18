@@ -25,10 +25,47 @@ final class FoldLayoutSettingsStore {
         }
     }
 
+    /// hex-mod v4: 折叠/展开两种形态各自可选九宫格或全键盘（用户设计）。
+    enum Form: String, CaseIterable {
+        case t9
+        case full
+
+        var title: String {
+            switch self {
+            case .t9: return String(localized: "九宫格")
+            case .full: return String(localized: "全键盘")
+            }
+        }
+    }
+
     private struct File: Codable {
         var autoSwitch: Bool = true
         var lock: String = Lock.auto.rawValue
         var widthThreshold: Double = 560
+        // hex-mod v4: 默认折叠=九宫格、展开=全键盘。
+        var foldedForm: String = Form.t9.rawValue
+        var unfoldedForm: String = Form.full.rawValue
+
+        enum CodingKeys: String, CodingKey {
+            case autoSwitch, lock, widthThreshold, foldedForm, unfoldedForm
+        }
+
+        init() {}
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            autoSwitch = try container.decodeIfPresent(Bool.self, forKey: .autoSwitch) ?? true
+            lock = try container.decodeIfPresent(String.self, forKey: .lock) ?? Lock.auto.rawValue
+            widthThreshold = try container.decodeIfPresent(Double.self, forKey: .widthThreshold) ?? 560
+            // 旧版锁定迁移：锁九宫格→两态皆九宫格；锁全键盘→两态皆全键盘。
+            let migrated: (String, String) = switch Lock(rawValue: lock) ?? .auto {
+            case .t9: (Form.t9.rawValue, Form.t9.rawValue)
+            case .full: (Form.full.rawValue, Form.full.rawValue)
+            case .auto: (Form.t9.rawValue, Form.full.rawValue)
+            }
+            foldedForm = try container.decodeIfPresent(String.self, forKey: .foldedForm) ?? migrated.0
+            unfoldedForm = try container.decodeIfPresent(String.self, forKey: .unfoldedForm) ?? migrated.1
+        }
     }
 
     private var file = File()
@@ -42,18 +79,22 @@ final class FoldLayoutSettingsStore {
     var autoSwitch: Bool { loadIfNeeded(); return file.autoSwitch }
     var lock: Lock { loadIfNeeded(); return Lock(rawValue: file.lock) ?? .auto }
     var widthThreshold: CGFloat { loadIfNeeded(); return CGFloat(file.widthThreshold) }
+    /// hex-mod v4: 折叠时形态 / 展开时形态，各自独立设置。
+    var foldedForm: Form { loadIfNeeded(); return Form(rawValue: file.foldedForm) ?? .t9 }
+    var unfoldedForm: Form { loadIfNeeded(); return Form(rawValue: file.unfoldedForm) ?? .full }
 
     func setAutoSwitch(_ value: Bool) { loadIfNeeded(); file.autoSwitch = value; save() }
     func setLock(_ value: Lock) { loadIfNeeded(); file.lock = value.rawValue; save() }
     func setWidthThreshold(_ value: CGFloat) { loadIfNeeded(); file.widthThreshold = Double(value); save() }
+    func setFoldedForm(_ value: Form) { loadIfNeeded(); file.foldedForm = value.rawValue; save() }
+    func setUnfoldedForm(_ value: Form) { loadIfNeeded(); file.unfoldedForm = value.rawValue; save() }
 
-    /// 当前宽度下是否应使用九宫格。
+    /// 当前宽度是否折叠态（宽度阈值判定，与既有信号一致）。
+    func isFolded(width: CGFloat) -> Bool { width < widthThreshold }
+
+    /// 当前宽度下是否应使用九宫格：按折叠/展开各自的形态设置自动切换。
     func usesT9(width: CGFloat) -> Bool {
-        switch lock {
-        case .t9: return true
-        case .full: return false
-        case .auto: return autoSwitch && width < widthThreshold
-        }
+        isFolded(width: width) ? foldedForm == .t9 : unfoldedForm == .t9
     }
 
     private func loadIfNeeded() {
