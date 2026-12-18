@@ -24,12 +24,15 @@ extension Notification.Name {
 struct RootView: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
     @State private var tab = 0
+    private var listSelection: Binding<Int?> {
+        Binding(get: { tab }, set: { tab = $0 ?? 0 })
+    }
 
     var body: some View {
         if sizeClass == .regular {
             // iPhone Duo unfolded / iPad: two-column layout, no narrow center column.
             NavigationSplitView {
-                List(selection: $tab) {
+                List(selection: listSelection) {
                     Label("解析", systemImage: "link").tag(0)
                     Label("下载", systemImage: "arrow.down.circle").tag(1)
                     Label("我的", systemImage: "person.crop.circle").tag(2)

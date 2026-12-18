@@ -1,4 +1,5 @@
 import Foundation
+import Combine
 
 struct ParseFormat: Codable, Identifiable, Hashable {
     let id: String
