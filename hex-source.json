@@ -17,6 +17,13 @@
       "category": "utilities",
       "versions": [
         {
+          "version": "9.0.0-mod2",
+          "date": "2026-12-18T17:28:47+08:00",
+          "localizedDescription": "v2 修复版（15 项）：验证码置顶一键填入、语音翻译按原版、主 App Duo 宽屏、完全访问检测修复、全部设置移键盘侧、听写去重、撤销听写不重叠、微信式工具栏定制（固定最多 4 + 展开面板）、主题切换即时生效且只改按键颜色、展开合并键盘、双行候选、计算器布局重做、表情面板中文与中文搜索、震动加强四档。未签名 IPA，需用全能签企业证书签名安装（覆盖安装保留词库学习）。",
+          "downloadURL": "https://github.com/cui7878/CuiAnce/releases/download/hexpinyin-lite-mod-1/HexPinyin-Lite-mod.ipa",
+          "size": 117593007
+        },
+        {
           "version": "9.0.0-mod1",
           "date": "2026-12-18T07:46:39+08:00",
           "localizedDescription": "首版：补丁 01-19（拼音默认开、剪切板、翻译、计算器、跨屏传输、Duo 折叠、双主题）。",
