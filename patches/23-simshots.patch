@@ -1,5 +1,5 @@
 diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
-index 0e67c08..bef38d9 100755
+index 0e67c08..5526926 100755
 --- a/pinyin/scripts/package.sh
 +++ b/pinyin/scripts/package.sh
 @@ -204,3 +204,118 @@ done
@@ -15,7 +15,7 @@ index 0e67c08..bef38d9 100755
 +  set +e
 +  sim_log="$repo/../sim-verify.log"
 +  sim_status="FAIL"
-+  {
++  (
 +    set -x
 +    export HEXPY_THIRD_PARTY="$third_party"
 +    cd "$repo/ios" || exit 11
@@ -94,7 +94,7 @@ index 0e67c08..bef38d9 100755
 +    shot "$PHONE" panel-phone-translate.png --snap-state full-keyboard-pinyin-mod-translate --mod-theme cocoa
 +    shot "$PHONE" panel-phone-clipboard.png --snap-state full-keyboard-pinyin-mod-clipboard --mod-theme cocoa
 +    ls -lh "$SHOTS/"
-+  } > "$sim_log" 2>&1
++  ) > "$sim_log" 2>&1
 +  sim_rc=$?
 +  if [ "$sim_rc" -eq 0 ]; then sim_status="OK"; fi
 +  echo "sim-verify rc=$sim_rc status=$sim_status"
