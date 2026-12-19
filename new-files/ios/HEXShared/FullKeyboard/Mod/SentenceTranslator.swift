@@ -64,7 +64,12 @@ final class SentenceTranslator {
             case .supported:
                 return dictionaryResult(trimmed, target: target, direction: direction, state: .notDownloaded)
             case .unsupported:
-                return dictionaryResult(trimmed, target: target, direction: direction, state: .unsupported)
+                // Offered pairs are framework-supported on device; an
+                // .unsupported answer here means the translation service
+                // is unavailable in this environment (simulator), which
+                // reads honestly as pack-not-downloaded, not unsupported.
+                let offered = Self.pairs.contains { $0.code == target }
+                return dictionaryResult(trimmed, target: target, direction: direction, state: offered ? .notDownloaded : .unsupported)
             @unknown default:
                 return dictionaryResult(trimmed, target: target, direction: direction, state: .dictionaryOnly)
             }

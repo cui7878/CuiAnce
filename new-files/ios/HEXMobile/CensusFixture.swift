@@ -84,6 +84,9 @@ final class CensusEngine {
 
     /// 命中须为 target 或其后代（面板错位/被遮挡时落到祖先或兄弟即 miss）。
     func hitCheck(target: UIView, point: CGPoint) -> (ok: Bool, chain: [String], desc: String, hit: UIView?) {
+        // Settle layout first: freshly presented panels report zero/stale
+        // frames until the window lays out, which read as hit misses.
+        target.window?.layoutIfNeeded()
         guard let window = target.window else { return (false, [], "no-window", nil) }
         let (chain, hit) = hitChain(at: point, in: window)
         var ok = false
