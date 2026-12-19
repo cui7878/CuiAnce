@@ -1,0 +1,37 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index 10a6db6..c446007 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -396,14 +396,15 @@ struct ContentView: View {
+     @MainActor
+     private static func collectAxElements(in root: UIView) -> [NSObject] {
+         var out: [NSObject] = []
+-        func walk(_ object: NSObject) {
++        func walk(_ object: Any) {
++            guard let object = object as? NSObject else { return }
+             let traits = object.accessibilityTraits
+             let actionable = traits.contains(.button) || traits.contains(.link) || traits.contains(.adjustable)
+                 || object.accessibilityValue != nil
+             if actionable, let label = object.accessibilityLabel, !label.isEmpty {
+                 out.append(object)
+             }
+-            for child in object.accessibilityElements ?? [] { walk(child as NSObject) }
++            for child in object.accessibilityElements ?? [] { walk(child) }
+         }
+         walk(root)
+         return out
+@@ -425,10 +426,11 @@ struct ContentView: View {
+ 
+     @MainActor
+     private static func findAccessibilityElement(id: String, in root: UIView) -> NSObject? {
+-        func search(_ object: NSObject) -> NSObject? {
+-            if object.accessibilityIdentifier == id { return object }
++        func search(_ object: Any) -> NSObject? {
++            guard let object = object as? NSObject else { return nil }
++            if (object as? UIAccessibilityIdentification)?.accessibilityIdentifier == id { return object }
+             for child in object.accessibilityElements ?? [] {
+-                if let hit = search(child as NSObject) { return hit }
++                if let hit = search(child) { return hit }
+             }
+             return nil
+         }
