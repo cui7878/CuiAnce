@@ -1,0 +1,425 @@
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
+index bb9dac1..71c803d 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
+@@ -185,6 +185,36 @@ extension FullKeyboardEngine {
+         return commitPinyinRaw()
+     }
+ 
++    // hex-mod route2 M4: 译文上屏——原生按序号选候选（消耗对应拼音段、保留
++    // 剩余 preedit，修 R11）后把落盘 committed 换成译文；mixed 直接以译文为
++    // conversion 落盘。守卫与 choosePinyinCandidate 同源。
++    @discardableResult
++    func commitPinyinTranslation(_ text: String, action: PinyinCandidateAction, revision: UInt64) -> Bool {
++        guard ModSwitch.bilingual, !text.isEmpty else { return false }
++        guard !consumeCustomKeyMarkBeforeAction() else { return false } // hex-pinyin
++        guard !pinyin.isDisappearing, !pinyin.isUpdating,
++              let state = pinyin.candidates, revision == state.revision,
++              let (document, identity) = liveOwnedPinyinDocument(), let engine = pinyin.engine else { return false }
++        let accepted: Bool
++        switch action {
++        case .raw:
++            return false
++        case .native(let index):
++            guard state.source == .native, pinyinShowsConversion(at: index, in: state, document: identity) else { return false }
++            var update = engine.selectCandidate(index)
++            guard update.committed?.isEmpty == false else { return false }
++            update.committed = text
++            pinyin.input.keepSwipeRanges(after: update, replacing: state.rawInput)
++            accepted = applyPinyin(update, in: document, identity: identity, keepsPanelOpen: true)?.handled == true
++        case .mixed(let index):
++            guard state.source == .mixed, pinyinShowsConversion(at: index, in: state, document: identity) else { return false }
++            let update = pinyin.input.commit(using: engine, conversion: text)
++            accepted = applyPinyin(update, in: document, identity: identity)?.handled == true
++        }
++        if accepted, pinyinRetypeDocument == identity { pinyinRetypeDocument = nil }
++        return accepted
++    }
++
+     @discardableResult
+     func commitPinyinRaw(notifiesEdit: Bool = true) -> Bool {
+         guard pinyinReplayStillOwnsField else { return false }
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Trackpad.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Trackpad.swift
+index a62c30b..f2c74a7 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Trackpad.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Trackpad.swift
+@@ -14,6 +14,7 @@ extension FullKeyboardEngine {
+     /// cursor used to type one beside the space already there).
+     func holdSpace(forTouch id: Int) {
+         withPinyinGesture(pinyinTouchTokens[id]) { // hex-pinyin
++            guard !spaceCandidateSelect.isActive else { return } // hex-mod route2 M4: 滑选中不进触控板
+             guard var touch = touches[id], touch.key.kind == .space, !touch.committed, !touch.isTrackpad, !touch.isLanguageSwipe else { return }
+             startTrackpad(&touch, id: id, hold: true, time: nil)
+         }
+@@ -25,6 +26,17 @@ extension FullKeyboardEngine {
+     /// it with one language and type no space (TestFlight build 56, iPhone Duo), where Apple's
+     /// types one (iOS 27.2: taps of 60 to 150 ms sliding 8 to 24 pt, slides of 40 pt in 150 ms).
+     func moveSpaceBar(_ touch: inout ActiveTouch, id: Int, to point: CGPoint, time: TimeInterval?) -> Bool {
++        // hex-mod route2 M4: 空格滑选在原版语言滑动之前接管（守卫 R-05：
++        // 仅组字且候选可见；无候选时直通下方原版路径）。
++        if ModSwitch.bilingual, !touch.isTrackpad, !touch.isLanguageSwipe,
++           let candidates = pinyin.candidates, candidates.itemCount > 0,
++           spaceCandidateSelect.move(
++               dx: point.x - touch.startPoint.x, dy: point.y - touch.startPoint.y,
++               candidates: candidates, translations: pinyinCandidateTranslations, engine: self
++           ) {
++            touch.committed = spaceCandidateSelect.didSelect
++            return true
++        }
+         if touch.isLanguageSwipe { return true }
+         if !touch.isTrackpad, !touch.committed, switchesLanguage, abs(point.x - touch.startPoint.x) >= Self.trackpadActivationDistance {
+             touch.isLanguageSwipe = true
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+index 061261e..d770c1f 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+@@ -257,6 +257,8 @@ final class FullKeyboardEngine {
+     var pinyinGestureFieldIdentity: PinyinGestureFieldIdentity? // hex-pinyin
+     var pinyinTouchTokens: [Int: PinyinGestureToken] = [:] // hex-pinyin
+     var activePinyinGesture: PinyinGestureToken? // hex-pinyin
++    var spaceCandidateSelect = SpaceCandidateSelect() // hex-mod route2 M4: 空格滑选状态机
++    var pinyinCandidateTranslations: [String: String] = [:] // hex-mod route2 M4: 当前译文表（空格深下滑选译文）
+     var pinyinSelectionGesture: PinyinGestureToken? // hex-pinyin
+     var touchCancellationGeneration: UInt64 = 0 // hex-pinyin
+     var onPinyinPunctuationDocumentChange: (() -> Void)? // hex-pinyin
+@@ -874,6 +876,7 @@ final class FullKeyboardEngine {
+             shift.shiftUp()
+             logState("shift_key")
+         case .space:
++            spaceCandidateSelect.reset() // hex-mod route2 M4: 抬起清高亮（已选词由 committed 吞空格）
+             if touch.isTrackpad {
+                 liftTrackpad(&touch)
+                 typingLog?.ui("trackpad_end", [
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+index bba7cd0..4310228 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -61,11 +61,22 @@ final class KeyboardStripView: UIView {
+     }
+     // hex-pinyin
+     var onSelectPinyinCandidate: ((PinyinCandidateAction, UInt64) -> Void)?
++    // hex-mod route2 M4: 双行译文转发（译文表/译文点选/空格滑选高亮）。
++    var onTranslationTap: ((PinyinCandidateAction, UInt64, String) -> Void)?
++    var candidateTranslations: [String: String] = [:] {
++        didSet { if candidateTranslations != oldValue { candidateScroll.candidateTranslations = candidateTranslations } }
++    }
++    var modCandidateHighlight: Int? {
++        didSet { if modCandidateHighlight != oldValue { candidateScroll.highlightedCandidateIndex = modCandidateHighlight } }
++    }
+     // hex-pinyin
+     var onLoadMorePinyinBarCandidates: ((UInt64, Int) -> Bool)?
+     private lazy var candidateScroll: PinyinCandidateScrollView = {
+         let scroll = PinyinCandidateScrollView()
+         scroll.onSelect = { [weak self] index, revision in self?.onSelectPinyinCandidate?(index, revision) }
++        scroll.onTranslationTap = { [weak self] action, revision, text in // hex-mod route2 M4
++            self?.onTranslationTap?(action, revision, text)
++        }
+         // hex-pinyin
+         scroll.onLoadMore = { [weak self] revision, cursor in
+             self?.onLoadMorePinyinBarCandidates?(revision, cursor) ?? false
+diff --git a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+index 3dd8abf..fd7a9bd 100644
+--- a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
++++ b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+@@ -4,6 +4,15 @@ import UIKit
+ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+     var onSelect: ((PinyinCandidateAction, UInt64) -> Void)?
+     var onLoadMore: ((UInt64, Int) -> Bool)?
++    // hex-mod route2 M4: 双行译文（词 -> 译文）、译文行点选、空格滑选高亮。
++    var onTranslationTap: ((PinyinCandidateAction, UInt64, String) -> Void)?
++    var candidateTranslations: [String: String] = [:] {
++        didSet { if candidateTranslations != oldValue { applyTranslationsInPlace() } }
++    }
++    var highlightedCandidateIndex: Int? {
++        didSet { if highlightedCandidateIndex != oldValue { setNeedsLayout(); scrollHighlightIntoView() } }
++    }
++    private let highlightLayer = CALayer()
+ 
+     static let pillHeight: CGFloat = 37
+     private static let font = UIFont.systemFont(ofSize: 17)
+@@ -40,6 +49,11 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+         firstCandidatePill.cornerRadius = 9
+         firstCandidatePill.isHidden = true
+         layer.addSublayer(firstCandidatePill)
++        // hex-mod route2 M4: 空格滑选高亮层（在首选 pill 之上、按钮之下由布局顺序保证）。
++        highlightLayer.cornerRadius = 9
++        highlightLayer.borderWidth = 1.5
++        highlightLayer.isHidden = true
++        layer.addSublayer(highlightLayer)
+     }
+ 
+     @available(*, unavailable)
+@@ -62,8 +76,8 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+         if let state {
+             for position in (edges.count - 1)..<state.itemCount {
+                 let text = state.item(at: position).text
+-                let width = ceil((text as NSString).size(withAttributes: [.font: Self.font]).width)
+-                edges.append(edges[edges.count - 1] + width + 2 * Self.textInset + Self.spacing)
++                // hex-mod route2 M4: 双行宽度取中文/译文较宽者。
++                edges.append(edges[edges.count - 1] + candidateWidth(for: text) + Self.spacing)
+             }
+         } else {
+             updateAccessibilityElements(nil)
+@@ -76,6 +90,43 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+         setNeedsLayout()
+     }
+ 
++    // hex-mod route2 M4: 双行宽度（中文 15pt / 译文 10pt，单行时回原版 17pt）。
++    private var dualRow: Bool { ModSwitch.bilingual && !candidateTranslations.isEmpty }
++
++    private func candidateWidth(for text: String) -> CGFloat {
++        let zhFont = dualRow ? UIFont.systemFont(ofSize: 15) : Self.font
++        var width = ceil((text as NSString).size(withAttributes: [.font: zhFont]).width)
++        if let translation = candidateTranslations[text], !translation.isEmpty {
++            let trWidth = ceil((translation as NSString).size(withAttributes: [.font: UIFont.systemFont(ofSize: 10)]).width)
++            width = max(width, trWidth)
++        }
++        return width + 2 * Self.textInset
++    }
++
++    /// hex-mod route2 M4 (F2): 译文落地原地更新——重算宽度、更新可见按钮译文行与
++    /// frame，按钮身份与在途触摸（trackingTouch）不回收、不取消。
++    private func applyTranslationsInPlace() {
++        guard let state else { return }
++        var nextEdges: [CGFloat] = [Self.inset]
++        for position in 0..<state.itemCount {
++            nextEdges.append(nextEdges[nextEdges.count - 1] + candidateWidth(for: state.item(at: position).text) + Self.spacing)
++        }
++        edges = nextEdges
++        for (index, button) in visibleButtons where index < state.itemCount {
++            button.setTranslation(candidateTranslations[state.item(at: index).text], ink: palette.pinyinCandidateInk)
++            button.frame = frame(at: index)
++        }
++        setNeedsLayout()
++    }
++
++    private func scrollHighlightIntoView() {
++        guard let index = highlightedCandidateIndex, index + 1 < edges.count, bounds.width > 0 else { return }
++        let rect = CGRect(x: edges[index], y: 0, width: edges[index + 1] - edges[index], height: bounds.height)
++        if !bounds.contains(rect) {
++            scrollRectToVisible(rect.insetBy(dx: -24, dy: 0), animated: true)
++        }
++    }
++
+     override func touchesShouldCancel(in view: UIView) -> Bool {
+         view is UIButton || super.touchesShouldCancel(in: view)
+     }
+@@ -111,11 +162,36 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+         }
+         CATransaction.commit()
+ 
++        // hex-mod route2 M4: 空格滑选高亮框（转换序号 -> 条目位置含 raw 占位）。
++        CATransaction.begin()
++        CATransaction.setDisableActions(true)
++        if let state, let highlight = highlightedCandidateIndex,
++           let position = itemPosition(forConversion: highlight, in: state), position + 1 < edges.count {
++            highlightLayer.isHidden = false
++            highlightLayer.borderColor = palette.pinyinCandidateInk.cgColor
++            highlightLayer.frame = CGRect(
++                x: edges[position], y: (bounds.height - Self.pillHeight) / 2,
++                width: edges[position + 1] - edges[position] - Self.spacing, height: Self.pillHeight
++            )
++        } else {
++            highlightLayer.isHidden = true
++        }
++        CATransaction.commit()
++
+         guard let state, bounds.width > 0, bounds.height > 0 else { return }
+         layoutVisibleButtons(in: state)
+         requestMoreNearEnd()
+     }
+ 
++    /// hex-mod route2 M4: 转换序号 -> 条目位置（native 的 raw 占位在 labels 末尾，
++    /// mixed 在 0 位；与 PinyinCandidates.item(at:) 的映射一致）。
++    private func itemPosition(forConversion index: Int, in state: PinyinCandidates) -> Int? {
++        guard (0..<state.barEndIndex).contains(index) else { return nil }
++        if state.rawInput.isEmpty { return index }
++        let rawPosition = state.source == .mixed ? 0 : state.labels.count
++        return index >= rawPosition ? index + 1 : index
++    }
++
+     private func layoutVisibleButtons(in state: PinyinCandidates) {
+         let margin: CGFloat = 44
+         let minX = bounds.minX - margin
+@@ -138,7 +214,9 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+             } else {
+                 button = reusableButtons.popLast() ?? makeButton()
+                 let item = state.item(at: index)
+-                button.bind(item, revision: state.revision, ink: palette.pinyinCandidateInk)
++                // hex-mod route2 M4: 绑定时带译文行。
++                button.bind(item, revision: state.revision, ink: palette.pinyinCandidateInk,
++                            translation: candidateTranslations[item.text])
+                 visibleButtons[index] = button
+                 addSubview(button)
+                 button.frame = frame(at: index)
+@@ -182,6 +260,13 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+             guard let binding = button?.binding, self?.state?.revision == binding.revision else { return }
+             self?.onSelect?(binding.action, binding.revision)
+         }, for: .primaryActionTriggered)
++        // hex-mod route2 M4: 译文行点选（下半部触摸由按钮分界后回调）。
++        button.onTranslationTap = { [weak self, weak button] in
++            guard let button, let binding = button.binding,
++                  self?.state?.revision == binding.revision,
++                  let translation = button.translationText, !translation.isEmpty else { return }
++            self?.onTranslationTap?(binding.action, binding.revision, translation)
++        }
+         return button
+     }
+ 
+@@ -260,12 +345,29 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+         button.sendActions(for: .primaryActionTriggered)
+         return true
+     }
++
++    // hex-mod route2 M4: 双行普查访问器（译文表/双行可见数/译文行点按/高亮）。
++    var modCandidateTranslations: [String: String] { candidateTranslations }
++    var modDualRowVisibleCount: Int {
++        visibleButtons.values.filter { $0.translationText?.isEmpty == false }.count
++    }
++    var modHighlightedCandidateIndex: Int? { highlightedCandidateIndex }
++    @discardableResult
++    func modTapTranslation(index: Int) -> Bool {
++        layoutIfNeeded()
++        guard let button = visibleButtons[index], button.translationText?.isEmpty == false else { return false }
++        button.onTranslationTap?()
++        return true
++    }
+     #endif
+ 
+     @MainActor
+     final class CandidateButton: UIButton {
+         private(set) var binding: (action: PinyinCandidateAction, revision: UInt64)?
+         private(set) weak var trackingTouch: UITouch?
++        // hex-mod route2 M4: 译文行（configuration.subtitle）与下半部点选回调。
++        private(set) var translationText: String?
++        var onTranslationTap: (() -> Void)?
+ 
+         override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
+             guard binding != nil, super.beginTracking(touch, with: event) else { return false }
+@@ -277,6 +379,13 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+             // A lift belonging to the old binding can arrive after this button is reused.
+             guard let touch = trackingTouch, touches.contains(touch) else { return }
+             trackingTouch = nil
++            // hex-mod route2 M4: 落点在下半部且有译文 -> 上屏译文（不触发中文 action）。
++            if ModSwitch.bilingual, let translationText, !translationText.isEmpty,
++               touch.location(in: self).y > bounds.height * 0.55 {
++                cancelTracking(with: event)
++                onTranslationTap?()
++                return
++            }
+             super.touchesEnded(touches, with: event)
+         }
+ 
+@@ -290,15 +399,36 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+             super.cancelTracking(with: event)
+         }
+ 
+-        func bind(_ item: PinyinCandidate, revision: UInt64, ink: UIColor) {
++        func bind(_ item: PinyinCandidate, revision: UInt64, ink: UIColor, translation: String? = nil) {
+             binding = (item.action, revision)
+             configuration?.title = item.text
+             configuration?.baseForegroundColor = ink
++            setTranslation(translation, ink: ink)
+             isEnabled = true
+         }
+ 
++        /// hex-mod route2 M4: 原地更新译文行（F2：不触碰 binding 与在途触摸）。
++        func setTranslation(_ translation: String?, ink: UIColor) {
++            translationText = translation
++            let dual = ModSwitch.bilingual && translation?.isEmpty == false
++            configuration?.subtitle = dual ? translation : nil
++            configuration?.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
++                var attributes = attributes
++                attributes.font = .systemFont(ofSize: dual ? 15 : 17)
++                return attributes
++            }
++            configuration?.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { attributes in
++                var attributes = attributes
++                attributes.font = .systemFont(ofSize: 10)
++                attributes.foregroundColor = ink.withAlphaComponent(0.6)
++                return attributes
++            }
++        }
++
+         func unbind() {
+             binding = nil
++            translationText = nil
++            configuration?.subtitle = nil
+             if let touch = trackingTouch { touchesCancelled([touch], with: nil) }
+             // Cancelling an idle system button still makes its next title fade in.
+             if isTracking { cancelTracking(with: nil) }
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift
+index 4b56bf8..dee6ddd 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift
+@@ -36,6 +36,7 @@ extension FullKeyboardView {
+     }
+ 
+     func pinyinKeyboardWillDisappear() {
++        BilingualStore.shared.flush() // hex-mod route2 M4: 消失时落盘缓存（R9）
+         endBarHold()
+         isUserInteractionEnabled = false
+         hexKey.cancelTracking(with: nil)
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index e890421..d271dbe 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -38,6 +38,8 @@ final class FullKeyboardView: UIView {
+ 
+     let stripView = KeyboardStripView()
+     let modPanels = ModPanelHost() // hex-mod route2 M-TB: lift 面板宿主
++    let bilingualCoordinator = BilingualCoordinator() // hex-mod route2 M4: 双行译文调度
++    var bilingualNoticeText: String? // hex-mod route2 M4: 语言包提示文案
+     /// The strip's two-thumb selection: the range, then its actions (Settings › Experiments).
+     let selectionStrip = TrackpadSelectionStripView()
+     /// The keys' touch surface; tests feed it touch samples.
+@@ -259,6 +261,7 @@ final class FullKeyboardView: UIView {
+         } // hex-pinyin
+         stripView.onDismissNotice = { [weak self] in // hex-pinyin
+             guard let self, !self.engine.consumeCustomKeyMarkBeforeAction() else { return } // hex-pinyin
++            self.bilingualCoordinator.dismissNotice() // hex-mod route2 M4: 提示关闭仅本会话（R10）
+             self.dismissModelNotice() // hex-pinyin
+         } // hex-pinyin
+         stripView.onOpenNotice = { [weak self] in
+@@ -276,6 +279,7 @@ final class FullKeyboardView: UIView {
+                 self.model.onPasteDictation?()
+                 return self.refreshStrip()
+             }
++            if self.bilingualNotice != nil { return self.model.onOpenURL?(KeyboardLaunchRequest.translationSettings.url) } // hex-mod route2 M4: 去下载语言包
+             if self.modelNotice != nil { return self.openHexForModel() }
+             self.model.onOpenURL?(KeyboardLaunchRequest.translationSettings.url)
+         }
+@@ -361,6 +365,7 @@ final class FullKeyboardView: UIView {
+         engine.onLanguageSwipe = { [weak self] step in self?.switchLanguage(by: step) }
+         routedTarget.onSearchReturn = { [weak self] in self?.endEmojiSearch() }
+         modSetUpToolbar() // hex-mod route2 M-TB
++        modSetUpBilingual() // hex-mod route2 M4
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
+@@ -867,6 +872,7 @@ final class FullKeyboardView: UIView {
+     /// The keyboard is on screen: from here the strip's words roll as they change.
+     func keyboardDidAppear() {
+         pinyinKeyboardWillAppear() // hex-pinyin
++        bilingualCoordinator.keyboardDidAppear() // hex-mod route2 M4: 清状态缓存主动重试（R3/R4）
+         stripView.appearing = false
+     }
+ 
+@@ -1120,6 +1126,8 @@ final class FullKeyboardView: UIView {
+             suggestions = []
+         }
+         stripView.modHasFullAccess = model.hasFullAccess // hex-mod route2 M-TB
++        bilingualCoordinator.update(candidates: engine.pinyin.candidates) // hex-mod route2 M4: 双行译文调度
++        stripView.modCandidateHighlight = engine.spaceCandidateSelect.highlightIndex // hex-mod route2 M4: 空格滑选高亮同步
+         // hex-pinyin: keep the real candidate strip visible while the panel is open.
+         stripView.update(
+             suggestions: suggestions,
+@@ -1127,7 +1135,7 @@ final class FullKeyboardView: UIView {
+             statusText: status,
+             clipboard: clipboardOffer,
+             fullAccessHint: showsFullAccessHint && !model.hasFullAccess,
+-            notice: allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? modelNotice,
++            notice: allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? bilingualNotice ?? modelNotice, // hex-mod route2 M4
+             candidates: engine.pinyin.candidates,
+             pinyinPanelExpanded: engine.isPinyinPanelExpanded
+         )

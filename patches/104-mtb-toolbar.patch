@@ -1,0 +1,198 @@
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+index 6d7c7cb..bba7cd0 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -87,6 +87,9 @@ final class KeyboardStripView: UIView {
+     var modSuggestionTexts: [String] {
+         slotButtons.filter { !$0.isHidden }.compactMap { $0.accessibilityLabel }
+     }
++    // hex-mod route2 M-TB: 普查访问器——工具栏 overlay 与槽位 frame。
++    var modToolbarOverlay: ModToolbarOverlay { modOverlay }
++    var modSlotFrames: [CGRect] { currentSlotFrames }
+ 
+     var pinyinPillGeometry: (frame: CGRect, radius: CGFloat)? {
+         guard pinyinCandidates != nil else { return nil }
+@@ -121,6 +124,17 @@ final class KeyboardStripView: UIView {
+     var onOpenNotice: (() -> Void)?
+     /// The notice's ✕ was tapped (a `dismissible` notice).
+     var onDismissNotice: (() -> Void)?
++    // hex-mod route2 M-TB: 工具栏 overlay 钩子（开关关时 overlay 永不显示，
++    // 槽位几何与原版逐位一致）。
++    var onModTool: ((String) -> Void)?
++    var onModEditTools: (() -> Void)?
++    var modHasFullAccess = false { didSet { if modHasFullAccess != oldValue { modRefreshOverlay() } } }
++    private lazy var modOverlay: ModToolbarOverlay = {
++        let overlay = ModToolbarOverlay()
++        overlay.onTool = { [weak self] id in self?.onModTool?(id) }
++        overlay.onEditTools = { [weak self] in self?.onModEditTools?() }
++        return overlay
++    }()
+ 
+     private let statusLabel = UILabel()
+     private let undoChip = UIButton(type: .custom)
+@@ -233,6 +247,7 @@ final class KeyboardStripView: UIView {
+             button.addGestureRecognizer(UILongPressGestureRecognizer(target: self, action: #selector(handleSlotHold(_:))))
+             addSubview(button)
+         }
++        addSubview(modOverlay) // hex-mod route2 M-TB
+         applyPalette()
+     }
+ 
+@@ -297,6 +312,7 @@ final class KeyboardStripView: UIView {
+             }
+             pasteControl.touchArea = nil
+             slotButtons.forEach { $0.configure(with: nil, palette: palette, animated: false) }
++            modRefreshOverlay() // hex-mod route2 M-TB: 组字态让位
+             setNeedsLayout()
+             updateDividers(animated: false)
+             return
+@@ -344,10 +360,33 @@ final class KeyboardStripView: UIView {
+                 button.configure(with: item, palette: palette, animated: animated)
+             }
+         }
++        modRefreshOverlay() // hex-mod route2 M-TB
+         setNeedsLayout()
+         updateDividers(animated: animated)
+     }
+ 
++    // hex-mod route2 M-TB: overlay 让位判定（组字/撤销/芯片/提示/状态态隐藏）。
++    private func modRefreshOverlay() {
++        let yielding = pinyinCandidates != nil || showsUndo || showsClipboard
++            || showsFullAccessHint || notice != nil
++            || (statusText != nil && currentSuggestions.isEmpty)
++        modOverlay.refresh(yielding: yielding, hasFullAccess: modHasFullAccess)
++    }
++
++    /// hex-mod route2 M-TB: 设置变更后强制刷新 overlay（strip update 可能因
++    /// 状态未变早退，工具增删/排序必须即时生效）。
++    func modRefreshToolbar() {
++        modRefreshOverlay()
++        setNeedsLayout()
++    }
++
++    /// hex-mod route2 M-TB: 点（键盘视图坐标）是否落在工具栏 overlay 内，
++    /// 供条带长按听写仲裁排除（F3）。
++    func modToolbarContains(_ point: CGPoint) -> Bool {
++        guard ModSwitch.toolbar, !modOverlay.isHidden else { return false }
++        return modOverlay.frame.contains(convert(point, from: superview))
++    }
++
+     /// Shows or hides a chip in place, on the same frame the words roll out or in: it grows
+     /// from 0.96 as it fades in on the settle spring and goes back to 0.96 a fifth quicker. At
+     /// first paint it just shows; with Reduce Motion it only fades.
+@@ -471,6 +510,7 @@ final class KeyboardStripView: UIView {
+         undoChip.configuration = chip
+         fullAccessHintView?.palette = palette
+         noticeView?.palette = palette
++        modOverlay.palette = palette // hex-mod route2 M-TB
+         for (item, slot) in Self.slots(for: pinyinCandidates == nil ? currentSuggestions : []).enumerated() { // hex-pinyin
+             slotButtons[slot].configure(with: currentSuggestions[item], palette: palette, animated: false)
+         }
+@@ -533,6 +573,8 @@ final class KeyboardStripView: UIView {
+             button.inSystemPlatter = inSystemPlatter
+             button.frame = slots[idx]
+         }
++        // hex-mod route2 M-TB: overlay 贴条带左侧，槽位经 currentSlotFrames 右移让位。
++        modOverlay.frame = CGRect(x: 0, y: 0, width: modOverlay.leadingInset, height: bounds.height)
+         updateDividers(animated: false)
+     }
+ 
+@@ -543,6 +585,8 @@ final class KeyboardStripView: UIView {
+     }
+ 
+     override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
++        // hex-mod route2 M-TB: overlay 区域归工具栏（槽位已右移，不吞槽位点）。
++        if ModSwitch.toolbar, !modOverlay.isHidden, modOverlay.frame.contains(point) { return true }
+         // hex-pinyin: the cover row uses part of the gap below the strip.
+         if pinyinCandidates != nil, candidateScroll.frame.contains(point)
+             || (!pinyinPanelToggle.isHidden && pinyinPanelToggle.frame.contains(point)) { return true }
+@@ -551,6 +595,13 @@ final class KeyboardStripView: UIView {
+     }
+ 
+     private var currentSlotFrames: [CGRect] {
++        // hex-mod route2 M-TB: overlay 可见时槽位压缩进右侧剩余宽度（开关关时 inset=0，
++        // 与原版逐位一致）；分隔线同走此几何。
++        let inset = ModSwitch.toolbar ? modOverlay.leadingInset : 0
++        if inset > 0 {
++            let slotW = max(0, bounds.width - inset) / 3
++            return (0..<3).map { CGRect(x: inset + CGFloat($0) * slotW, y: 0, width: slotW, height: bounds.height) }
++        }
+         if let slotFrames, slotFrames.count == 3 { return slotFrames }
+         let slotW = bounds.width / 3
+         return (0..<3).map { CGRect(x: CGFloat($0) * slotW, y: 0, width: slotW, height: bounds.height) }
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 042fd74..e890421 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -37,6 +37,7 @@ final class FullKeyboardView: UIView {
+     var onReturnKey: (() -> Void)?
+ 
+     let stripView = KeyboardStripView()
++    let modPanels = ModPanelHost() // hex-mod route2 M-TB: lift 面板宿主
+     /// The strip's two-thumb selection: the range, then its actions (Settings › Experiments).
+     let selectionStrip = TrackpadSelectionStripView()
+     /// The keys' touch surface; tests feed it touch samples.
+@@ -74,8 +75,12 @@ final class FullKeyboardView: UIView {
+         if emojiPanel != nil { return "emoji" }
+         if showsRecording { return "recording" }
+         if styleMenu != nil { return "menu" }
++        if let kind = modPanels.presentedKind { return "mod-\(kind.rawValue)" } // hex-mod route2 M-TB
+         return ""
+     }
++    // hex-mod route2 M-TB: 普查访问器——当前 mod 面板视图。
++    var modPresentedPanel: UIView? { modPanels.presentedView }
++    var modStyleMenuOpen: Bool { styleMenu != nil } // hex-mod route2 M-TB: styleMenu 为 private，跨文件经此访问
+     var modSuggestionTexts: [String] { stripView.modSuggestionTexts }
+     func modRequestDismiss() {
+         modHideKeyboardRequests += 1
+@@ -355,6 +360,7 @@ final class FullKeyboardView: UIView {
+         engine.onDismissKey = { [weak self] in self?.modHideKeyboardRequests += 1; self?.hostController?.dismissKeyboard() } // hex-mod route2 baseline: 普查探针
+         engine.onLanguageSwipe = { [weak self] step in self?.switchLanguage(by: step) }
+         routedTarget.onSearchReturn = { [weak self] in self?.endEmojiSearch() }
++        modSetUpToolbar() // hex-mod route2 M-TB
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
+@@ -451,7 +457,8 @@ final class FullKeyboardView: UIView {
+ 
+     /// Room above the strip for the emoji search results. The strip itself keeps its height in
+     /// every state, the recording bar's included.
+-    private var lift: CGFloat { emojiSearchLift }
++    // hex-mod route2 M-TB: mod lift 面板与 emoji 搜索 lift 共用同一增高机制（互斥呈现）。
++    private var lift: CGFloat { emojiSearchLift + (ModSwitch.toolbar ? modPanels.requiredHeight : 0) }
+ 
+     /// Asks the host to apply `preferredHeight` now (the keyboard extension resizes itself).
+     var onPreferredHeightChange: (() -> Void)?
+@@ -969,6 +976,7 @@ final class FullKeyboardView: UIView {
+             globeButton.isHidden = true
+         }
+         layoutEmoji(content: content, lift: lift)
++        modPanels.layout(in: bounds, appliedLift: appliedLift, horizontalInset: layout.horizontalInset) // hex-mod route2 M-TB
+         layoutPinyinCandidatePanel() // hex-pinyin
+         // hex-mod route2 M2: 按当前形态的选择挂载/隐藏 T9 面板（frame 走 M1 F7 推导）。
+         modT9.sync(host: self, engine: engine, plane: plane, frame: modPanelFrame,
+@@ -1111,6 +1119,7 @@ final class FullKeyboardView: UIView {
+            AutocorrectEngine.currentToken(in: engine.target.documentContextBeforeInput) == nil {
+             suggestions = []
+         }
++        stripView.modHasFullAccess = model.hasFullAccess // hex-mod route2 M-TB
+         // hex-pinyin: keep the real candidate strip visible while the panel is open.
+         stripView.update(
+             suggestions: suggestions,
+@@ -1122,6 +1131,7 @@ final class FullKeyboardView: UIView {
+             candidates: engine.pinyin.candidates,
+             pinyinPanelExpanded: engine.isPinyinPanelExpanded
+         )
++        stripView.modRefreshToolbar() // hex-mod route2 M-TB: 工具增删即时生效
+         syncPinyinCandidatePanel() // hex-pinyin
+     }
+ 
+@@ -1337,7 +1347,7 @@ final class FullKeyboardView: UIView {
+         let bar = CGRect(x: 0, y: appliedLift, width: bounds.width, height: m.stripTop + m.stripHeight)
+         guard bar.contains(point), !showsRecording, emojiPanel == nil, styleMenu == nil,
+               !(showsFullAccessHint && !model.hasFullAccess), vocabularyNotice == nil, stoppedNotice == nil, translationNotice == nil,
+-              modelNotice == nil
++              modelNotice == nil, !stripView.modToolbarContains(point) // hex-mod route2 M-TB: F3 长按仲裁
+         else { return false }
+         return model.stagePhase == .idle || model.stagePhase == .failed
+     }

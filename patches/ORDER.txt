@@ -8,3 +8,9 @@
 103-m3-pinyin.patch
 101h-harness-m123.patch
 101i-harness-fix.patch
+104-mtb-toolbar.patch
+105-m4-bilingual.patch
+106-m5-translate-panel.patch
+107-m6-clipboard.patch
+108-m7-dismiss.patch
+104h-harness-m4567.patch

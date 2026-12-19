@@ -1,0 +1,20 @@
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index c76cf4b..597bdd5 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -367,6 +367,7 @@ final class FullKeyboardView: UIView {
+         modSetUpToolbar() // hex-mod route2 M-TB
+         modSetUpBilingual() // hex-mod route2 M4
+         modSetUpTranslatePanel() // hex-mod route2 M5
++        modSetUpClipboard() // hex-mod route2 M6
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
+@@ -874,6 +875,7 @@ final class FullKeyboardView: UIView {
+     func keyboardDidAppear() {
+         pinyinKeyboardWillAppear() // hex-pinyin
+         bilingualCoordinator.keyboardDidAppear() // hex-mod route2 M4: 清状态缓存主动重试（R3/R4）
++        ClipboardHistoryStore.shared.collectIfNeeded(hasFullAccess: model.hasFullAccess) // hex-mod route2 M6: 出现时收集剪贴板
+         stripView.appearing = false
+     }
+ 

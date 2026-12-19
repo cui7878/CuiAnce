@@ -152,6 +152,141 @@ final class CensusEngine {
         return tapView(view)
     }
 
+    // hex-mod route2 104h: AX 文案定位（提示 ✕/弹窗动作等只有
+    // accessibilityLabel 的控件）+ 慢点按（touchDown 后停留再抬起，
+    // 证明 0.6s 慢点按仍归属被点控件）+ 任意点命中归属查询。
+    static func axView(label: String, in root: UIView) -> UIView? {
+        if root.accessibilityLabel == label, !root.isHidden { return root }
+        for subview in root.subviews {
+            if let found = axView(label: label, in: subview) { return found }
+        }
+        return nil
+    }
+
+    func tapAxLabel(label: String, in root: UIView) -> (hit: Bool, chain: [String], desc: String) {
+        root.layoutIfNeeded()
+        guard let view = Self.axView(label: label, in: root) else {
+            return (false, [], "ax-label-missing:\(label)")
+        }
+        if let control = view as? UIControl {
+            return tapControl(control)
+        }
+        return tapView(view)
+    }
+
+    /// 慢点按：window hitTest 落点证明后 touchDown → 停留 hold 秒 →
+    /// touchUpInside（工具钮/槽位 0.6s 慢点按归属证明）。
+    func slowTapControl(_ control: UIControl, hold: TimeInterval,
+                        fraction: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> (hit: Bool, chain: [String], desc: String) {
+        control.layoutIfNeeded()
+        let point = windowPoint(of: control, fraction: fraction)
+        let check = hitCheck(target: control, point: point)
+        guard check.ok else { return (false, check.chain, check.desc) }
+        control.sendActions(for: .touchDown)
+        settleFixed(hold)
+        control.sendActions(for: .touchUpInside)
+        control.sendActions(for: .primaryActionTriggered)
+        return (true, check.chain, check.desc)
+    }
+
+    /// 任意 window 点的命中归属（链末端描述 + 是否落在 target 内）。
+    func hitOwner(at point: CGPoint, in root: UIView) -> (desc: String, chain: [String], insideRoot: Bool) {
+        guard let window = root.window else { return ("no-window", [], false) }
+        let (chain, hit) = hitChain(at: point, in: window)
+        var inside = false
+        var cursor: UIView? = hit
+        while let view = cursor {
+            if view === root { inside = true; break }
+            cursor = view.superview
+        }
+        return (hitDesc(hit), chain, inside)
+    }
+
+    // hex-mod route2 109h: 开关/文本字段坐标投递（M8 面板填地址、ME 逐项拨动、
+    // M9 滑杆三路落盘共用）。落点仍先走 window hitTest 全链证明，再按控件
+    // 真实事件投递：UISwitch 以 setOn+valueChanged（sendActions 不翻转值，
+    // 与 tapControl 注记一致）；UITextField 以 set text+editingChanged（产品
+    // fieldChanged 监听 editingChanged 落盘）；UISlider 以 set value+事件组合。
+    func tapSwitch(identifier: String, in root: UIView, on: Bool) -> (hit: Bool, chain: [String], desc: String) {
+        root.layoutIfNeeded()
+        guard let view = Self.axView(identifier: identifier, in: root),
+              let toggle = view as? UISwitch, !toggle.isHidden else {
+            return (false, [], "ax-missing:\(identifier)")
+        }
+        return tapControl(toggle) { _ in
+            toggle.setOn(on, animated: false)
+            toggle.sendActions(for: .valueChanged)
+        }
+    }
+
+    func setFieldText(identifier: String, in root: UIView, text: String) -> (hit: Bool, chain: [String], desc: String) {
+        root.layoutIfNeeded()
+        guard let view = Self.axView(identifier: identifier, in: root),
+              let field = view as? UITextField, !field.isHidden else {
+            return (false, [], "ax-missing:\(identifier)")
+        }
+        return tapControl(field) { _ in
+            field.text = text
+            field.sendActions(for: .editingChanged)
+        }
+    }
+
+    /// 滑杆投递：hitTest 证明后设值并按事件集发送（valueChanged 预览、
+    /// touchUpInside/touchUpOutside/touchCancel 落盘三路各测一次，F6）。
+    func driveSlider(identifier: String, in root: UIView, value: Float,
+                     events: UIControl.Event) -> (hit: Bool, chain: [String], desc: String) {
+        root.layoutIfNeeded()
+        guard let view = Self.axView(identifier: identifier, in: root),
+              let slider = view as? UISlider, !slider.isHidden else {
+            return (false, [], "ax-missing:\(identifier)")
+        }
+        return tapControl(slider) { _ in
+            slider.setValue(value, animated: false)
+            slider.sendActions(for: events)
+        }
+    }
+
+    /// AX 元素当前 frame（窗口坐标）与可见性（面板滚动区末行可达断言用）。
+    func axFrame(identifier: String, in root: UIView) -> (frame: [Double], visible: Bool) {
+        root.layoutIfNeeded()
+        guard let view = Self.axView(identifier: identifier, in: root) else {
+            return ([0, 0, 0, 0], false)
+        }
+        let frame = windowFrame(of: view)
+        var visible = !view.isHidden && view.alpha > 0.01 && frame[2] > 0 && frame[3] > 0
+        // 滚动容器内元素：须与滚动视口相交才算可见。
+        var cursor: UIView? = view
+        while let current = cursor {
+            if let scroll = current as? UIScrollView {
+                let visibleRect = CGRect(x: scroll.contentOffset.x, y: scroll.contentOffset.y,
+                                         width: scroll.bounds.width, height: scroll.bounds.height)
+                let local = view.convert(view.bounds, to: scroll)
+                if !visibleRect.intersects(local) { visible = false }
+                break
+            }
+            cursor = current.superview
+        }
+        return (frame, visible)
+    }
+
+    /// 把 AX 元素滚入其滚动视口（面板内容滚至末行断言的前置动作）。
+    @discardableResult
+    func scrollAxToVisible(identifier: String, in root: UIView) -> Bool {
+        root.layoutIfNeeded()
+        guard let view = Self.axView(identifier: identifier, in: root) else { return false }
+        var cursor: UIView? = view.superview
+        while let current = cursor {
+            if let scroll = current as? UIScrollView {
+                let rect = view.convert(view.bounds, to: scroll)
+                scroll.scrollRectToVisible(rect.insetBy(dx: 0, dy: -8), animated: false)
+                root.layoutIfNeeded()
+                return true
+            }
+            cursor = current.superview
+        }
+        return false
+    }
+
     /// 任意视图点按：hitTest 落点证明后对命中 UIControl 投递 touchUpInside，
     /// 非控件则走 accessibilityActivate。
     func tapView(_ view: UIView, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> (hit: Bool, chain: [String], desc: String) {

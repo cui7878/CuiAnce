@@ -1,0 +1,58 @@
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
+index 71c803d..a05c527 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
+@@ -63,6 +63,7 @@ extension FullKeyboardEngine {
+     }
+ 
+     var rawPinyinDocument: KeyboardTextTarget? {
++        if let panelTargetOverride { return panelTargetOverride } // hex-mod route2 M5: 面板内组字
+         if let routed = hostTarget as? EmojiRoutedTarget {
+             return routed.isSearching ? nil : routed.document
+         }
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+index d770c1f..53f0a1c 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+@@ -110,7 +110,8 @@ final class FullKeyboardEngine {
+ 
+     let hostTarget: KeyboardTextTarget // hex-pinyin
+     private lazy var gestureTarget = PinyinGestureTextTarget(hostTarget, engine: self) // hex-pinyin
+-    var target: KeyboardTextTarget { activePinyinGesture == nil ? hostTarget : gestureTarget } // hex-pinyin
++    var panelTargetOverride: KeyboardTextTarget? // hex-mod route2 M5: 翻译面板打开时输入打进面板文本
++    var target: KeyboardTextTarget { panelTargetOverride ?? (activePinyinGesture == nil ? hostTarget : gestureTarget) } // hex-pinyin + hex-mod M5
+     let autocorrect: AutocorrectEngine
+     /// Learn how I type (Experiments); nil while off.
+     var journal: TypingJournal? {
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift
+index dee6ddd..da27b79 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView+Pinyin.swift
+@@ -37,6 +37,7 @@ extension FullKeyboardView {
+ 
+     func pinyinKeyboardWillDisappear() {
+         BilingualStore.shared.flush() // hex-mod route2 M4: 消失时落盘缓存（R9）
++        modPanels.dismiss() // hex-mod route2 M5: 消失时关面板（触发 override 清理）
+         endBarHold()
+         isUserInteractionEnabled = false
+         hexKey.cancelTracking(with: nil)
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index d271dbe..c76cf4b 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -366,6 +366,7 @@ final class FullKeyboardView: UIView {
+         routedTarget.onSearchReturn = { [weak self] in self?.endEmojiSearch() }
+         modSetUpToolbar() // hex-mod route2 M-TB
+         modSetUpBilingual() // hex-mod route2 M4
++        modSetUpTranslatePanel() // hex-mod route2 M5
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
+@@ -1140,6 +1141,7 @@ final class FullKeyboardView: UIView {
+             pinyinPanelExpanded: engine.isPinyinPanelExpanded
+         )
+         stripView.modRefreshToolbar() // hex-mod route2 M-TB: 工具增删即时生效
++        modRefreshTranslatePanel() // hex-mod route2 M5: 面板文本变化重译
+         syncPinyinCandidatePanel() // hex-pinyin
+     }
+ 

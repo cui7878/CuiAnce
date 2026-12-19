@@ -1,0 +1,12 @@
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 597bdd5..e8030ca 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -368,6 +368,7 @@ final class FullKeyboardView: UIView {
+         modSetUpBilingual() // hex-mod route2 M4
+         modSetUpTranslatePanel() // hex-mod route2 M5
+         modSetUpClipboard() // hex-mod route2 M6
++        modSetUpDismissTool() // hex-mod route2 M7
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
