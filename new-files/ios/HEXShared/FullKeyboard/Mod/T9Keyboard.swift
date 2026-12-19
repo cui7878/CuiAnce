@@ -296,7 +296,9 @@ final class T9Controller {
         panel?.frame = frame
         panel?.isHidden = !isActive
         plane.isHidden = isActive
-        toggleButton?.frame = CGRect(x: frame.maxX - 68, y: frame.minY + 4, width: 60, height: 28)
+        // 102b: entry button sits in the strip band above the plane, clear of
+        // the top-row end keys (p/0) it previously covered.
+        toggleButton?.frame = CGRect(x: frame.maxX - 112, y: frame.minY - 34, width: 60, height: 28)
         toggleButton?.isHidden = isActive
         if isActive { refreshPanel() }
     }

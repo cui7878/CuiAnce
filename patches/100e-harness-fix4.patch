@@ -1,0 +1,28 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 1a8af06..7d02fd0 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -886,6 +886,8 @@ final class PinyinSnapshotCanvas: UIView {
+         for language in KeyboardLanguage.allCases {
+             keyboard.engine.language = language
+             keyboard.layoutIfNeeded()
++            engine.settleFixed(0.15)
++            keyboard.layoutIfNeeded()
+             let code = language.rawValue
+             let keysetId = "kb.lang.\(code).keyset"
+             found.append(keysetId)
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 2bd7c4d..71b3a8a 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -472,8 +472,8 @@ PYEOF
+   sim_pid=$!
+   sim_waited=0
+   while kill -0 "$sim_pid" 2>/dev/null; do
+-    if [ "$sim_waited" -ge 3000 ]; then
+-      echo "::error::sim-verify watchdog timeout (3000s); killing sim block, pushing partial shots"
++    if [ "$sim_waited" -ge 4500 ]; then
++      echo "::error::sim-verify watchdog timeout (4500s); killing sim block, pushing partial shots"
+       pkill -9 -P "$sim_pid" 2>/dev/null || true
+       kill -9 "$sim_pid" 2>/dev/null || true
+       pkill -9 -f "simctl io" 2>/dev/null || true

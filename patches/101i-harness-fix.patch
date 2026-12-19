@@ -1,0 +1,15 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 52e2402..885df64 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -968,6 +968,10 @@ final class PinyinSnapshotCanvas: UIView {
+             type("nihao")
+             keyboard.layoutIfNeeded()
+             hits.append("cand-ni=\(tapCandidate(text: "你", census: census))")
++            // 101i: remainder candidates land asynchronously; wait for the
++            // hao segment (or honest timeout) before geometry capture.
++            _ = census.settle(timeout: 1.5) { (self.keyboard.engine.pinyin.candidates?.itemCount ?? 0) > 0 }
++            keyboard.layoutIfNeeded()
+         }
+         flowFields["foldformTapHits"] = hits.joined(separator: ",")
+         modFields["foldformT9Path"] = keyboard.modT9Active
