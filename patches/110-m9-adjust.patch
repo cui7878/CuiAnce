@@ -2,13 +2,14 @@ diff --git a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift b/ios/HEXShared
 index bf85c98..483f566 100644
 --- a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
 +++ b/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
-@@ -13,6 +13,8 @@ nonisolated enum EmojiCategory: Int, CaseIterable, Sendable {
+@@ -13,6 +13,8 @@
      case flags
  
      var title: String {
 +        // hex-mod route2 M9: 表情中文开关开时显示中文分类名（关时逐字原版）
 +        if EmojiChineseLexicon.isEnabled(), let zh = EmojiChineseLexicon.categoryTitle(for: "\(self)") { return zh }
-         switch self {
+-        switch self {
++        return switch self {
          case .smileysPeople: "Smileys and people"
          case .animalsNature: "Animals and nature"
 @@ -404,6 +406,9 @@ nonisolated final class EmojiLibrary: @unchecked Sendable {
