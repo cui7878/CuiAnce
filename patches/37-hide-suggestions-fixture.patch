@@ -1,0 +1,26 @@
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -666,6 +666,11 @@
+                          note: "available=\(availability.isAvailable) reason=\(availability.reason ?? "")")
+ 
+         // 英文模式行为组：隐藏候选 / 表情短代码 / 滑行 / 表情 ABC
++        // hex-mod v4 patch37: syncSettings 经 languageOverride 复位语言，
++        // 只改 engine.language 会被 syncLanguage 覆盖回拼音（isPinyinMode
++        // 下 refreshSuggestions 恒空）——隐藏候选段内切 override 到英文。
++        keyboard.languageOverride = .english
++        keyboard.letterLayoutOverride = KeyboardLanguage.english.defaultLetterLayout
+         keyboard.engine.language = .english
+         keyboard.syncSettings()
+         keyboard.layoutIfNeeded()
+@@ -683,6 +688,11 @@
+         keyboard.syncSettings()
+         recordExperiment("hideSuggestions", on: hideOn, off: !suggestionsOff.isEmpty, behavior: hideOn && !suggestionsOff.isEmpty,
+                          note: "offSuggestions=\(suggestionsOff)")
++        // hex-mod v4 patch37: 复位 override，后续项环境与此前一致。
++        keyboard.languageOverride = .simplifiedPinyin
++        keyboard.letterLayoutOverride = KeyboardLanguage.simplifiedPinyin.defaultLetterLayout
++        keyboard.engine.language = .english
++        keyboard.syncSettings()
+ 
+         settings.emojiShortcodes = true
+         keyboard.syncSettings()
