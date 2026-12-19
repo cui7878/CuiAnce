@@ -110,7 +110,7 @@ final class ModToolbarOverlay: UIView {
     var modToolButtons: [(id: String, button: UIButton)] {
         zip(tools, buttons).map { ($0.id, $1) }
     }
-    var modIsYielding: Bool { yielding }
+    var modIsYielding: Bool { get { yielding } }
     #endif
 }
 
