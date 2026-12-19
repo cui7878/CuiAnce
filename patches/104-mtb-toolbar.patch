@@ -121,7 +121,7 @@ index 6d7c7cb..bba7cd0 100644
          let slotW = bounds.width / 3
          return (0..<3).map { CGRect(x: CGFloat($0) * slotW, y: 0, width: slotW, height: bounds.height) }
 diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
-index 042fd74..e890421 100644
+index 042fd74..74c7050 100644
 --- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
 +++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
 @@ -37,6 +37,7 @@ final class FullKeyboardView: UIView {
@@ -132,19 +132,24 @@ index 042fd74..e890421 100644
      /// The strip's two-thumb selection: the range, then its actions (Settings › Experiments).
      let selectionStrip = TrackpadSelectionStripView()
      /// The keys' touch surface; tests feed it touch samples.
-@@ -74,8 +75,12 @@ final class FullKeyboardView: UIView {
+@@ -74,6 +75,7 @@ final class FullKeyboardView: UIView {
          if emojiPanel != nil { return "emoji" }
          if showsRecording { return "recording" }
          if styleMenu != nil { return "menu" }
 +        if let kind = modPanels.presentedKind { return "mod-\(kind.rawValue)" } // hex-mod route2 M-TB
          return ""
      }
-+    // hex-mod route2 M-TB: 普查访问器——当前 mod 面板视图。
-+    var modPresentedPanel: UIView? { modPanels.presentedView }
-+    var modStyleMenuOpen: Bool { styleMenu != nil } // hex-mod route2 M-TB: styleMenu 为 private，跨文件经此访问
      var modSuggestionTexts: [String] { stripView.modSuggestionTexts }
-     func modRequestDismiss() {
-         modHideKeyboardRequests += 1
+@@ -82,6 +84,9 @@ final class FullKeyboardView: UIView {
+         hostController?.dismissKeyboard()
+     }
+     #endif
++    // hex-mod route2 M-TB: 面板访问器（产品代码用，须在 simulator 条件外）。
++    var modPresentedPanel: UIView? { modPanels.presentedView }
++    var modStyleMenuOpen: Bool { styleMenu != nil }
+ 
+     var showsRecording = false { // hex-pinyin
+         didSet { if engine.isPinyinMode { syncSwipeTyping() } }
 @@ -355,6 +360,7 @@ final class FullKeyboardView: UIView {
          engine.onDismissKey = { [weak self] in self?.modHideKeyboardRequests += 1; self?.hostController?.dismissKeyboard() } // hex-mod route2 baseline: 普查探针
          engine.onLanguageSwipe = { [weak self] step in self?.switchLanguage(by: step) }

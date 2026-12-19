@@ -196,8 +196,8 @@ final class TranslatePanelView: UIView, ModLiftPanel {
     // MARK: - 语言对
 
     private func refreshPairTitle(direction: SentenceTranslator.Direction? = nil) {
-        let target = BilingualStore.shared.targetLanguage
-        let name = SentenceTranslator.pairs.first { $0.code == target }?.name ?? target
+        let targetCode = BilingualStore.shared.targetLanguage
+        let name = SentenceTranslator.pairs.first { $0.code == targetCode }?.name ?? targetCode
         let dir = direction ?? forcedDirection ?? SentenceTranslator.detectDirection(target.committedText)
         pairButton.setTitle(dir == .fromChinese ? "中文 → \(name)" : "\(name) → 中文", for: .normal)
         setNeedsLayout()
