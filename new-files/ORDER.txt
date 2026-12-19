@@ -1,0 +1,1 @@
+ios/HEXMobile/CensusFixture.swift
