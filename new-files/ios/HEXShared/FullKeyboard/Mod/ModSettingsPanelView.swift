@@ -158,6 +158,7 @@ final class ModSettingsPanelView: UIView, ModLiftPanel, UITableViewDataSource, U
     #endif
 }
 
+@MainActor
 extension ModSettingsRow {
     var modTitle: String {
         switch self {

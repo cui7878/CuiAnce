@@ -6,7 +6,7 @@ import Foundation
 // 两端令牌鉴权（X-Hex-Token）。键盘内网络需要完全访问；失败返回带原因
 // 的结果给面板明示，绝不阻塞打字、绝不静默吞掉。
 
-enum CrossDeviceResult: Equatable, Sendable {
+enum CrossDeviceResult: Equatable, Sendable, Error {
     case sent
     case notConfigured
     case emptyText

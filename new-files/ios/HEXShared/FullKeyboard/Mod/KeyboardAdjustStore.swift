@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 // hex-mod route2 M9: 键盘调节存储（扩展侧 Library/KeyboardAdjust.json）。
 // 高度系数 0.7–1.3（默认 1.0）、触控板光标逐格震动（默认开，旧 05 行为）、

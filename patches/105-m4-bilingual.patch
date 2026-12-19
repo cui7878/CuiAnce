@@ -385,7 +385,7 @@ index e890421..d271dbe 100644
                  self.model.onPasteDictation?()
                  return self.refreshStrip()
              }
-+            if self.bilingualNotice != nil { return self.model.onOpenURL?(KeyboardLaunchRequest.translationSettings.url) } // hex-mod route2 M4: 去下载语言包
++            if self.bilingualNotice != nil { self.model.onOpenURL?(KeyboardLaunchRequest.translationSettings.url); return } // hex-mod route2 M4: 去下载语言包
              if self.modelNotice != nil { return self.openHexForModel() }
              self.model.onOpenURL?(KeyboardLaunchRequest.translationSettings.url)
          }
