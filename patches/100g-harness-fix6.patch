@@ -1,0 +1,43 @@
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 3c5a8b2..290b057 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -363,6 +363,12 @@ printf 'Packages and source: %s\n' "$dist"
+     }
+ 
+     S="--snap-state full-keyboard-pinyin-"
++    # 100g: scene-half split — full scene set exceeds the 120min job budget in
++    # one run; scene-half.txt (1|2|all) selects the half. Harness-only.
++    SCENE_HALF="all"
++    if [ -f "$scripts/scene-half.txt" ]; then SCENE_HALF="$(tr -d ' \n' < "$scripts/scene-half.txt")"; fi
++    echo "SCENE_HALF=$SCENE_HALF"
++    if [ "$SCENE_HALF" != "2" ]; then
+     # Gate 1: main app inner full width (no snap state = home)
+     shot main-inner-home.png 3
+     # 设置行点击门——上游 4 行逐行无障碍激活，内屏/折叠各一遍。
+@@ -584,6 +590,8 @@ PYEOF
+     shot_long settings-census-home-inner.png 3 40 --mod-settings-census home
+     shot_long settings-census-home-fold.png 1 40 --mod-settings-census home
+     shot_long settings-census-onboarding-inner.png 3 40 --mod-settings-census onboarding
++    fi
++    if [ "$SCENE_HALF" != "1" ]; then
+     # 原版主题矩阵 2d-2h：5 色 × 双态 × 深浅（静止）+ 回车帧 + held 帧。
+     # 主题经上游启动参数 --experiment-keyboard-themes/--keyboard-theme 选定；
+     # 放在最后，避免主题持久化污染前面普查的自动主题基线。
+@@ -800,13 +808,14 @@ for line in open(sys.argv[1]):
+ open(sys.argv[1],"a").write("\n".join(out)+"\n")
+ print("\n".join(out))
+ PYEOF
++    fi
+     ls -lh "$SHOTS/"
+   ) > "$sim_log" 2>&1 &
+   sim_pid=$!
+   sim_waited=0
+   while kill -0 "$sim_pid" 2>/dev/null; do
+-    if [ "$sim_waited" -ge 4500 ]; then
+-      echo "::error::sim-verify watchdog timeout (4500s); killing sim block, pushing partial shots"
++    if [ "$sim_waited" -ge 5600 ]; then
++      echo "::error::sim-verify watchdog timeout (5600s); killing sim block, pushing partial shots"
+       pkill -9 -P "$sim_pid" 2>/dev/null || true
+       kill -9 "$sim_pid" 2>/dev/null || true
+       pkill -9 -f "simctl io" 2>/dev/null || true

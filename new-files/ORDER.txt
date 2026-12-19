@@ -38,3 +38,4 @@ ios/HEXShared/FullKeyboard/Mod/CalculatorPanelView.swift
 ios/HEXMobile/Mod/FileTransferSettingsPage.swift
 ios/HEXMobile/Mod/ExperimentsGuidance.swift
 ios/HEXKeyboard/KeyboardModelDownloader.swift
+pinyin/scripts/scene-half.txt
