@@ -1,0 +1,144 @@
+diff --git a/ios/HEXKeyboard/KeyboardViewController.swift b/ios/HEXKeyboard/KeyboardViewController.swift
+index 5f9a02e..c511aec 100644
+--- a/ios/HEXKeyboard/KeyboardViewController.swift
++++ b/ios/HEXKeyboard/KeyboardViewController.swift
+@@ -1605,7 +1605,7 @@ final class KeyboardViewController: UIInputViewController {
+         // No interface style override: iOS already gives the keyboard the field's appearance
+         // (a field that asks for a dark keyboard gets dark traits in light mode, like the system
+         // keyboard), while the document proxy's `keyboardAppearance` can go stale.
+-        let nextReturn = ReturnKeyStyle(textDocumentProxy.returnKeyType)
++        let nextReturn = ReturnKeyStyle(textDocumentProxy.returnKeyType, sendLabelsEnabled: ModSwitch.returnSend ? ReturnSendStore.shared.enabled : nil) // hex-mod route2 M10
+         if viewModel.returnKey != nextReturn {
+             viewModel.returnKey = nextReturn
+         }
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
+index c64f017..058f170 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardKeyPlaneView.swift
+@@ -195,14 +195,24 @@ final class KeyboardKeyPlaneView: UIView {
+                 }
+                 context.fillKeycap(frame, fill: fill, shadow: palette.keyShadow, radius: radius)
+                 guard showGlyphs() else { continue }
+-                drawSymbol(
+-                    returnStyle.symbol,
+-                    in: labelFrame,
+-                    color: ink,
+-                    pointSize: isLandscape ? 18 : 19,
+-                    weight: activeAction ? .medium : .regular,
+-                    yOffset: isLandscape ? -0.5 : -0.33
+-                )
++                // hex-mod route2 M10: 文案非空时画中文动作词，否则逐字原版符号
++                if let textLabel = returnStyle.textLabel {
++                    drawText(
++                        textLabel,
++                        in: labelFrame,
++                        font: .systemFont(ofSize: isLandscape ? 15 : 16, weight: activeAction ? .semibold : .regular),
++                        color: ink
++                    )
++                } else {
++                    drawSymbol(
++                        returnStyle.symbol,
++                        in: labelFrame,
++                        color: ink,
++                        pointSize: isLandscape ? 18 : 19,
++                        weight: activeAction ? .medium : .regular,
++                        yOffset: isLandscape ? -0.5 : -0.33
++                    )
++                }
+             case .shift:
+                 let shift = engine.shift
+                 let isPressed = pressed.contains(.shift) && !shift.pressShowsOff
+diff --git a/ios/HEXShared/FullKeyboard/ReturnKeyStyle.swift b/ios/HEXShared/FullKeyboard/ReturnKeyStyle.swift
+index f8ab352..fd0617f 100644
+--- a/ios/HEXShared/FullKeyboard/ReturnKeyStyle.swift
++++ b/ios/HEXShared/FullKeyboard/ReturnKeyStyle.swift
+@@ -9,8 +9,33 @@ nonisolated struct ReturnKeyStyle: Equatable, Sendable {
+     let symbol: String
+     let isAction: Bool
+     let accessibilityLabel: String
++    /// hex-mod route2 M10: Chinese action word drawn instead of the symbol
++    /// (发送/前往/搜索…); nil draws the upstream symbol exactly as before.
++    let textLabel: String?
+ 
+-    init(_ type: UIReturnKeyType?) {
++    /// `sendLabelsEnabled`: nil = upstream symbols verbatim (mod off);
++    /// true = Chinese action words; false = always the plain return arrow.
++    init(_ type: UIReturnKeyType?, sendLabelsEnabled: Bool? = nil) {
++        if let sendLabelsEnabled { // hex-mod route2 M10
++            if sendLabelsEnabled {
++                switch type ?? .default {
++                case .send: (symbol, isAction, accessibilityLabel, textLabel) = ("arrow.up", true, String(localized: "Send"), String(localized: "发送"))
++                case .go: (symbol, isAction, accessibilityLabel, textLabel) = ("arrow.right", true, String(localized: "Go"), String(localized: "前往"))
++                case .join: (symbol, isAction, accessibilityLabel, textLabel) = ("arrow.right", true, String(localized: "Join"), String(localized: "加入"))
++                case .route: (symbol, isAction, accessibilityLabel, textLabel) = ("arrow.right", true, String(localized: "Route"), String(localized: "路线"))
++                case .google, .yahoo, .search: (symbol, isAction, accessibilityLabel, textLabel) = ("magnifyingglass", true, String(localized: "Search"), String(localized: "搜索"))
++                case .done: (symbol, isAction, accessibilityLabel, textLabel) = ("checkmark", true, String(localized: "Done"), String(localized: "完成"))
++                case .emergencyCall: (symbol, isAction, accessibilityLabel, textLabel) = ("phone", true, String(localized: "Emergency call"), String(localized: "紧急呼叫"))
++                case .next: (symbol, isAction, accessibilityLabel, textLabel) = ("chevron.right", false, String(localized: "Next"), String(localized: "下一步"))
++                case .continue: (symbol, isAction, accessibilityLabel, textLabel) = ("chevron.right", false, String(localized: "Continue"), String(localized: "继续"))
++                default: (symbol, isAction, accessibilityLabel, textLabel) = ("return", false, String(localized: "Return"), String(localized: "换行"))
++                }
++            } else {
++                (symbol, isAction, accessibilityLabel, textLabel) = ("return", false, String(localized: "Return"), nil)
++            }
++            return
++        }
++        textLabel = nil // hex-mod route2 M10
+         switch type ?? .default {
+         case .send:
+             (symbol, isAction, accessibilityLabel) = ("arrow.up", true, String(localized: "Send"))
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 82712c9..1efb850 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -371,6 +371,7 @@ final class FullKeyboardView: UIView {
+         modSetUpKeyboardAdjust() // hex-mod route2 M9
+         modSetUpTheme() // hex-mod route2 M-T
+         modSetUpExperiments() // hex-mod route2 ME
++        modSetUpReturnSend() // hex-mod route2 M10
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
+@@ -1050,7 +1051,8 @@ final class FullKeyboardView: UIView {
+     }
+ 
+     func refreshReturnKey() {
+-        plane.returnStyle = ReturnKeyStyle(engine.target.returnKeyType)
++        // hex-mod route2 M10: 开关关时传 nil（原版符号），开时按存储三态
++        plane.returnStyle = ReturnKeyStyle(engine.target.returnKeyType, sendLabelsEnabled: ModSwitch.returnSend ? ReturnSendStore.shared.enabled : nil)
+         // hex-pinyin
+         plane.returnIsEnabled = engine.isComposingPinyin || ReturnKeyStyle.isEnabled(
+             automatically: engine.target.enablesReturnKeyAutomatically,
+diff --git a/ios/HEXShared/KeyboardSurface.swift b/ios/HEXShared/KeyboardSurface.swift
+index 69afd75..b1e1d90 100644
+--- a/ios/HEXShared/KeyboardSurface.swift
++++ b/ios/HEXShared/KeyboardSurface.swift
+@@ -1379,12 +1379,22 @@ struct KeyboardSurfaceView: View {
+                 model.onKeyFeedback?()
+                 model.onReturn?()
+             } label: {
+-                Image(systemName: model.returnKey.symbol)
+-                    .font(.system(size: 15, weight: .medium))
+-                    .foregroundStyle(returnInk(p))
+-                    .opacity(glyphOpacity)
+-                    .frame(width: 48, height: 42)
+-                    .contentShape(RoundedRectangle(cornerRadius: HexTheme.controlRadius, style: .continuous))
++                // hex-mod route2 M10: 听写条回车同随文案开关
++                if let textLabel = model.returnKey.textLabel {
++                    Text(textLabel)
++                        .font(.system(size: 15, weight: .semibold))
++                        .foregroundStyle(returnInk(p))
++                        .opacity(glyphOpacity)
++                        .frame(width: 48, height: 42)
++                        .contentShape(RoundedRectangle(cornerRadius: HexTheme.controlRadius, style: .continuous))
++                } else {
++                    Image(systemName: model.returnKey.symbol)
++                        .font(.system(size: 15, weight: .medium))
++                        .foregroundStyle(returnInk(p))
++                        .opacity(glyphOpacity)
++                        .frame(width: 48, height: 42)
++                        .contentShape(RoundedRectangle(cornerRadius: HexTheme.controlRadius, style: .continuous))
++                }
+             }
+             .buttonStyle(KeyboardKeyButtonStyle(palette: p, fill: returnFill(p)))
+             .disabled(!model.returnKeyEnabled)

@@ -1,0 +1,1931 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotFixture.swift b/ios/HEXMobile/PinyinSnapshotFixture.swift
+index ef5d80b..a93f973 100644
+--- a/ios/HEXMobile/PinyinSnapshotFixture.swift
++++ b/ios/HEXMobile/PinyinSnapshotFixture.swift
+@@ -1,4 +1,5 @@
+ #if targetEnvironment(simulator)
++import Network
+ import UIKit
+ 
+ /// The app paints the text this target receives from the keyboard, including replacement of its mark.
+@@ -90,6 +91,140 @@ final class PinyinSnapshotTarget: KeyboardTextTarget {
+         marked = ""
+         field.insertText(inserted)
+     }
++
++    // hex-mod route2 109h: M8 选中文本发送场景——转发宿主选中文本，
++    // Stage 以 setFixtureSelection 预置选区（面板工厂读 selectedText）。
++    var selectedText: String? { field.selectedText }
++
++    func setFixtureSelection(_ text: String?) {
++        field.selectedText = text
++    }
++}
++
++// hex-mod route2 109h: M8 本地回环替身（电脑端接收程序的 harness 对应物）。
++// 进程内 NWListener 监听 127.0.0.1 临时端口，实现 CrossDeviceClient 的
++// 局域网（/send、/clipboard、/files）与中继（/phone、/pc、/file-list）
++// 端点：记录每次发送的 body 文本与 X-Hex-Token 头，拉取返回预置剪贴板
++// JSON，failNextWith401 时下一次请求回 401（失败可见门）。仅模拟器构建。
++@MainActor
++final class ModLoopbackServer {
++    static let shared = ModLoopbackServer()
++
++    private var listener: NWListener?
++    private(set) var port: UInt16 = 0
++    var clipboardText = "电脑剪贴板文本"
++    var failNextWith401 = false
++    private(set) var sends: [(path: String, text: String, kind: String, token: String)] = []
++    private(set) var fetchCount = 0
++
++    var baseURL: String { "http://127.0.0.1:\(port)" }
++    var isRunning: Bool { listener != nil && port != 0 }
++
++    func reset() {
++        sends = []
++        fetchCount = 0
++        failNextWith401 = false
++        clipboardText = "电脑剪贴板文本"
++    }
++
++    @discardableResult
++    func start() -> Bool {
++        if isRunning { return true }
++        guard let listener = try? NWListener(using: .tcp, on: .any) else { return false }
++        self.listener = listener
++        listener.newConnectionHandler = { [weak self] connection in
++            Task { @MainActor in self?.handle(connection) }
++        }
++        listener.stateUpdateHandler = { [weak self] state in
++            if case .ready = state {
++                Task { @MainActor in self?.port = listener.port?.rawValue ?? 0 }
++            }
++        }
++        listener.start(queue: .main)
++        // 等待端口落定（runloop 轮询，与普查 settle 同口径）。
++        let deadline = Date().addingTimeInterval(3)
++        while port == 0 && Date() < deadline {
++            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
++        }
++        return isRunning
++    }
++
++    private func handle(_ connection: NWConnection) {
++        connection.start(queue: .main)
++        var buffer = Data()
++        func receiveMore() {
++            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, _ in
++                guard let self else { connection.cancel(); return }
++                if let data { buffer.append(data) }
++                if let request = Self.parse(buffer) {
++                    self.respond(connection, request: request)
++                } else if isComplete || buffer.count > 1_048_576 {
++                    connection.cancel()
++                } else {
++                    receiveMore()
++                }
++            }
++        }
++        receiveMore()
++    }
++
++    private struct Request {
++        var method: String
++        var path: String
++        var token: String
++        var body: Data
++    }
++
++    private static func parse(_ buffer: Data) -> Request? {
++        guard let headerEnd = buffer.range(of: Data("\r\n\r\n".utf8)) else { return nil }
++        let headerText = String(decoding: buffer[..<headerEnd.lowerBound], as: UTF8.self)
++        var contentLength = 0
++        var token = ""
++        for line in headerText.split(separator: "\r\n") {
++            let lower = line.lowercased()
++            if lower.hasPrefix("content-length:") {
++                contentLength = Int(line.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
++            }
++            if lower.hasPrefix("x-hex-token:") {
++                token = line.dropFirst("x-hex-token:".count).trimmingCharacters(in: .whitespaces)
++            }
++        }
++        let bodyStart = headerEnd.upperBound
++        guard buffer.count - bodyStart >= contentLength else { return nil }
++        let firstLine = headerText.split(separator: "\r\n").first ?? ""
++        let parts = firstLine.split(separator: " ")
++        guard parts.count >= 2 else { return nil }
++        return Request(method: String(parts[0]), path: String(parts[1]), token: token,
++                       body: Data(buffer[bodyStart..<(bodyStart + contentLength)]))
++    }
++
++    private func respond(_ connection: NWConnection, request: Request) {
++        var status = 200
++        var payload = Data("{}".utf8)
++        if failNextWith401 {
++            failNextWith401 = false
++            status = 401
++            payload = Data("{\"error\":\"bad token\"}".utf8)
++        } else if request.path.contains("/send") || request.path.contains("/phone") {
++            let object = (try? JSONSerialization.jsonObject(with: request.body)) as? [String: Any] ?? [:]
++            sends.append((path: request.path,
++                          text: object["text"] as? String ?? "",
++                          kind: object["kind"] as? String ?? "",
++                          token: request.token))
++        } else if request.path.contains("/clipboard") || request.path.contains("/pc") {
++            fetchCount += 1
++            payload = (try? JSONSerialization.data(withJSONObject: ["text": clipboardText])) ?? payload
++        } else if request.path.contains("/files") || request.path.contains("/file-list") {
++            payload = Data("[]".utf8)
++        }
++        let reason = status == 200 ? "OK" : "Unauthorized"
++        let head = "HTTP/1.1 \(status) \(reason)\r\nContent-Type: application/json\r\nContent-Length: \(payload.count)\r\nConnection: close\r\n\r\n"
++        var response = Data(head.utf8)
++        response.append(payload)
++        connection.send(content: response, completion: .contentProcessed { _ in
++            connection.cancel()
++        })
++    }
+ }
+ 
+ @MainActor
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 535d96f..c9bc73c 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -58,7 +58,8 @@ final class PinyinSnapshotCanvas: UIView {
+         // 候选普查的英文建议段）需要纠错引擎，基线 harness 显式开启。
+         if state == "regression-suggestions" || state == "mod-english" || state == "mod-behavior-typing"
+             || state == "mod-census-strip" || state == "mod-census-strip-code" || state == "mod-census-candidates"
+-            || state == "mod-idle-strip" { // hex-mod route2 101h: 空闲预测门需英文建议引擎
++            || state == "mod-idle-strip" // hex-mod route2 101h: 空闲预测门需英文建议引擎
++            || state == "mod-exp-english" || state == "mod-calc-candidate" { // hex-mod route2 109h: ME 英文探针/计算候选需英文建议引擎
+             autocorrect = AutocorrectEngine(checker: PinyinSnapshotTextChecker(),
+                                            learnedWords: LearnedWordsStore(defaults: nil))
+         } else {
+@@ -66,7 +67,7 @@ final class PinyinSnapshotCanvas: UIView {
+         }
+         keyboard = FullKeyboardView(model: model, target: target, autocorrect: autocorrect)
+         if autocorrect != nil { keyboard.engine.autocorrect.setVocabulary([]) }
+-        let language: KeyboardLanguage = state.hasPrefix("regression-") || state == "mod-english" || state == "mod-behavior-typing" || state == "mod-idle-strip" ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin // hex-mod route2 baseline + 101h 空闲预测门英文段
++        let language: KeyboardLanguage = state.hasPrefix("regression-") || state == "mod-english" || state == "mod-behavior-typing" || state == "mod-idle-strip" || state == "mod-exp-english" || state == "mod-calc-candidate" ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin // hex-mod route2 baseline + 101h 空闲预测门英文段 + 109h ME/计算候选英文段
+         keyboard.languageOverride = language
+         keyboard.letterLayoutOverride = language.defaultLetterLayout
+         keyboard.hexPlacementOverride = .stripTrailing
+@@ -239,8 +240,12 @@ final class PinyinSnapshotCanvas: UIView {
+         case "mod-dictation-loop":
+             runDictationLoop()
+         case "mod-return-send":
++            // hex-mod route2 109h: 回车存储三态由 --mod-return-send-store
++            // 显式设定（缺省开），避免容器持久化污染矩阵截图。
++            applyReturnSendStoreArg(defaultOn: true)
+             type("nihao")
+         case "mod-return-commit":
++            applyReturnSendStoreArg(defaultOn: true) // hex-mod route2 109h: 组字回车双态（R-09）
+             type("nihao")
+             tap(.returnKey)
+         case "mod-return-behavior":
+@@ -408,6 +413,57 @@ final class PinyinSnapshotCanvas: UIView {
+             runDismissTool()
+         case "mod-dismiss-more":
+             runDismissMore()
++        // hex-mod route2 109h: M8/M9/M-T/ME/M10/M11 门禁场景（新 state
++        // 分支追加；高度系数/模式/相位由 --mod-* 参数驱动，产品开关由
++        // ModSwitch 产品代码解析，Stage 只驱动输入与读 geo）。
++        case "mod-xdev-panel":
++            runXdevPanel()
++        case "mod-xdev-config":
++            runXdevConfig()
++        case "mod-xdev-fetch":
++            runXdevFetch()
++        case "mod-xdev-fail":
++            runXdevFail()
++        case "mod-xdev-autosend":
++            runXdevAutosend()
++        case "mod-xdev-off":
++            runXdevOff()
++        case "mod-adjust-height":
++            runAdjustHeight()
++        case "mod-adjust-slider":
++            runAdjustSlider()
++        case "mod-adjust-cursor":
++            runAdjustCursor()
++        case "mod-adjust-emoji":
++            runAdjustEmoji()
++        case "mod-adjust-off":
++            runAdjustOff()
++        case "mod-theme-mirror":
++            runThemeMirror()
++        case "mod-theme-suite":
++            runThemeSuite()
++        case "mod-theme-off":
++            runThemeOff()
++        case "mod-theme-extended":
++            runThemeExtended()
++        case "mod-exp-battery":
++            runExpBattery()
++        case "mod-exp-english":
++            runExpEnglish()
++        case "mod-exp-off":
++            runExpOff()
++        case "mod-join":
++            runJoin()
++        case "mod-return-matrix":
++            runReturnMatrix()
++        case "mod-return-t9":
++            runReturnT9()
++        case "mod-calc-panel":
++            runCalcPanel()
++        case "mod-calc-candidate":
++            runCalcCandidate()
++        case "mod-calc-off":
++            runCalcOff()
+         default:
+             // hex-mod route2 baseline: 未知场景不崩溃——产出空普查由
+             // EXPECTED_MIN 判红（新 state 未实现不许留崩溃路径）。
+@@ -2666,6 +2722,1465 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["dismiss_path"] = "more-grid"
+     }
+ 
++    // MARK: - hex-mod route2 109h M8-M11 场景
++
++    /// 109h 共用：高度系数参数（--mod-height-scale 0.7|1.0|1.3）落产品
++    /// 存储并同步（M8 六组合/M9 三档/M11 六组合共用同一驱动路径）。
++    private func applyHeightScaleArg() -> Double {
++        let scale = FullKeyboardSnapshotStage.argument(after: "--mod-height-scale")
++            .flatMap(Double.init) ?? 1.0
++        KeyboardAdjustStore.shared.setHeightScale(scale)
++        keyboard.modSyncKeyboardAdjust()
++        keyboard.layoutIfNeeded()
++        setNeedsLayout()
++        layoutIfNeeded()
++        keyboard.layoutIfNeeded()
++        return scale
++    }
++
++    /// 工具栏工具坐标点按（idle 工具行 mod-tool-<id>）；工具不在首屏时
++    /// 返回 false 由调用方决定是否直达面板（geo 如实记录两路）。
++    @discardableResult
++    private func tapTool(id: String, census: CensusEngine) -> Bool {
++        keyboard.layoutIfNeeded()
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        return census.tapAx(identifier: "mod-tool-\(id)", in: keyboard).hit
++    }
++
++    /// 上屏「你好」：打 nihao 后点首候选（与 101h 同一投递路径）。
++    private func commitNihao(census: CensusEngine) {
++        resetTyping()
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        _ = tapCandidate(text: "你好", census: census)
++        keyboard.layoutIfNeeded()
++    }
++
++    /// 面板内 AX 控件的窗口 frame 是否全在面板 bounds 内（F4 可达几何）。
++    private func axInPanelBounds(identifier: String, panel: UIView) -> Bool {
++        guard let view = CensusEngine.axView(identifier: identifier, in: panel) else { return false }
++        let frame = view.convert(view.bounds, to: panel)
++        return panel.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame) && frame.height >= 40
++    }
++
++    // MARK: M8 跨设备传输
++
++    /// M8 六组合包含断言：上屏你好 → 点发送到电脑工具 → 面板出现；
++    /// 底部操作栏（发送/拉取）frame 全在面板内且 hitTest 可达；内容区
++    /// 滚至末行（autoSend 行可见）；图片钮滚后可达。高度系数由参数驱动，
++    /// 双态由截图 display 决定（六组合 = 双态 × 0.7/1.0/1.3）。
++    private func runXdevPanel() {
++        let census = makeCensus(surface: "m8910-xdev-panel", baseline: false)
++        _ = applyHeightScaleArg()
++        commitNihao(census: census)
++        let toolHit = tapTool(id: "crossdevice", census: census)
++        if keyboard.modVisiblePanelName != "mod-crossdevice" {
++            keyboard.modPresentCrossDevicePanel()
++            keyboard.layoutIfNeeded()
++        }
++        guard let panel = keyboard.modPresentedPanel as? CrossDevicePanelView else {
++            modFields["xdevPanelVisible"] = false
++            modFields["xdevToolTapHit"] = toolHit
++            return
++        }
++        panel.layoutIfNeeded()
++        func buttonHit(_ identifier: String) -> Bool {
++            guard let button = CensusEngine.axView(identifier: identifier, in: panel) else { return false }
++            return census.hitCheck(target: button, point: census.windowPoint(of: button)).ok
++        }
++        let sendHit = buttonHit("mod-crossdevice-send")
++        let fetchHit = buttonHit("mod-crossdevice-fetch")
++        _ = census.scrollAxToVisible(identifier: "mod-crossdevice-autosend", in: panel)
++        let autoSendVisible = census.axFrame(identifier: "mod-crossdevice-autosend", in: panel).visible
++        _ = census.scrollAxToVisible(identifier: "mod-crossdevice-image", in: panel)
++        let imageVisible = census.axFrame(identifier: "mod-crossdevice-image", in: panel).visible
++        modFields["xdevPanelVisible"] = true
++        modFields["xdevToolTapHit"] = toolHit
++        modFields["xdevActionBarVisible"] = panel.modActionBarVisible
++        modFields["xdevSendInBounds"] = axInPanelBounds(identifier: "mod-crossdevice-send", panel: panel)
++        modFields["xdevFetchInBounds"] = axInPanelBounds(identifier: "mod-crossdevice-fetch", panel: panel)
++        modFields["xdevSendHit"] = sendHit
++        modFields["xdevFetchHit"] = fetchHit
++        modFields["xdevAutoSendRowVisible"] = autoSendVisible
++        modFields["xdevImageVisibleAfterScroll"] = imageVisible
++        modFields["xdevScrollContentHeight"] = Double(panel.modScrollContentHeight)
++        modFields["xdevPanelHeight"] = Double(panel.bounds.height)
++        modFields["xdevFieldText"] = target.text
++    }
++
++    /// M8 回环配置：清空存储 → 面板内填回环地址/令牌（坐标投递
++    /// editingChanged 落盘）→ 状态变「已配置，可发送」→ 点发送 →
++    /// 回环替身收到上屏文本且令牌头正确。中继模式同断言（--mod-xdev-mode）。
++    private func runXdevConfig() {
++        let census = makeCensus(surface: "m8910-xdev-config", baseline: false)
++        let relay = FullKeyboardSnapshotStage.argument(after: "--mod-xdev-mode") == "relay"
++        let server = ModLoopbackServer.shared
++        server.reset()
++        let started = server.start()
++        let store = CrossDeviceStore.shared
++        store.setMode(relay ? .relay : .lan)
++        store.setPCAddress("")
++        store.setToken("")
++        store.setAutoSend(false)
++        commitNihao(census: census)
++        let toolHit = tapTool(id: "crossdevice", census: census)
++        if keyboard.modVisiblePanelName != "mod-crossdevice" {
++            keyboard.modPresentCrossDevicePanel()
++            keyboard.layoutIfNeeded()
++        }
++        guard let panel = keyboard.modPresentedPanel as? CrossDevicePanelView else {
++            modFields["xdevPanelVisible"] = false
++            return
++        }
++        panel.layoutIfNeeded()
++        let token = "hex-loopback-token"
++        let addressHit: Bool
++        if relay {
++            addressHit = census.setFieldText(identifier: "mod-crossdevice-relay", in: panel, text: server.baseURL).hit
++        } else {
++            addressHit = census.setFieldText(identifier: "mod-crossdevice-address", in: panel, text: "127.0.0.1:\(server.port)").hit
++        }
++        let tokenHit = census.setFieldText(identifier: "mod-crossdevice-token", in: panel, text: token).hit
++        panel.layoutIfNeeded()
++        let statusConfigured = panel.modStatusText
++        let configured = store.isConfigured
++        let sendTap = census.tapAx(identifier: "mod-crossdevice-send", in: panel)
++        _ = census.settle(timeout: 5) { !server.sends.isEmpty }
++        panel.layoutIfNeeded()
++        let received = server.sends.last
++        // sendpc* 兼容字段（patch38 既有门）：面板/地址/令牌/发送钮/尝试/状态。
++        modFields["sendpcPanelVisible"] = true
++        modFields["sendpcHasAddress"] = CensusEngine.axView(identifier: relay ? "mod-crossdevice-relay" : "mod-crossdevice-address", in: panel) != nil
++        modFields["sendpcHasToken"] = CensusEngine.axView(identifier: "mod-crossdevice-token", in: panel) != nil
++        modFields["sendpcHasSend"] = CensusEngine.axView(identifier: "mod-crossdevice-send", in: panel) != nil
++        modFields["sendpcTapHit"] = sendTap.hit
++        modFields["sendpcAttempted"] = received != nil
++        modFields["sendpcStatus"] = panel.modStatusText
++        modFields["sendpcSettingsPanelVisible"] = keyboard.modVisiblePanelName == "mod-settings"
++        modFields["xdevLoopbackStarted"] = started
++        modFields["xdevToolTapHit"] = toolHit
++        modFields["xdevAddressFieldHit"] = addressHit
++        modFields["xdevTokenFieldHit"] = tokenHit
++        modFields["xdevConfigured"] = configured
++        modFields["xdevStatusConfigured"] = statusConfigured
++        modFields["xdevReceivedText"] = received?.text ?? ""
++        modFields["xdevReceivedTokenOk"] = received?.token == token
++        modFields["xdevReceivedPath"] = received?.path ?? ""
++        modFields["xdevMode"] = relay ? "relay" : "lan"
++        modFields["xdevStatusAfterSend"] = panel.modStatusText
++        // 选中文本优先：预置选区后重开面板，发送选中内容（非全文）。
++        keyboard.modPanels.dismiss()
++        keyboard.layoutIfNeeded()
++        target.setFixtureSelection("选中片段")
++        keyboard.modPresentCrossDevicePanel()
++        keyboard.layoutIfNeeded()
++        if let reopened = keyboard.modPresentedPanel as? CrossDevicePanelView {
++            _ = census.tapAx(identifier: "mod-crossdevice-send", in: reopened)
++            _ = census.settle(timeout: 5) { server.sends.count >= 2 }
++            modFields["xdevSelectedReceivedText"] = server.sends.last?.text ?? ""
++        }
++        target.setFixtureSelection(nil)
++    }
++
++    /// M8 拉取：回环剪贴板预置文本 → 点拉取 → 上屏内容等于电脑剪贴板。
++    private func runXdevFetch() {
++        let census = makeCensus(surface: "m8910-xdev-fetch", baseline: false)
++        let server = ModLoopbackServer.shared
++        server.reset()
++        _ = server.start()
++        server.clipboardText = "电脑剪贴板文本"
++        let store = CrossDeviceStore.shared
++        store.setMode(.lan)
++        store.setPCAddress("127.0.0.1:\(server.port)")
++        store.setToken("hex-loopback-token")
++        resetTyping()
++        keyboard.modPresentCrossDevicePanel()
++        keyboard.layoutIfNeeded()
++        guard let panel = keyboard.modPresentedPanel as? CrossDevicePanelView else {
++            modFields["xdevPanelVisible"] = false
++            return
++        }
++        let fetchTap = census.tapAx(identifier: "mod-crossdevice-fetch", in: panel)
++        _ = census.settle(timeout: 5) { self.target.text.contains("电脑剪贴板文本") }
++        panel.layoutIfNeeded()
++        modFields["xdevFetchTapHit"] = fetchTap.hit
++        modFields["xdevFetchedField"] = target.text
++        modFields["xdevFetchStatus"] = panel.modStatusText
++        modFields["xdevFetchCount"] = server.fetchCount
++    }
++
++    /// M8 失败可见：回环回 401 → 状态行显示失败原因（非静默）。
++    private func runXdevFail() {
++        let census = makeCensus(surface: "m8910-xdev-fail", baseline: false)
++        let server = ModLoopbackServer.shared
++        server.reset()
++        _ = server.start()
++        server.failNextWith401 = true
++        let store = CrossDeviceStore.shared
++        store.setMode(.lan)
++        store.setPCAddress("127.0.0.1:\(server.port)")
++        store.setToken("wrong-token")
++        commitNihao(census: census)
++        keyboard.modPresentCrossDevicePanel()
++        keyboard.layoutIfNeeded()
++        guard let panel = keyboard.modPresentedPanel as? CrossDevicePanelView else {
++            modFields["xdevPanelVisible"] = false
++            return
++        }
++        _ = census.tapAx(identifier: "mod-crossdevice-send", in: panel)
++        _ = census.settle(timeout: 5) { panel.modStatusText.contains("401") }
++        modFields["xdevFailStatus"] = panel.modStatusText
++        modFields["xdevFailReceived"] = server.sends.count
++    }
++
++    /// M8 自动同步：autoSend 开 → 输入 hello（组字片段）→ 去抖后回环
++    /// 单次收到片段；删字不补发（发送计数不变）。
++    private func runXdevAutosend() {
++        let census = makeCensus(surface: "m8910-xdev-autosend", baseline: false)
++        let server = ModLoopbackServer.shared
++        server.reset()
++        _ = server.start()
++        let store = CrossDeviceStore.shared
++        store.setMode(.lan)
++        store.setPCAddress("127.0.0.1:\(server.port)")
++        store.setToken("hex-loopback-token")
++        store.setAutoSend(true)
++        resetTyping()
++        type("hello")
++        keyboard.layoutIfNeeded()
++        _ = census.settle(timeout: 5) { !server.sends.isEmpty }
++        let afterType = server.sends.count
++        let received = server.sends.last?.text ?? ""
++        tap(.delete)
++        tap(.delete)
++        census.settleFixed(2.0)
++        modFields["xdevAutoReceivedText"] = received
++        modFields["xdevAutoSendCount"] = afterType
++        modFields["xdevAutoSendCountAfterDelete"] = server.sends.count
++        store.setAutoSend(false)
++    }
++
++    /// M8 回归：crossDevice 关 → 工具缺席、面板不可达、打字与上游一致。
++    private func runXdevOff() {
++        let census = makeCensus(surface: "m8910-xdev-off", baseline: false)
++        commitNihao(census: census)
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let toolPresent = CensusEngine.axView(identifier: "mod-tool-crossdevice", in: keyboard) != nil
++        keyboard.modPresentCrossDevicePanel()
++        keyboard.layoutIfNeeded()
++        modFields["xdevToolPresent"] = toolPresent
++        modFields["xdevPanelVisible"] = keyboard.modVisiblePanelName == "mod-crossdevice"
++        modFields["xdevFieldText"] = target.text
++    }
++
++    // MARK: M9 键盘调节
++
++    /// 当前字母键高集合（混排帧判定：任一帧内所有键高比例一致）。
++    private func letterKeyHeights() -> [Double] {
++        keyboard.engine.layout.keys.compactMap { key in
++            if case .character = key.kind { return Double(key.frame.height) }
++            return nil
++        }
++    }
++
++    /// M9 三档高度几何 + F5 无混排帧 + 首帧点按：先测 1.0 基线高，
++    /// 再切目标系数逐帧采样键高一致性，改高后不 settle 立即三连点
++    /// （layoutGeneration 须已递增且三点全中）。
++    private func runAdjustHeight() {
++        let census = makeCensus(surface: "m8910-adjust-height", baseline: false)
++        resetTyping()
++        KeyboardAdjustStore.shared.setHeightScale(1.0)
++        keyboard.modSyncKeyboardAdjust()
++        keyboard.layoutIfNeeded()
++        setNeedsLayout()
++        layoutIfNeeded()
++        let baseHeight = Double(keyboard.preferredHeight)
++        let baseFirstRowY = Double(keyboard.engine.layout.keys.filter { $0.row == 0 }.map(\.frame.minY).min() ?? 0)
++        let baseStripHeight = Double(keyboard.engine.layout.stripFrame.height)
++        let scale = FullKeyboardSnapshotStage.argument(after: "--mod-height-scale")
++            .flatMap(Double.init) ?? 1.0
++        // 逐帧步进（模拟滑杆拖动）：每步采样键高极差，混排帧即极差 > 0.5。
++        var mixedOk = true
++        var steps = 0
++        let stepCount = 6
++        for step in 1...stepCount {
++            let value = 1.0 + (scale - 1.0) * Double(step) / Double(stepCount)
++            keyboard.modPreviewHeightScale(CGFloat(value))
++            keyboard.layoutIfNeeded()
++            let heights = letterKeyHeights()
++            if let lo = heights.min(), let hi = heights.max(), hi - lo > 0.5 { mixedOk = false }
++            steps += 1
++        }
++        KeyboardAdjustStore.shared.setHeightScale(scale)
++        let generationBefore = keyboard.engine.modLayoutGeneration
++        keyboard.modSyncKeyboardAdjust()
++        let generationAtTap = keyboard.engine.modLayoutGeneration
++        // 首帧点按：改高后不做 settle，立即空格→n→i 三连点。
++        var successes = 0
++        if let key = keyboard.engine.layout.key(.space) {
++            let hit = tapPlaneKey(key, engine: census).hit
++            if hit && target.text == " " { successes += 1 }
++        }
++        if let key = keyboard.engine.layout.key(.character("n")) {
++            let hit = tapPlaneKey(key, engine: census).hit
++            if hit && (target.marked.contains("n") || keyboard.engine.isComposingPinyin) { successes += 1 }
++        }
++        if let key = keyboard.engine.layout.key(.character("i")) {
++            let hit = tapPlaneKey(key, engine: census).hit
++            if hit && (target.marked == "ni" || (keyboard.engine.pinyin.candidates?.itemCount ?? 0) >= 1) { successes += 1 }
++        }
++        setNeedsLayout()
++        layoutIfNeeded()
++        keyboard.layoutIfNeeded()
++        let scaledHeight = Double(keyboard.preferredHeight)
++        let firstRowY = Double(keyboard.engine.layout.keys.filter { $0.row == 0 }.map(\.frame.minY).min() ?? 0)
++        let stripHeight = Double(keyboard.engine.layout.stripFrame.height)
++        // 键区高（preferredHeight 去条带与 lift）：差值应为键区 ×(系数−1)。
++        let baseKeys = baseHeight - baseStripHeight
++        let expectedDelta = baseKeys * (scale - 1.0)
++        modFields["heightScale"] = scale
++        modFields["adjustBaseHeight"] = baseHeight
++        modFields["adjustScaledHeight"] = scaledHeight
++        modFields["adjustHeightDelta"] = scaledHeight - baseHeight
++        modFields["adjustExpectedDelta"] = expectedDelta
++        modFields["adjustFirstRowYDelta"] = firstRowY - baseFirstRowY
++        modFields["adjustStripHeightDelta"] = stripHeight - baseStripHeight
++        modFields["adjustMixedFrameOk"] = mixedOk
++        modFields["adjustMixedFrameSteps"] = steps
++        modFields["adjustFirstFrameAttempts"] = 3
++        modFields["adjustFirstFrameSuccesses"] = successes
++        modFields["adjustFirstFrameOk"] = successes == 3 && generationAtTap > generationBefore
++        modFields["adjustGenerationBefore"] = generationBefore
++        modFields["adjustGenerationAtTap"] = generationAtTap
++        modFields["adjustEffectiveScale"] = Double(keyboard.engine.modHeightScale)
++        // 听写预热探针（先测后定）：本批无预热钩子，仅留数据位记录
++        // 冷启动首次听写 warmUp 时延基线待真机实测（-1 = 未测槽位）。
++        modFields["dictationWarmupProbeMs"] = -1
++        modFields["dictationWarmupProbeNote"] = "slot-only: cold-start dictation warmUp latency baseline pending device measurement"
++    }
++
++    /// M9 F6 三路落盘：设置面板滑杆 valueChanged 只预览（存储不变），
++    /// touchCancel/touchUpInside/touchUpOutside 三路均落盘（取消不回滚）；
++    /// verify 相位（新进程）读存储值保持。经设置面板行打开调节面板。
++    private func runAdjustSlider() {
++        let census = makeCensus(surface: "m8910-adjust-slider", baseline: false)
++        let phase = FullKeyboardSnapshotStage.argument(after: "--mod-adjust-phase") ?? "write"
++        modFields["adjustPhase"] = phase
++        if phase == "verify" {
++            modFields["adjustStoredScale"] = KeyboardAdjustStore.shared.heightScale
++            modFields["adjustEffectiveScale"] = Double(KeyboardAdjustStore.shared.effectiveScale)
++            return
++        }
++        KeyboardAdjustStore.shared.setHeightScale(1.0)
++        keyboard.modSyncKeyboardAdjust()
++        keyboard.layoutIfNeeded()
++        // 经设置面板打开调节面板（行标题定位 + 坐标点按）。
++        var viaSettings = false
++        _ = tapTool(id: "settings", census: census)
++        keyboard.layoutIfNeeded()
++        if let settings = keyboard.modPresentedPanel as? ModSettingsPanelView {
++            settings.modScrollToLastRow()
++            if let row = settings.modRowCensus.first(where: { $0.title == "键盘高度与震动" }) {
++                // 行中心窗口坐标 → 设置面板内分数坐标，坐标点按行内「打开」
++                // 钮（hitTest 落点证明后投递，行动作打开调节面板）。
++                let windowPoint = CGPoint(x: row.frame.midX, y: row.frame.midY)
++                let local = settings.convert(windowPoint, from: nil)
++                let fraction = CGPoint(x: settings.bounds.width > 0 ? local.x / settings.bounds.width : 0.5,
++                                       y: settings.bounds.height > 0 ? local.y / settings.bounds.height : 0.5)
++                _ = census.tapView(settings, fraction: fraction)
++                keyboard.layoutIfNeeded()
++                viaSettings = keyboard.modVisiblePanelName == "mod-keyboardAdjust"
++            }
++        }
++        if keyboard.modVisiblePanelName != "mod-keyboardAdjust" {
++            keyboard.modPresentKeyboardAdjustPanel()
++            keyboard.layoutIfNeeded()
++        }
++        guard let panel = keyboard.modPresentedPanel as? KeyboardAdjustSettingsView else {
++            modFields["adjustPanelVisible"] = false
++            return
++        }
++        panel.layoutIfNeeded()
++        // 预览：valueChanged 1.2 → 引擎系数变、存储不变。
++        _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 1.2, events: .valueChanged)
++        keyboard.layoutIfNeeded()
++        modFields["adjustPreviewScale"] = Double(keyboard.engine.modHeightScale)
++        modFields["adjustStoreDuringPreview"] = KeyboardAdjustStore.shared.heightScale
++        // touchCancel 落盘 1.2（取消不回滚）。
++        _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 1.2, events: .touchCancel)
++        modFields["adjustStoreAfterCancel"] = KeyboardAdjustStore.shared.heightScale
++        // touchUpInside 落盘 0.8。
++        _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 0.8, events: .valueChanged)
++        _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 0.8, events: .touchUpInside)
++        modFields["adjustStoreAfterUpInside"] = KeyboardAdjustStore.shared.heightScale
++        // touchUpOutside 落盘 1.1（verify 相位断言此值保持）。
++        _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 1.1, events: .valueChanged)
++        _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 1.1, events: .touchUpOutside)
++        modFields["adjustStoreAfterUpOutside"] = KeyboardAdjustStore.shared.heightScale
++        modFields["adjustPanelViaSettings"] = viaSettings
++        modFields["adjustPanelVisible"] = true
++        modFields["adjustSliderValue"] = Double(panel.modSliderValue)
++    }
++
++    /// M9 光标震动逐格：haptic 开 → 触控板横移跨 N 格震动回调计数 = N；
++    /// 关 → 回调为 nil 且计数 0。计数以包装产品 onCursorStep 探针读数。
++    private func runAdjustCursor() {
++        let census = makeCensus(surface: "m8910-adjust-cursor", baseline: false)
++        commitNihao(census: census)
++        type("shijie")
++        _ = tapCandidate(text: "世界", census: census)
++        keyboard.layoutIfNeeded()
++        // 开：同步后包装回调计数。
++        KeyboardAdjustStore.shared.setHapticCursor(true)
++        keyboard.modSyncKeyboardAdjust()
++        let callbackPresentOn = keyboard.engine.onCursorStep != nil
++        var countOn = 0
++        let original = keyboard.engine.onCursorStep
++        keyboard.engine.onCursorStep = { countOn += 1; original?() }
++        let cursorBefore = target.cursorLocation
++        spaceCursorSwipe()
++        let deltaOn = abs(target.cursorLocation - cursorBefore)
++        // 关：同步后回调 nil，横移不计数。
++        KeyboardAdjustStore.shared.setHapticCursor(false)
++        keyboard.modSyncKeyboardAdjust()
++        let callbackPresentOff = keyboard.engine.onCursorStep != nil
++        var countOff = 0
++        if let cb = keyboard.engine.onCursorStep {
++            keyboard.engine.onCursorStep = { countOff += 1; cb() }
++        }
++        let cursorBeforeOff = target.cursorLocation
++        spaceCursorSwipe()
++        let deltaOff = abs(target.cursorLocation - cursorBeforeOff)
++        modFields["adjustHapticCallbackOn"] = callbackPresentOn
++        modFields["adjustCursorStepCountOn"] = countOn
++        modFields["adjustCursorDeltaOn"] = deltaOn
++        modFields["adjustHapticCallbackOff"] = callbackPresentOff
++        modFields["adjustCursorStepCountOff"] = countOff
++        modFields["adjustCursorDeltaOff"] = deltaOff
++        modFields["adjustFieldText"] = target.text
++    }
++
++    /// M9 表情中文：钩子开（模块开关 + 存储开关）→ 搜索「猫」命中猫类
++    /// 表情且分类名中文；关 → 中文搜索无命中、分类名英文（R-10）。
++    private func runAdjustEmoji() {
++        let on = FullKeyboardSnapshotStage.argument(after: "--mod-emoji-chinese") == "on"
++        KeyboardAdjustStore.shared.setEmojiChinese(on)
++        keyboard.layoutIfNeeded()
++        let library = EmojiLibrary.load(language: "en")
++        let results = library?.search("猫") ?? []
++        let catHits = results.filter { index in
++            guard let library, library.entries.indices.contains(index) else { return false }
++            let emoji = library.entries[index].emoji
++            return emoji.hasPrefix("🐱") || emoji.hasPrefix("🐈")
++        }.count
++        let englishResults = library?.search("cat") ?? []
++        modFields["adjustEmojiChineseOn"] = on
++        modFields["adjustEmojiLexiconEnabled"] = EmojiChineseLexicon.isEnabled()
++        modFields["adjustEmojiCatHits"] = catHits
++        modFields["adjustEmojiCatTotal"] = results.count
++        modFields["adjustEmojiEnglishCatTotal"] = englishResults.count
++        modFields["adjustEmojiCategoryTitle"] = EmojiCategory.animalsNature.title
++        keyboard.openEmojiPanel()
++        keyboard.layoutIfNeeded()
++    }
++
++    /// M9 回归：keyboardAdjust 关 → 存储 1.3 亦不缩放（effective=1）、
++    /// 高度与 1.0 基线逐位一致、光标回调 nil。
++    private func runAdjustOff() {
++        resetTyping()
++        KeyboardAdjustStore.shared.setHeightScale(1.0)
++        keyboard.modSyncKeyboardAdjust()
++        keyboard.layoutIfNeeded()
++        setNeedsLayout()
++        layoutIfNeeded()
++        let baseHeight = Double(keyboard.preferredHeight)
++        KeyboardAdjustStore.shared.setHeightScale(1.3)
++        KeyboardAdjustStore.shared.setHapticCursor(true)
++        keyboard.modSyncKeyboardAdjust()
++        keyboard.layoutIfNeeded()
++        setNeedsLayout()
++        layoutIfNeeded()
++        modFields["adjustOffBaseHeight"] = baseHeight
++        modFields["adjustOffHeight"] = Double(keyboard.preferredHeight)
++        modFields["adjustOffEffectiveScale"] = Double(keyboard.engine.modHeightScale)
++        modFields["adjustOffHapticCallback"] = keyboard.engine.onCursorStep != nil
++        modFields["adjustOffStoredScale"] = KeyboardAdjustStore.shared.heightScale
++    }
++
++    // MARK: M-T 主题对齐
++
++    /// 清除 suite 主题存储值（S 相位「suite 无值」条件的 Stage 等价物：
++    /// 主 App 进程 suite 容器存在，以删键复现全能签无值态）。
++    private func clearSuiteThemeValues() {
++        let suite = UserDefaults(suiteName: KeyboardBridge.appGroup)
++        suite?.removeObject(forKey: "experiments.keyboardThemes")
++        suite?.removeObject(forKey: "settings.keyboardTheme")
++    }
++
++    /// M-T 镜像优先（S 相位）：suite 无值 → 键盘内选 black → 生效主题
++    /// 为 black 且镜像落盘；verify 相位（新进程）重开仍为 black。
++    private func runThemeMirror() {
++        let census = makeCensus(surface: "m8910-theme-mirror", baseline: false)
++        let phase = FullKeyboardSnapshotStage.argument(after: "--mod-theme-phase") ?? "write"
++        modFields["themePhase"] = phase
++        clearSuiteThemeValues()
++        if phase == "verify" {
++            keyboard.syncSettings()
++            keyboard.layoutIfNeeded()
++            modFields["themeEffective"] = FullKeyboardSettings().effectiveKeyboardTheme.rawValue
++            modFields["themeMirrorStored"] = ThemeMirrorStore.shared.theme.rawValue
++            modFields["themeMirrorEnabled"] = ThemeMirrorStore.shared.enabled
++            type("nihao")
++            return
++        }
++        ThemeMirrorStore.shared.setEnabled(false)
++        ThemeMirrorStore.shared.setTheme(.automatic)
++        keyboard.modPresentThemePanel()
++        keyboard.layoutIfNeeded()
++        guard let panel = keyboard.modPresentedPanel as? ThemeSettingsView else {
++            modFields["themePanelVisible"] = false
++            return
++        }
++        panel.layoutIfNeeded()
++        _ = census.tapSwitch(identifier: "mod-theme-enabled", in: panel, on: true)
++        let themeTap = census.tapAx(identifier: "mod-theme-black", in: panel)
++        keyboard.layoutIfNeeded()
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        modFields["themePanelVisible"] = true
++        modFields["themeTapHit"] = themeTap.hit
++        modFields["themeEffective"] = FullKeyboardSettings().effectiveKeyboardTheme.rawValue
++        modFields["themeMirrorStored"] = ThemeMirrorStore.shared.theme.rawValue
++        modFields["themeMirrorEnabled"] = ThemeMirrorStore.shared.enabled
++        modFields["themeSelected"] = panel.modSelectedTheme.rawValue
++        keyboard.modPanels.dismiss()
++        keyboard.layoutIfNeeded()
++        type("nihao")
++    }
++
++    /// M-T suite 优先（A 相位）：suite 有主题值时主 App 选择优先，
++    /// 镜像 black 不覆盖 suite navy。
++    private func runThemeSuite() {
++        clearSuiteThemeValues()
++        ThemeMirrorStore.shared.setEnabled(true)
++        ThemeMirrorStore.shared.setTheme(.black)
++        var settings = FullKeyboardSettings()
++        settings.keyboardThemesEnabled = true
++        settings.keyboardTheme = .navy
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        modFields["themeEffective"] = FullKeyboardSettings().effectiveKeyboardTheme.rawValue
++        modFields["themeMirrorStored"] = ThemeMirrorStore.shared.theme.rawValue
++        modFields["themeSuiteStored"] = FullKeyboardSettings().keyboardTheme.rawValue
++        type("nihao")
++    }
++
++    /// M-T 回归：themeMirror 关 → 镜像 black 不生效，判定回上游表达式
++    /// （suite 无值 → automatic 系统解析）。
++    private func runThemeOff() {
++        clearSuiteThemeValues()
++        ThemeMirrorStore.shared.setEnabled(true)
++        ThemeMirrorStore.shared.setTheme(.black)
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        modFields["themeEffective"] = FullKeyboardSettings().effectiveKeyboardTheme.rawValue
++        modFields["themeMirrorStored"] = ThemeMirrorStore.shared.theme.rawValue
++        keyboard.modPresentThemePanel()
++        keyboard.layoutIfNeeded()
++        modFields["themePanelVisible"] = keyboard.modVisiblePanelName == "mod-theme"
++        type("nihao")
++    }
++
++    /// M-T 扩展主题开关面：extendedThemes 开 → cocoa/inkTeal 钮在场；
++    /// 关 → 两钮缺席（像素级色值由 keycolor 2d-2h 截图门裁定）。
++    private func runThemeExtended() {
++        let census = makeCensus(surface: "m8910-theme-extended", baseline: false)
++        _ = census
++        keyboard.modPresentThemePanel()
++        keyboard.layoutIfNeeded()
++        guard let panel = keyboard.modPresentedPanel as? ThemeSettingsView else {
++            modFields["themePanelVisible"] = false
++            return
++        }
++        panel.layoutIfNeeded()
++        modFields["themePanelVisible"] = true
++        modFields["themeCocoaButtonPresent"] = CensusEngine.axView(identifier: "mod-theme-cocoa", in: panel) != nil
++        modFields["themeInkTealButtonPresent"] = CensusEngine.axView(identifier: "mod-theme-inkTeal", in: panel) != nil
++        modFields["themeBlackButtonPresent"] = CensusEngine.axView(identifier: "mod-theme-black", in: panel) != nil
++    }
++
++    // MARK: ME 实验镜像
++
++    /// ME 逐项记录袋：experiments[name] = {on, off, behavior, restart, note}。
++    private var expResults: [String: [String: Any]] = [:]
++
++    private func expRecord(_ id: String, on: Bool, off: Bool, behavior: Bool, note: String = "") {
++        expResults[id] = ["on": on, "off": off, "behavior": behavior, "restart": false, "note": note]
++    }
++
++    /// 当前实验面板（工厂每次 present 新建，现取防陈旧引用）。
++    private func expPanel() -> ExperimentSettingsView? {
++        keyboard.layoutIfNeeded()
++        return keyboard.modPresentedPanel as? ExperimentSettingsView
++    }
++
++    /// 面板开关拨动（滚入视口 → 坐标点按 UISwitch → 读产品 getter）。
++    /// 面板工厂每次 present 新建视图，拨动前现取当前面板防陈旧引用。
++    @discardableResult
++    private func expToggle(_ id: String, on: Bool, census: CensusEngine) -> Bool {
++        keyboard.layoutIfNeeded()
++        guard let panel = keyboard.modPresentedPanel as? ExperimentSettingsView else { return false }
++        _ = census.scrollAxToVisible(identifier: "mod-exp-\(id)", in: panel)
++        panel.layoutIfNeeded()
++        return census.tapSwitch(identifier: "mod-exp-switch-\(id)", in: panel, on: on).hit
++    }
++
++    /// ME 电池（K/S 相位共用）：键盘内实验面板逐项拨动 → 断言产品
++    /// getter 与键盘行为探针 → 关 → 断言消失。write 相位全开落盘，
++    /// verify 相位（新进程）读重启保持。严格模式由启动参数
++    /// --simulate-no-app-group 驱动（ExperimentStore 产品探针）。
++    private func runExpBattery() {
++        let census = makeCensus(surface: "m8910-exp-battery", baseline: false)
++        let phase = FullKeyboardSnapshotStage.argument(after: "--mod-exp-phase") ?? "battery"
++        modFields["expPhase"] = phase
++        modFields["expStrictMode"] = ExperimentStore.isStrictMode
++        modFields["expMirrorActive"] = ExperimentStore.isMirrorActive
++        // D1 前置：存储语言列表含英/韩/拼音，开关过滤才有可断言对象。
++        var languages = LanguageSettings()
++        languages.keyboardLanguages = [.english, .korean, .simplifiedPinyin]
++        if phase == "verify" {
++            expVerifyRestart()
++            return
++        }
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        guard let panel = keyboard.modPresentedPanel as? ExperimentSettingsView else {
++            modFields["expPanelVisible"] = false
++            modFields["experiments"] = expResults
++            return
++        }
++        panel.layoutIfNeeded()
++        modFields["expPanelVisible"] = true
++        modFields["expRowCount"] = panel.modRowCount
++        if phase == "write" {
++            for id in Self.expSwitchIds {
++                _ = expToggle(id, on: true, census: census)
++            }
++            keyboard.syncSettings()
++            keyboard.layoutIfNeeded()
++            modFields["expWritten"] = true
++            modFields["experiments"] = expResults
++            return
++        }
++        // 1 multilingual：开关/就绪镜像先行绿，键盘听写走 Parakeet 路径
++        // 记 XFAIL-tracked（D3 真机下载验证前，见审计覆盖表黄项）。
++        _ = expToggle("multilingual", on: true, census: census)
++        let multiOn = MultilingualParakeetSettings().isEnabled
++        let modelStatus = (CensusEngine.axView(identifier: "mod-exp-model-status", in: panel) as? UILabel)?.text ?? ""
++        let modelReady = MultilingualParakeetSettings().isModelReady
++        let multiBehavior = multiOn && !modelStatus.isEmpty && (modelReady || modelStatus.contains("系统识别"))
++        _ = census.scrollAxToVisible(identifier: "mod-exp-model", in: panel)
++        _ = census.tapAx(identifier: "mod-exp-model-download", in: panel)
++        let downloadStatus = (CensusEngine.axView(identifier: "mod-exp-model-status", in: panel) as? UILabel)?.text ?? ""
++        _ = expToggle("multilingual", on: false, census: census)
++        expRecord("multilingual", on: multiOn, off: !MultilingualParakeetSettings().isEnabled,
++                  behavior: multiBehavior,
++                  note: "dictation-path=xfail-tracked(D3) modelReady=\(modelReady) status=\(modelStatus) download=\(downloadStatus)")
++        // 2 twoLanguage：双语合并路径选择探针（getter + 存储键）。
++        _ = expToggle("twoLanguage", on: true, census: census)
++        let twoOn = TwoLanguageDictationSettings().isEnabled
++        _ = expToggle("twoLanguage", on: false, census: census)
++        expRecord("twoLanguage", on: twoOn, off: !TwoLanguageDictationSettings().isEnabled,
++                  behavior: twoOn && ExperimentStore.objectBool(key: TwoLanguageDictationSettings.enabledKey, defaults: UserDefaults(suiteName: KeyboardBridge.appGroup)) == false,
++                  note: "pair-selection=AppleSpeechTwoLanguage.usablePair(async,getter-probed)")
++        // 3 voiceIsolation：听写音频约束探针（约束构造在听写音频路径，
++        // Stage 以 getter + 存储键为据，约束面记 note）。
++        _ = expToggle("voiceIsolation", on: true, census: census)
++        let voiceOn = VoiceIsolationSettings().isEnabled
++        _ = expToggle("voiceIsolation", on: false, census: census)
++        expRecord("voiceIsolation", on: voiceOn, off: !VoiceIsolationSettings().isEnabled,
++                  behavior: voiceOn, note: "audio-constraint=voiceChat/echo-cancellation(dictation-path)")
++        // 4 aiCleanup：键盘面板为指引行（无开关）；A 相位经设置 API 拨动。
++        let guidancePresent = CensusEngine.axView(identifier: "mod-exp-aiCleanup", in: panel) != nil
++        let cleanupSwitchAbsent = CensusEngine.axView(identifier: "mod-exp-switch-aiCleanup", in: panel) == nil
++        AppleIntelligenceCleanupSettings().isEnabled = true
++        let cleanupOn = AppleIntelligenceCleanupSettings().isEnabled
++        AppleIntelligenceCleanupSettings().isEnabled = false
++        expRecord("aiCleanup", on: cleanupOn, off: !AppleIntelligenceCleanupSettings().isEnabled,
++                  behavior: guidancePresent && cleanupSwitchAbsent,
++                  note: "keyboard=guidance-only(yellow) app-dictation-cleanup=A-phase")
++        // 5/6 hinglish/greeklish：语言菜单名探针（DictationPipeline 步选择
++        // 的可见面：name(for:) 开时返回 Hinglish/Greeklish）。
++        _ = expToggle("hinglish", on: true, census: census)
++        let hinglishName = HinglishSettings().name(for: "hi-IN")
++        _ = expToggle("hinglish", on: false, census: census)
++        expRecord("hinglish", on: HinglishSettings().isEnabled == false && hinglishName == "Hinglish",
++                  off: HinglishSettings().name(for: "hi-IN") == nil,
++                  behavior: hinglishName == "Hinglish", note: "romanize-step=DictationPipeline")
++        _ = expToggle("greeklish", on: true, census: census)
++        let greeklishName = GreeklishSettings().name(for: "el-GR")
++        _ = expToggle("greeklish", on: false, census: census)
++        expRecord("greeklish", on: greeklishName == "Greeklish",
++                  off: GreeklishSettings().name(for: "el-GR") == nil,
++                  behavior: greeklishName == "Greeklish", note: "romanize-step=DictationPipeline")
++        // 7 korean：语言列表含韩语且可切换（存储列表已含 ko）。
++        _ = expToggle("korean", on: true, census: census)
++        let koreanListed = LanguageSettings().keyboardLanguages.contains(.korean)
++        _ = expToggle("korean", on: false, census: census)
++        expRecord("korean", on: FullKeyboardSettings().koreanKeyboard == false && koreanListed,
++                  off: !LanguageSettings().keyboardLanguages.contains(.korean),
++                  behavior: koreanListed, note: "listed=\(koreanListed)")
++        // 8 pinyin：拼音在语言列表且组字可用；关 → 列表无拼音。
++        _ = expToggle("pinyin", on: true, census: census)
++        let pinyinListed = LanguageSettings().keyboardLanguages.contains(.simplifiedPinyin)
++        keyboard.modPanels.dismiss()
++        keyboard.layoutIfNeeded()
++        resetTyping()
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        let pinyinComposing = (keyboard.engine.pinyin.candidates?.itemCount ?? 0) >= 1
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("pinyin", on: false, census: census)
++        let pinyinGone = !LanguageSettings().keyboardLanguages.contains(.simplifiedPinyin)
++        _ = expToggle("pinyin", on: true, census: census)
++        expRecord("pinyin", on: pinyinListed, off: pinyinGone,
++                  behavior: pinyinListed && pinyinComposing, note: "composing=\(pinyinComposing)")
++        // 9 swipeMore：非英语语言滑行可用（swipesIn 探针）。
++        _ = expToggle("swipeMore", on: true, census: census)
++        let swipeFrOn = FullKeyboardSettings().swipesIn(.french)
++        _ = expToggle("swipeMore", on: false, census: census)
++        let swipeFrOff = FullKeyboardSettings().swipesIn(.french)
++        expRecord("swipeMore", on: swipeFrOn, off: !swipeFrOff,
++                  behavior: swipeFrOn && !swipeFrOff, note: "fr on=\(swipeFrOn) off=\(swipeFrOff)")
++        // 10 germanSpatial：德语 typingModel 非 nil（需 spatialAutocorrect 同开）。
++        var spatial = FullKeyboardSettings()
++        spatial.spatialAutocorrect = true
++        _ = expToggle("germanSpatial", on: true, census: census)
++        let germanModelOn = FullKeyboardSettings().typingModel(for: .german) != nil
++        _ = expToggle("germanSpatial", on: false, census: census)
++        let germanModelOff = FullKeyboardSettings().typingModel(for: .german) != nil
++        expRecord("germanSpatial", on: germanModelOn, off: !germanModelOff,
++                  behavior: germanModelOn && !germanModelOff, note: "typingModel de on=\(germanModelOn) off=\(germanModelOff)")
++        // 11 commaPeriod：空格旁逗号/句号键（普查键数 +2）。
++        keyboard.modPanels.dismiss()
++        keyboard.layoutIfNeeded()
++        func commaPeriodCount() -> Int {
++            keyboard.syncSettings()
++            keyboard.layoutIfNeeded()
++            return keyboard.engine.layout.keys.filter { key in
++                if case .character(let text) = key.kind { return text == "," || text == "." }
++                return false
++            }.count
++        }
++        let commaOffCount = commaPeriodCount()
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("commaPeriod", on: true, census: census)
++        keyboard.modPanels.dismiss()
++        keyboard.layoutIfNeeded()
++        let commaOnCount = commaPeriodCount()
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("commaPeriod", on: false, census: census)
++        expRecord("commaPeriod", on: commaOnCount >= 2, off: commaOffCount == 0,
++                  behavior: commaOnCount - commaOffCount == 2,
++                  note: "keys on=\(commaOnCount) off=\(commaOffCount)")
++        // 12 dvorakPunctuation：Dvorak 布局下实验映射行出现。
++        keyboard.modPanels.dismiss()
++        keyboard.letterLayoutOverride = .dvorak
++        keyboard.layoutIfNeeded()
++        let dvorakOffRow = keyboard.engine.layout.hasDvorakPunctuationRow
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("dvorakPunctuation", on: true, census: census)
++        keyboard.modPanels.dismiss()
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        let dvorakOnRow = keyboard.engine.layout.hasDvorakPunctuationRow
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("dvorakPunctuation", on: false, census: census)
++        keyboard.letterLayoutOverride = .qwerty
++        keyboard.layoutIfNeeded()
++        expRecord("dvorakPunctuation", on: dvorakOnRow, off: !dvorakOffRow,
++                  behavior: dvorakOnRow && !dvorakOffRow, note: "row on=\(dvorakOnRow) off=\(dvorakOffRow)")
++        // 13 quickAccents：引擎快速重音标志随开关（长按直出默认重音的引擎面）。
++        _ = expToggle("quickAccents", on: true, census: census)
++        keyboard.syncSettings()
++        let quickOn = keyboard.engine.quickAccentsEnabled
++        _ = expToggle("quickAccents", on: false, census: census)
++        keyboard.syncSettings()
++        expRecord("quickAccents", on: quickOn, off: !keyboard.engine.quickAccentsEnabled,
++                  behavior: quickOn && !keyboard.engine.quickAccentsEnabled, note: "engine-flag")
++        // 14 emojiLetters：表情面板 ABC 位置（开 → 表情键下/右侧，关 → 顶部栏首）。
++        _ = expToggle("emojiLetters", on: false, census: census)
++        keyboard.modPanels.dismiss()
++        keyboard.openEmojiPanel()
++        keyboard.layoutIfNeeded()
++        let lettersOffX = Double(keyboard.emojiPanel?.modLettersKeyFrame.minX ?? -1)
++        let emojiWidth = Double(keyboard.emojiPanel?.bounds.width ?? 0)
++        keyboard.closeEmojiPanel()
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("emojiLetters", on: true, census: census)
++        keyboard.modPanels.dismiss()
++        keyboard.syncSettings()
++        keyboard.openEmojiPanel()
++        keyboard.layoutIfNeeded()
++        let lettersOnX = Double(keyboard.emojiPanel?.modLettersKeyFrame.minX ?? -1)
++        keyboard.closeEmojiPanel()
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("emojiLetters", on: false, census: census)
++        expRecord("emojiLetters", on: lettersOnX > emojiWidth * 0.4, off: lettersOffX >= 0 && lettersOffX < emojiWidth * 0.4,
++                  behavior: lettersOnX > lettersOffX + 40,
++                  note: "abcX on=\(lettersOnX) off=\(lettersOffX) width=\(emojiWidth)")
++        // 15 keyboardThemes：实验面板内主题行 + 启用开关写实验键（M-T 联动）。
++        let themePanel = expPanel()
++        let themeRowPresent = themePanel.map { CensusEngine.axView(identifier: "mod-theme-settings", in: $0) != nil } ?? false
++        if let themePanel {
++            _ = census.scrollAxToVisible(identifier: "mod-theme-settings", in: themePanel)
++            _ = census.tapSwitch(identifier: "mod-theme-enabled", in: themePanel, on: true)
++        }
++        let themesOn = FullKeyboardSettings().keyboardThemesEnabled
++        if let themePanel {
++            _ = census.tapSwitch(identifier: "mod-theme-enabled", in: themePanel, on: false)
++        }
++        expRecord("keyboardThemes", on: themesOn, off: !FullKeyboardSettings().keyboardThemesEnabled,
++                  behavior: themeRowPresent && themesOn, note: "theme-row=\(themeRowPresent) M-T-linkage")
++        // 16 joinsUnfolded：Duo 展开态合并单键盘（layout.isSplit 探针）。
++        keyboard.modPanels.dismiss()
++        simulatePosture(folded: false)
++        var joins = FullKeyboardSettings()
++        joins.joinsKeyboardWhenUnfolded = true
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        let splitJoined = keyboard.engine.layout.isSplit
++        joins.joinsKeyboardWhenUnfolded = false
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        let splitSeparate = keyboard.engine.layout.isSplit
++        simulatePosture(folded: true)
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        expRecord("joinsUnfolded", on: !splitJoined, off: splitSeparate,
++                  behavior: !splitJoined && splitSeparate,
++                  note: "split joined=\(splitJoined) separate=\(splitSeparate)")
++        // 17 adaptiveTouch + adaptiveReset：学习开关 + 重置动作 resetAt 推进、摘要清零。
++        _ = expToggle("adaptiveTouch", on: true, census: census)
++        let adaptiveOn = AdaptiveTouchSettings().isEnabled
++        let resetBefore = AdaptiveTouchSettings().resetAt
++        if let resetPanel = expPanel() {
++            _ = census.scrollAxToVisible(identifier: "mod-exp-adaptiveReset", in: resetPanel)
++            _ = census.tapAx(identifier: "mod-exp-action-adaptiveReset", in: resetPanel)
++        }
++        let resetAfter = AdaptiveTouchSettings().resetAt
++        let summaryCleared = AdaptiveTouchSettings().summary == nil
++        _ = expToggle("adaptiveTouch", on: false, census: census)
++        expRecord("adaptiveTouch", on: adaptiveOn, off: !AdaptiveTouchSettings().isEnabled,
++                  behavior: adaptiveOn && resetAfter > resetBefore && summaryCleared,
++                  note: "resetAt \(resetBefore)->\(resetAfter) summaryCleared=\(summaryCleared)")
++        expRecord("adaptiveReset", on: resetAfter > resetBefore, off: summaryCleared,
++                  behavior: resetAfter > resetBefore && summaryCleared, note: "action-row")
++        // 18 twoThumb：双拇指触控板选择态引擎标志。
++        _ = expToggle("twoThumb", on: true, census: census)
++        keyboard.syncSettings()
++        let twoThumbOn = keyboard.engine.trackpadSelectionState.enabled
++        _ = expToggle("twoThumb", on: false, census: census)
++        keyboard.syncSettings()
++        expRecord("twoThumb", on: twoThumbOn, off: !keyboard.engine.trackpadSelectionState.enabled,
++                  behavior: twoThumbOn && !keyboard.engine.trackpadSelectionState.enabled, note: "trackpadSelectionState")
++        // 19-21 deletesSwiped/hideSuggestions/emojiShortcodes：英文探针在
++        // mod-exp-english 场景产出，package 合并入本 geo（此处先拨动落盘）。
++        for id in ["deletesSwiped", "hideSuggestions", "emojiShortcodes"] {
++            _ = expToggle(id, on: true, census: census)
++            _ = expToggle(id, on: false, census: census)
++            expRecord(id, on: false, off: false, behavior: false, note: "english-probe-merged")
++        }
++        // hideSuggestions 拼音侧：组字候选不受影响。
++        _ = expToggle("hideSuggestions", on: true, census: census)
++        keyboard.modPanels.dismiss()
++        resetTyping()
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        let composingUnaffected = (keyboard.engine.pinyin.candidates?.itemCount ?? 0) >= 1
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("hideSuggestions", on: false, census: census)
++        modFields["expHideSuggestionsComposingUnaffected"] = composingUnaffected
++        // 22 learnsPerLanguage：开关 + D4 日志目录（严格模式本地落盘口径）。
++        _ = expToggle("learnsPerLanguage", on: true, census: census)
++        let learnsOn = TypingJournalSettings().learnsPerLanguage
++        let journalDir = JournalLocalStore.defaultDirectory()?.path ?? ""
++        _ = expToggle("learnsPerLanguage", on: false, census: census)
++        expRecord("learnsPerLanguage", on: learnsOn, off: !TypingJournalSettings().learnsPerLanguage,
++                  behavior: learnsOn && !journalDir.isEmpty,
++                  note: "journalDir=\(journalDir) scoped-probe=english-merged")
++        modFields["expJournalDir"] = journalDir
++        modFields["expJournalLocalLibrary"] = journalDir.contains("Library/TypingJournal")
++        // 晋升行 swipeTyping/numberRow。
++        _ = expToggle("swipeTyping", on: true, census: census)
++        let swipeTypingOn = FullKeyboardSettings().swipeTyping
++        _ = expToggle("swipeTyping", on: false, census: census)
++        expRecord("swipeTyping", on: swipeTypingOn, off: !FullKeyboardSettings().swipeTyping,
++                  behavior: swipeTypingOn, note: "promoted-row")
++        keyboard.modPanels.dismiss()
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        let numberRowOff = !keyboard.engine.layout.keys.contains { key in
++            if case .character(let text) = key.kind { return text == "1" && key.row == 0 }
++            return false
++        }
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("numberRow", on: true, census: census)
++        keyboard.modPanels.dismiss()
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        let numberRowOn = keyboard.engine.layout.keys.contains { key in
++            if case .character(let text) = key.kind { return text == "1" && key.row == 0 }
++            return false
++        }
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("numberRow", on: false, census: census)
++        expRecord("numberRow", on: numberRowOn, off: numberRowOff,
++                  behavior: numberRowOn && numberRowOff, note: "promoted-row")
++        // 动作 pinyinClear：学习若干词 → 点清除 → 学习词库消失、候选回
++        // 初始、引擎可继续组字。VC 的 releaseSession+删 userdb 注册在
++        // HEXKeyboard 进程，Stage 以等价 handler 验面板动作契约（见风险点）。
++        expPinyinClearProbe(census: census)
++        // bilingual（M4 共享面）：存储开关 + 词典探针（双行行为归 104h 门）。
++        BilingualStore.shared.setEnabled(true)
++        let bilingualOn = BilingualStore.shared.enabled
++        let lookup = BilingualDictionary.lookup("你好", targetLanguage: "en") ?? ""
++        BilingualStore.shared.setEnabled(false)
++        expRecord("bilingual", on: bilingualOn, off: !BilingualStore.shared.enabled,
++                  behavior: bilingualOn && lookup == "hello",
++                  note: "lookup=\(lookup) dualrow=104h-gates")
++        BilingualStore.shared.setEnabled(true)
++        // D1 语言镜像：键盘内改语言列表/听写语言 → 落盘读回（重启保持
++        // 由 verify 相位断言）；supported 退化记黄（严格模式报告标注）。
++        var langSettings = LanguageSettings()
++        langSettings.keyboardLanguages = [.simplifiedPinyin, .english, .korean]
++        langSettings.dictationLanguage = "zh-Hans"
++        let langReadback = LanguageSettings().keyboardLanguages.map(\.rawValue)
++        modFields["expLangReadback"] = langReadback
++        modFields["expDictationReadback"] = LanguageSettings().dictationLanguage ?? ""
++        modFields["expSupportedDegraded"] = ExperimentStore.isStrictMode
++        modFields["experiments"] = expResults
++    }
++
++    /// ME 22 开关 ID 清单（write 相位全开落盘用；与 ExperimentSettingsView
++    /// buildRows 的 switch id 逐一对应）。
++    static let expSwitchIds = ["multilingual", "twoLanguage", "voiceIsolation", "hinglish",
++                               "greeklish", "korean", "pinyin", "swipeMore", "germanSpatial",
++                               "commaPeriod", "dvorakPunctuation", "quickAccents", "emojiLetters",
++                               "joinsUnfolded", "twoThumb", "deletesSwiped", "hideSuggestions",
++                               "emojiShortcodes", "adaptiveTouch", "learnsPerLanguage",
++                               "swipeTyping", "numberRow"]
++
++    /// verify 相位：新进程读全部开关（write 相位全开）+ D1 语言镜像保持。
++    private func expVerifyRestart() {
++        let settings = FullKeyboardSettings()
++        let getters: [(String, Bool)] = [
++            ("multilingual", MultilingualParakeetSettings().isEnabled),
++            ("twoLanguage", TwoLanguageDictationSettings().isEnabled),
++            ("voiceIsolation", VoiceIsolationSettings().isEnabled),
++            ("hinglish", HinglishSettings().isEnabled),
++            ("greeklish", GreeklishSettings().isEnabled),
++            ("korean", settings.koreanKeyboard),
++            ("pinyin", settings.pinyinKeyboard),
++            ("swipeMore", settings.swipeMoreLanguages),
++            ("germanSpatial", settings.germanSpatialAutocorrect),
++            ("commaPeriod", settings.commaPeriodKeys),
++            ("dvorakPunctuation", settings.dvorakPunctuation),
++            ("quickAccents", settings.quickAccents),
++            ("emojiLetters", settings.emojiLettersUnderEmojiKey),
++            ("joinsUnfolded", settings.joinsKeyboardWhenUnfolded),
++            ("twoThumb", settings.twoThumbSelection),
++            ("deletesSwiped", settings.deletesSwipedWordsLetterByLetter),
++            ("hideSuggestions", settings.hideWordSuggestions),
++            ("emojiShortcodes", settings.emojiShortcodes),
++            ("adaptiveTouch", AdaptiveTouchSettings().isEnabled),
++            ("learnsPerLanguage", TypingJournalSettings().learnsPerLanguage),
++            ("swipeTyping", settings.swipeTyping),
++            ("numberRow", settings.numberRow),
++            ("keyboardThemes", settings.keyboardThemesEnabled),
++        ]
++        for (id, value) in getters {
++            expResults[id] = ["on": value, "off": false, "behavior": false, "restart": value, "note": "verify-phase"]
++        }
++        modFields["expLangRestart"] = LanguageSettings().keyboardLanguages.map(\.rawValue)
++        modFields["expDictationRestart"] = LanguageSettings().dictationLanguage ?? ""
++        modFields["experiments"] = expResults
++    }
++
++    /// pinyinClear 动作探针：fixture 学习词库 + Library/Rime 哑 userdb
++    /// 文件 → 点「清除拼音学习」→ 两处消失、候选回初始、继续组字可用。
++    private func expPinyinClearProbe(census: CensusEngine) {
++        let rimeDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("Rime")
++        if let rimeDir {
++            try? FileManager.default.createDirectory(at: rimeDir, withIntermediateDirectories: true)
++            try? Data("dummy".utf8).write(to: rimeDir.appendingPathComponent("hexpy.userdb"))
++            try? Data("dummy".utf8).write(to: rimeDir.appendingPathComponent("hexpy.userdb.kct"))
++        }
++        keyboard.modOnPinyinClearRequested = {
++            PinyinSnapshotEngine.clearLearnedStore()
++            if let rimeDir,
++               let files = try? FileManager.default.contentsOfDirectory(atPath: rimeDir.path) {
++                for file in files where file.contains(".userdb") {
++                    try? FileManager.default.removeItem(at: rimeDir.appendingPathComponent(file))
++                }
++            }
++        }
++        keyboard.modPanels.dismiss()
++        PinyinSnapshotEngine.clearLearnedStore()
++        keyboard.engine.pinyin.engine = PinyinSnapshotEngine(extraCandidates: false)
++        resetTyping()
++        type("ni")
++        keyboard.layoutIfNeeded()
++        _ = tapCandidate(text: "尼", census: census)
++        keyboard.layoutIfNeeded()
++        let learnedBefore = PinyinSnapshotEngine.learnedWord(for: "ni") ?? ""
++        keyboard.engine.pinyin.engine = PinyinSnapshotEngine(extraCandidates: false)
++        resetTyping()
++        type("ni")
++        keyboard.layoutIfNeeded()
++        let firstBefore = keyboard.stripView.modCandidateScroll.modVisibleCandidates.first?.text ?? ""
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        if let panel = keyboard.modPresentedPanel as? ExperimentSettingsView {
++            _ = census.scrollAxToVisible(identifier: "mod-exp-pinyinClear", in: panel)
++            _ = census.tapAx(identifier: "mod-exp-action-pinyinClear", in: panel)
++        }
++        keyboard.modPanels.dismiss()
++        keyboard.engine.pinyin.engine = PinyinSnapshotEngine(extraCandidates: false)
++        resetTyping()
++        type("ni")
++        keyboard.layoutIfNeeded()
++        let firstAfter = keyboard.stripView.modCandidateScroll.modVisibleCandidates.first?.text ?? ""
++        let userdbGone: Bool = {
++            guard let rimeDir,
++                  let files = try? FileManager.default.contentsOfDirectory(atPath: rimeDir.path)
++            else { return false }
++            return !files.contains { $0.contains(".userdb") }
++        }()
++        let stillComposing = (keyboard.engine.pinyin.candidates?.itemCount ?? 0) >= 1
++        expRecord("pinyinClear", on: learnedBefore == "尼" && firstBefore == "尼",
++                  off: PinyinSnapshotEngine.learnedWord(for: "ni") == nil,
++                  behavior: userdbGone && firstAfter == "你" && stillComposing,
++                  note: "learned=\(learnedBefore) firstBefore=\(firstBefore) firstAfter=\(firstAfter) userdbGone=\(userdbGone) vc-handler=stage-equivalent")
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++    }
++
++    /// ME 英文探针（deletesSwiped/hideSuggestions/emojiShortcodes/
++    /// learnsPerLanguage）：英文布局 + 纠错引擎场景，geo experiments
++    /// 子集由 package 合并入 kb-experiments。
++    private func runExpEnglish() {
++        let census = makeCensus(surface: "m8910-exp-english", baseline: false)
++        modFields["expStrictMode"] = ExperimentStore.isStrictMode
++        // hideSuggestions：开 → 条带不显示词语建议；关 → 恢复。
++        var settings = FullKeyboardSettings()
++        settings.hideWordSuggestions = false
++        keyboard.syncSettings()
++        resetTyping()
++        type("hell")
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let suggestionsOff = keyboard.modSuggestionTexts.filter { !$0.isEmpty }.count
++        settings.hideWordSuggestions = true
++        keyboard.syncSettings()
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let suggestionsOn = keyboard.modSuggestionTexts.filter { !$0.isEmpty }.count
++        settings.hideWordSuggestions = false
++        keyboard.syncSettings()
++        expRecord("hideSuggestions", on: suggestionsOn == 0, off: suggestionsOff >= 1,
++                  behavior: suggestionsOn == 0 && suggestionsOff >= 1,
++                  note: "suggestions on=\(suggestionsOn) off=\(suggestionsOff)")
++        // emojiShortcodes：输入 :pizza: → 条带 🍕 候选或直接上屏替换。
++        settings.emojiShortcodes = true
++        keyboard.syncSettings()
++        resetTyping()
++        typeShortcode(":pizza:")
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let shortcodeField = target.text
++        let shortcodeStrip = keyboard.modSuggestionTexts.joined(separator: "|")
++        let shortcodeHit = shortcodeField.contains("🍕") || shortcodeStrip.contains("🍕")
++        settings.emojiShortcodes = false
++        keyboard.syncSettings()
++        resetTyping()
++        typeShortcode(":pizza:")
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let shortcodeOffHit = target.text.contains("🍕") || keyboard.modSuggestionTexts.joined().contains("🍕")
++        expRecord("emojiShortcodes", on: shortcodeHit, off: !shortcodeOffHit,
++                  behavior: shortcodeHit && !shortcodeOffHit,
++                  note: "field=\(shortcodeField) strip=\(shortcodeStrip)")
++        // deletesSwiped：滑行词退格逐字删（开）vs 整词删（关）。
++        settings.swipeTyping = true
++        settings.deletesSwipedWordsLetterByLetter = false
++        keyboard.syncSettings()
++        resetTyping()
++        swipeWord("hello")
++        keyboard.layoutIfNeeded()
++        let swipedField = target.text
++        tap(.delete)
++        keyboard.layoutIfNeeded()
++        let afterDeleteWhole = target.text
++        settings.deletesSwipedWordsLetterByLetter = true
++        keyboard.syncSettings()
++        resetTyping()
++        swipeWord("hello")
++        keyboard.layoutIfNeeded()
++        let swipedFieldLetter = target.text
++        tap(.delete)
++        keyboard.layoutIfNeeded()
++        let afterDeleteLetter = target.text
++        settings.deletesSwipedWordsLetterByLetter = false
++        keyboard.syncSettings()
++        let wholeRemoved = swipedField.count - afterDeleteWhole.count >= 4
++        let letterRemoved = swipedFieldLetter.count - afterDeleteLetter.count == 1
++        expRecord("deletesSwiped", on: letterRemoved, off: wholeRemoved,
++                  behavior: letterRemoved && wholeRemoved,
++                  note: "swiped=\(swipedField) whole->\(afterDeleteWhole) letter->\(afterDeleteLetter)")
++        // learnsPerLanguage：分语言学习词落 scoped 键。
++        TypingJournalSettings().learnsPerLanguage = true
++        keyboard.syncSettings()
++        let scopedStore = LearnedWordsStore(defaults: UserDefaults(suiteName: KeyboardBridge.appGroup), language: "en")
++        scopedStore.learn("hexmodword")
++        let scopedContains = LearnedWordsStore(defaults: UserDefaults(suiteName: KeyboardBridge.appGroup), language: "en").contains("hexmodword")
++        let scopedKeyPresent = ExperimentStore.data(key: LearnedWordsStore.key(for: "en"),
++                                                    defaults: UserDefaults(suiteName: KeyboardBridge.appGroup)) != nil
++            || UserDefaults(suiteName: KeyboardBridge.appGroup)?.object(forKey: LearnedWordsStore.key(for: "en")) != nil
++        TypingJournalSettings().learnsPerLanguage = false
++        keyboard.syncSettings()
++        expRecord("learnsPerLanguage", on: scopedContains, off: !TypingJournalSettings().learnsPerLanguage,
++                  behavior: scopedContains && scopedKeyPresent,
++                  note: "scopedContains=\(scopedContains) scopedKey=\(scopedKeyPresent)")
++        modFields["experiments"] = expResults
++        _ = census
++    }
++
++    /// 短代码输入：冒号在数字层，逐字走真实键位（层切换 + 字符键）。
++    private func typeShortcode(_ text: String) {
++        for character in text {
++            let label = String(character)
++            if keyboard.engine.layout.key(.character(label)) == nil {
++                tap(.layerSwitch(.numbers))
++                keyboard.layoutIfNeeded()
++            }
++            if keyboard.engine.layout.key(.character(label)) != nil {
++                tap(.character(label))
++            }
++            if keyboard.engine.layout.layer != .letters, label != ":" {
++                tap(.layerSwitch(.letters))
++                keyboard.layoutIfNeeded()
++            }
++            keyboard.layoutIfNeeded()
++        }
++    }
++
++    /// 滑行输入一个词：沿字母键中心连续触摸（与基线 pinyin.swipe 同法）。
++    private func swipeWord(_ word: String) {
++        var points: [CGPoint] = []
++        for letter in word {
++            if let key = keyboard.engine.layout.key(.character(String(letter))) {
++                points.append(CGPoint(x: key.frame.midX, y: key.frame.midY))
++            }
++        }
++        guard let first = points.first else { return }
++        keyboard.engine.touchBegan(id: 61, at: first)
++        for point in points.dropFirst() { keyboard.engine.touchMoved(id: 61, to: point) }
++        if let last = points.last { keyboard.engine.touchEnded(id: 61, at: last) }
++        keyboard.layoutIfNeeded()
++    }
++
++    /// ME 回归：experimentMirror 关（严格模式）→ 面板不可达、全部实验
++    /// 判定回纯上游默认（S 相位全红为预期，证明门面逐字回退）。
++    private func runExpOff() {
++        modFields["expStrictMode"] = ExperimentStore.isStrictMode
++        modFields["expMirrorActive"] = ExperimentStore.isMirrorActive
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        modFields["expPanelVisible"] = keyboard.modVisiblePanelName == "mod-experiments"
++        let settings = FullKeyboardSettings()
++        modFields["expOffDefaults"] = [
++            "multilingual": MultilingualParakeetSettings().isEnabled,
++            "twoLanguage": TwoLanguageDictationSettings().isEnabled,
++            "voiceIsolation": VoiceIsolationSettings().isEnabled,
++            "aiCleanup": AppleIntelligenceCleanupSettings().isEnabled,
++            "hinglish": HinglishSettings().isEnabled,
++            "greeklish": GreeklishSettings().isEnabled,
++            "korean": settings.koreanKeyboard,
++            "pinyin": settings.pinyinKeyboard,
++            "swipeMore": settings.swipeMoreLanguages,
++            "germanSpatial": settings.germanSpatialAutocorrect,
++            "commaPeriod": settings.commaPeriodKeys,
++            "dvorakPunctuation": settings.dvorakPunctuation,
++            "quickAccents": settings.quickAccents,
++            "emojiLetters": settings.emojiLettersUnderEmojiKey,
++            "keyboardThemes": settings.keyboardThemesEnabled,
++            "joinsUnfolded": settings.joinsKeyboardWhenUnfolded,
++            "adaptiveTouch": AdaptiveTouchSettings().isEnabled,
++            "twoThumb": settings.twoThumbSelection,
++            "deletesSwiped": settings.deletesSwipedWordsLetterByLetter,
++            "hideSuggestions": settings.hideWordSuggestions,
++            "emojiShortcodes": settings.emojiShortcodes,
++            "learnsPerLanguage": TypingJournalSettings().learnsPerLanguage,
++        ]
++        type("nihao")
++    }
++
++    /// M1/ME 联动：展开合并开关双态（kb-join-on/off 既有门）：展开姿态
++    /// 下 joinsUnfolded 开 → 单键盘（split=false），关 → 双栏（split=true）。
++    private func runJoin() {
++        let on = FullKeyboardSnapshotStage.argument(after: "--mod-join") == "on"
++        var settings = FullKeyboardSettings()
++        settings.joinsKeyboardWhenUnfolded = on
++        simulatePosture(folded: false)
++        keyboard.syncSettings()
++        keyboard.layoutIfNeeded()
++        modFields["joinOn"] = on
++        type("nihao")
++    }
++
++    // MARK: M10 回车发送
++
++    /// 回车存储三态显式设定（--mod-return-send-store on|off，缺省 defaultOn）。
++    private func applyReturnSendStoreArg(defaultOn: Bool) {
++        let arg = FullKeyboardSnapshotStage.argument(after: "--mod-return-send-store")
++        ReturnSendStore.shared.setEnabled(arg == nil ? defaultOn : arg == "on")
++        keyboard.refreshReturnKey()
++        keyboard.layoutIfNeeded()
++    }
++
++    /// M10 十态矩阵单态：宿主 returnKeyType 由 --mod-return-key 驱动
++    /// （Fixture），存储开关由参数显式设定；geo 输出文案/符号/动作色/
++    /// 听写条回车文案（同一 ReturnKeyStyle 产品构造，VC 同源）。
++    private func runReturnMatrix() {
++        applyReturnSendStoreArg(defaultOn: true)
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        // 组字回车上屏原文（R-09）：样式与行为独立断言。
++        tap(.returnKey)
++        keyboard.layoutIfNeeded()
++        modFields["returnCommitField"] = target.text
++        modFields["returnCommitComposing"] = keyboard.engine.isComposingPinyin
++    }
++
++    /// M10 T9 同步探针：折叠 T9 形态下回车键文案与全键盘判定对照
++    /// （T9 键面接线归 M2 集成轮，未接线时 geo 如实记录两值，门记
++    /// XFAIL-tracked 不假绿）。
++    private func runReturnT9() {
++        let census = makeCensus(surface: "m8910-return-t9", baseline: false)
++        _ = census
++        applyReturnSendStoreArg(defaultOn: true)
++        simulatePosture(folded: true)
++        keyboard.layoutIfNeeded()
++        modFields["t9Active"] = keyboard.modT9Active
++        modFields["t9ReturnExpectedText"] = keyboard.modReturnTextLabel ?? ""
++        modFields["t9ReturnExpectedAction"] = keyboard.modReturnIsAction
++        let t9Return = CensusEngine.axView(identifier: "mod-t9-key-回车", in: keyboard) as? UIButton
++        modFields["t9ReturnButtonText"] = t9Return?.accessibilityLabel ?? ""
++        modFields["t9ReturnButtonPresent"] = t9Return != nil
++        type("nihao")
++    }
++
++    // MARK: M11 计算器
++
++    /// 计算器键坐标点按（AX mod-calc-key-<k>，hitTest 落点证明后投递）。
++    @discardableResult
++    private func tapCalcKey(_ key: String, panel: CalculatorPanelView, census: CensusEngine) -> Bool {
++        panel.layoutIfNeeded()
++        return census.tapAx(identifier: "mod-calc-key-\(key)", in: panel).hit
++    }
++
++    /// M11 面板全流程：逐键 hitTest、行高探针 modRowHeight、10-2=8 与
++    /// (1.5+2)×3=10.5 完整算式上屏、上屏结果只上屏结果、无效算式
++    /// 失败反馈可见。六组合由截图双态 × 高度系数参数驱动。
++    private func runCalcPanel() {
++        let census = makeCensus(surface: "m8910-calc-panel", baseline: false)
++        _ = applyHeightScaleArg()
++        resetTyping()
++        keyboard.layoutIfNeeded()
++        let toolHit = tapTool(id: "calculator", census: census)
++        if keyboard.modVisiblePanelName != "mod-calculator" {
++            keyboard.modPresentCalculatorPanel()
++            keyboard.layoutIfNeeded()
++        }
++        guard let panel = keyboard.modPresentedPanel as? CalculatorPanelView else {
++            modFields["calcPanelVisible"] = false
++            modFields["calcToolTapHit"] = toolHit
++            return
++        }
++        panel.layoutIfNeeded()
++        // 行高/行数/包含探针：键 frame 按 y 分组得键行数 + 第 6 行
++        // 上屏动作行 = 6 行（产品布局 5 键行 + 1 动作行），行高读产品探针。
++        let keyFrames = panel.modKeyFrames
++        let rowYs = Array(Set(keyFrames.map { Int($0.minY.rounded()) })).sorted()
++        let allInBounds = keyFrames.allSatisfy { panel.bounds.insetBy(dx: -0.5, dy: -0.5).contains($0) }
++        var keyHeights: [String: Double] = [:]
++        var tapHits: [String: Bool] = [:]
++        var tapExpressions: [String: String] = [:]
++        for key in ["1", "0", "-", "2"] {
++            tapHits[key] = tapCalcKey(key, panel: panel, census: census)
++            tapExpressions[key] = panel.modExpressionText
++        }
++        for (index, frame) in keyFrames.enumerated() {
++            keyHeights["k\(index)"] = Double(frame.height)
++        }
++        tapHits["="] = tapCalcKey("=", panel: panel, census: census)
++        let resultText = panel.modResultText
++        tapExpressions["="] = resultText.replacingOccurrences(of: "= ", with: "")
++        let expressionText = panel.modExpressionText
++        // 上屏算式：宿主文本新增完整算式。
++        _ = census.tapAx(identifier: "mod-calc-insert-equation", in: panel)
++        keyboard.layoutIfNeeded()
++        let fieldAfterEquation = target.text
++        // 上屏结果：清字段后只新增结果。
++        clearField()
++        _ = census.tapAx(identifier: "mod-calc-insert-result", in: panel)
++        keyboard.layoutIfNeeded()
++        let fieldAfterResult = target.text
++        // 第二算式 (1.5+2)×3=10.5。
++        clearField()
++        _ = tapCalcKey("C", panel: panel, census: census)
++        for key in ["(", "1", ".", "5", "+", "2", ")", "×", "3"] {
++            _ = tapCalcKey(key, panel: panel, census: census)
++        }
++        _ = tapCalcKey("=", panel: panel, census: census)
++        let secondResult = panel.modResultText
++        let secondExpression = panel.modExpressionText
++        _ = census.tapAx(identifier: "mod-calc-insert-equation", in: panel)
++        keyboard.layoutIfNeeded()
++        let secondField = target.text
++        // 无效算式：3+ 点 = → 失败反馈可见且无假结果。
++        clearField()
++        _ = tapCalcKey("C", panel: panel, census: census)
++        _ = tapCalcKey("3", panel: panel, census: census)
++        _ = tapCalcKey("+", panel: panel, census: census)
++        _ = tapCalcKey("=", panel: panel, census: census)
++        panel.layoutIfNeeded()
++        let errorText = panel.modErrorText
++        let errorVisible = census.axFrame(identifier: "mod-calc-error", in: panel).visible && !errorText.isEmpty
++        let displayFrame = census.axFrame(identifier: "mod-calc-expression", in: panel).frame
++        let resultFrame = census.axFrame(identifier: "mod-calc-result", in: panel).frame
++        let displayHeight = (resultFrame.count == 4 && displayFrame.count == 4)
++            ? (resultFrame[1] + resultFrame[3]) - displayFrame[1] : 0
++        modFields["calcPanelVisible"] = true
++        modFields["calcToolTapHit"] = toolHit
++        modFields["calcAllKeysInBounds"] = allInBounds
++        modFields["calcRowCount"] = rowYs.count + 1
++        modFields["calcRowHeight"] = Double(panel.modRowHeight)
++        modFields["calcKeyHeights"] = keyHeights
++        modFields["calcTapHits"] = tapHits
++        modFields["calcTapExpressions"] = tapExpressions
++        modFields["calcExpression"] = expressionText + resultText.replacingOccurrences(of: "= ", with: "=")
++        modFields["calcResultText"] = resultText
++        modFields["calcFieldAfterInsert"] = fieldAfterEquation
++        modFields["calcFieldAfterResultInsert"] = fieldAfterResult
++        modFields["calcSecondExpression"] = secondExpression
++        modFields["calcSecondResult"] = secondResult
++        modFields["calcSecondField"] = secondField
++        modFields["calcErrorText"] = errorText
++        modFields["calcErrorVisible"] = errorVisible
++        // 内容宽读产品布局公式 min(面板宽−32, 560)（面板内部 contentWidth）。
++        modFields["calcContentWidth"] = Double(min(panel.bounds.width - 32, 560))
++        modFields["calcDisplayHeight"] = displayHeight
++        modFields["calcPanelHeight"] = Double(panel.bounds.height)
++        // 拼音组字中不出计算候选（面板场景为拼音布局，关面板后断言）。
++        keyboard.modPanels.dismiss()
++        resetTyping()
++        type("nihao")
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let stripTexts = keyboard.modSuggestionTexts + keyboard.stripView.modCandidateScroll.modCandidateTexts
++        modFields["calcPinyinCandidateAbsent"] = !stripTexts.contains { $0.contains("=") && $0.contains("-") }
++    }
++
++    /// M11 输入内候选：calcCandidate 开 → 输入 10-2 条带出 10-2=8
++    /// 候选 → 点按上屏 8；日期 2026-12-19 不出候选。
++    private func runCalcCandidate() {
++        let census = makeCensus(surface: "m8910-calc-candidate", baseline: false)
++        resetTyping()
++        typeCalcExpression("10-2")
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let candidate = keyboard.modSuggestionTexts.first { $0 == "10-2=8" } ?? ""
++        modFields["calcCandidate"] = candidate
++        modFields["calcCandidateStripTexts"] = keyboard.modSuggestionTexts
++        if !candidate.isEmpty {
++            _ = tapSuggestion(text: candidate, census: census)
++            keyboard.layoutIfNeeded()
++        }
++        modFields["calcCandidateField"] = target.text
++        // 日期排除：2026-12-19 不出候选。
++        resetTyping()
++        typeCalcExpression("2026-12-19")
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let dateCandidate = keyboard.modSuggestionTexts.first { $0.contains("=") } ?? ""
++        modFields["calcDateCandidate"] = dateCandidate
++        modFields["calcDateField"] = target.text
++    }
++
++    /// 计算候选点按：条带建议槽（modSlotButtons，AX 标签 = 建议文本）
++    /// 坐标点按 → onSelectSuggestion → 引擎 acceptSuggestion 真实路径
++    /// （M11 守卫在 acceptSuggestion 头部重算尾部算式后上屏结果）。
++    @discardableResult
++    private func tapSuggestion(text: String, census: CensusEngine) -> Bool {
++        keyboard.layoutIfNeeded()
++        guard let slot = keyboard.stripView.modSlotButtons.first(where: {
++            !$0.isHidden && $0.accessibilityLabel == text
++        }) else { return false }
++        return census.tapControl(slot).hit
++    }
++
++    /// 算式输入：数字层逐字键入（英文布局）。
++    private func typeCalcExpression(_ text: String) {
++        for character in text {
++            let label = String(character)
++            if keyboard.engine.layout.key(.character(label)) == nil {
++                tap(.layerSwitch(.numbers))
++                keyboard.layoutIfNeeded()
++            }
++            if keyboard.engine.layout.key(.character(label)) != nil {
++                tap(.character(label))
++            }
++            keyboard.layoutIfNeeded()
++        }
++        if keyboard.engine.layout.layer != .letters {
++            tap(.layerSwitch(.letters))
++            keyboard.layoutIfNeeded()
++        }
++    }
++
++    /// M11 回归：calculator 关 → 工具缺席、面板不可达；calcCandidate
++    /// 关（默认）→ 面板可用但条带无计算候选（geo 分两路记录）。
++    private func runCalcOff() {
++        let census = makeCensus(surface: "m8910-calc-off", baseline: false)
++        resetTyping()
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let toolPresent = CensusEngine.axView(identifier: "mod-tool-calculator", in: keyboard) != nil
++        keyboard.modPresentCalculatorPanel()
++        keyboard.layoutIfNeeded()
++        modFields["calcToolPresent"] = toolPresent
++        modFields["calcPanelVisible"] = keyboard.modVisiblePanelName == "mod-calculator"
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        modFields["calcOffFieldText"] = target.text
++        _ = census
++    }
++
+     /// GAP-01 基线面：19 门语言逐语言键集 + 每行首/中/末键点按（上游入口
+     /// engine.language 直设重建布局，干净上游树可跑）。
+     private func runCensusLanguages() {
+@@ -3091,11 +4606,18 @@ final class PinyinSnapshotCanvas: UIView {
+             "dictationStreamedBeforeStop": dictationStreamedBeforeStop,
+             "dictationFinalText": dictationFinalText,
+             // 回车 10 态字段——上游 ReturnKeyStyle 符号/动作态/无障碍文案，
+-            // 组词态与字段文本（组词回车上屏原文断言）。
++            // 组词态与字段文本（组词回车上屏原文断言）。returnKeyText 保持
++            // 符号口径（基线门），M10 文案走 returnKeyDisplayText（109h）。
+             "returnKeyText": keyboard.plane.returnStyle.symbol,
+             "returnKeySymbol": keyboard.plane.returnStyle.symbol,
++            "returnKeyTextLabel": keyboard.plane.returnStyle.textLabel ?? "",
++            "returnKeyDisplayText": keyboard.plane.returnStyle.textLabel ?? keyboard.plane.returnStyle.symbol,
+             "returnKeyLabel": keyboard.plane.returnStyle.accessibilityLabel,
+             "returnKeyIsAction": keyboard.plane.returnStyle.isAction,
++            "returnSendEnabled": ReturnSendStore.shared.enabled,
++            "returnSendModule": ModSwitch.returnSend,
++            "dictationReturnTextLabel": ReturnKeyStyle(keyboard.engine.target.returnKeyType,
++                sendLabelsEnabled: ModSwitch.returnSend ? ReturnSendStore.shared.enabled : nil).textLabel ?? "",
+             "composing": keyboard.engine.isComposingPinyin,
+             "fieldText": target.text,
+             "cursorLocation": target.cursorLocation,
+@@ -3231,6 +4753,25 @@ final class PinyinSnapshotCanvas: UIView {
+         }
+         // 场景历史读数（modFields）覆盖常驻实时值（如上屏前输入区文本）。
+         for (k, v) in modFields { metadata[k] = v }
++        // hex-mod route2 109h: M8-M11 通用 geo——高度系数读产品存储与
++        // 引擎生效值，模块开关读 ModSwitch 产品解析，主题镜像读产品
++        // 存储，严格模式读 ExperimentStore 产品探针。
++        metadata["heightScale"] = KeyboardAdjustStore.shared.heightScale
++        metadata["effectiveHeightScale"] = Double(keyboard.engine.modHeightScale)
++        metadata["preferredHeight"] = Double(keyboard.preferredHeight)
++        metadata["crossDeviceSwitch"] = ModSwitch.crossDevice
++        metadata["keyboardAdjustSwitch"] = ModSwitch.keyboardAdjust
++        metadata["emojiChineseSwitch"] = ModSwitch.emojiChinese
++        metadata["themeMirrorSwitch"] = ModSwitch.themeMirror
++        metadata["extendedThemesSwitch"] = ModSwitch.extendedThemes
++        metadata["experimentMirrorSwitch"] = ModSwitch.experimentMirror
++        metadata["calculatorSwitch"] = ModSwitch.calculator
++        metadata["calcCandidateSwitch"] = ModSwitch.calcCandidate
++        metadata["themeMirrorStored"] = ThemeMirrorStore.shared.theme.rawValue
++        metadata["themeMirrorEnabled"] = ThemeMirrorStore.shared.enabled
++        metadata["expStrictMode"] = ExperimentStore.isStrictMode
++        metadata["expMirrorActive"] = ExperimentStore.isMirrorActive
++        metadata["expAppGroupAvailable"] = ExperimentStore.appGroupAvailable
+         metadata["hideKeyboardRequests"] = keyboard.modHideKeyboardRequests
+         metadata["keyboardDismissed"] = keyboard.modHideKeyboardRequests > 0
+         metadata["visiblePanel"] = keyboard.modVisiblePanelName
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 4550243..bf878a7 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -578,6 +578,169 @@ PYEOF
+       shot_long "keycolor-$color-held-inner.png" 3 10 ${S}mod-theme-held --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color"
+     done
+ 
++    # ===== hex-mod route2 109h M8-M11 shots（独立标记块，追加于 2d-2h
++    # 主题矩阵之后；回环替身在 Stage 进程内，无宿主服务依赖）=====
++    # M8 跨设备：面板六组合（双态 × 高度系数 0.7/1.0/1.3）+ 配置发送
++    # （局域网/中继）+ 拉取 + 失败可见 + 自动同步 + 开关关回归。
++    for hs in 070 100 130; do
++      case "$hs" in 070) hscale=0.7;; 100) hscale=1.0;; 130) hscale=1.3;; esac
++      shot_long "kb-xdev-panel-inner-$hs.png" 3 14 ${S}mod-xdev-panel --pinyin-inner-layout --mod-height-scale "$hscale"
++      shot_long "kb-xdev-panel-fold-$hs.png" 1 14 ${S}mod-xdev-panel --mod-height-scale "$hscale"
++    done
++    shot_long kb-sendpc-inner.png 3 16 ${S}mod-xdev-config --pinyin-inner-layout --mod-xdev-mode lan
++    shot_long kb-sendpc-fold.png 1 16 ${S}mod-xdev-config --mod-xdev-mode lan
++    shot_long kb-xdev-config-relay-inner.png 3 16 ${S}mod-xdev-config --pinyin-inner-layout --mod-xdev-mode relay
++    shot_long kb-xdev-fetch-inner.png 3 14 ${S}mod-xdev-fetch --pinyin-inner-layout
++    shot_long kb-xdev-fail-inner.png 3 14 ${S}mod-xdev-fail --pinyin-inner-layout
++    shot_long kb-xdev-autosend-inner.png 3 16 ${S}mod-xdev-autosend --pinyin-inner-layout
++    shot_long kb-xdev-off-inner.png 3 12 ${S}mod-xdev-off --pinyin-inner-layout --mod-switch crossDevice=off
++    # M8 文件页（主 App 设置行点击 + 设置普查 transfer 面）。
++    shot settings-tap-transfer-inner.png 3 --mod-settings-tap transfer
++    shot settings-tap-transfer-fold.png 1 --mod-settings-tap transfer
++    shot_long settings-census-transfer-inner.png 3 40 --mod-settings-census transfer
++    shot_long settings-census-transfer-fold.png 1 40 --mod-settings-census transfer
++    # M9 键盘调节：三档高度（gate 4 读 kb-height-070/130）+ 滑杆三路
++    # 落盘双启动（write 落盘 → 新进程 verify 读保持，geo 合并）+ 光标
++    # 震动 + 表情中文钩子关/开 + 开关关回归。
++    shot_long kb-height-070.png 3 14 ${S}mod-adjust-height --pinyin-inner-layout --mod-height-scale 0.7
++    shot_long kb-height-100.png 3 14 ${S}mod-adjust-height --pinyin-inner-layout --mod-height-scale 1.0
++    shot_long kb-height-130.png 3 14 ${S}mod-adjust-height --pinyin-inner-layout --mod-height-scale 1.3
++    shot_long kb-adjust-slider.png 3 16 ${S}mod-adjust-slider --pinyin-inner-layout --mod-adjust-phase write
++    touch "$SHOTS/.mark"
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id kb-adjust-slider-verify ${S}mod-adjust-slider --pinyin-inner-layout --mod-adjust-phase verify || true
++    sleep 8
++    geo kb-adjust-slider-verify
++    python3 - "$SHOTS/geo-kb-adjust-slider.json" "$SHOTS/geo-kb-adjust-slider-verify.json" <<'PYEOF'
++import json, sys
++main_path, verify_path = sys.argv[1], sys.argv[2]
++try:
++    main = json.load(open(main_path))
++except Exception:
++    main = {}
++try:
++    verify = json.load(open(verify_path))
++except Exception:
++    verify = {}
++main["adjustStoredScaleAfterRestart"] = verify.get("adjustStoredScale")
++main["adjustEffectiveScaleAfterRestart"] = verify.get("adjustEffectiveScale")
++json.dump(main, open(main_path, "w"), ensure_ascii=False, sort_keys=True)
++print(f"adjust merge: storedAfterRestart={main.get('adjustStoredScaleAfterRestart')}")
++PYEOF
++    shot_long kb-adjust-cursor-inner.png 3 14 ${S}mod-adjust-cursor --pinyin-inner-layout
++    shot_long kb-adjust-emoji-on.png 3 12 ${S}mod-adjust-emoji --pinyin-inner-layout --mod-switch emojiChinese=on --mod-emoji-chinese on
++    shot_long kb-adjust-emoji-off.png 3 12 ${S}mod-adjust-emoji --pinyin-inner-layout --mod-emoji-chinese off
++    shot_long kb-adjust-off-inner.png 3 12 ${S}mod-adjust-off --pinyin-inner-layout --mod-switch keyboardAdjust=off
++    # M-T 扩展主题 2d-2h（cocoa/inkTeal，extendedThemes 开）+ 镜像优先
++    # 双启动（S 相位 suite 无值等价）+ suite 优先 + 开关关 + 扩展钮面。
++    for color in cocoa inkTeal; do
++      shot_long "keycolor-$color-inner.png" 3 10 ${S}mod-typing --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color" --mod-switch extendedThemes=on
++      shot_long "keycolor-$color-fold.png" 1 10 ${S}mod-typing --experiment-keyboard-themes --keyboard-theme "$color" --mod-switch extendedThemes=on
++      shot_long "keycolor-$color-inner-dark.png" 3 10 ${S}mod-typing-dark --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color" --mod-switch extendedThemes=on
++      shot_long "keycolor-$color-fold-dark.png" 1 10 ${S}mod-typing-dark --experiment-keyboard-themes --keyboard-theme "$color" --mod-switch extendedThemes=on
++      shot_long "keycolor-$color-return-inner.png" 3 10 ${S}mod-return-send --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color" --mod-return-key send --mod-switch extendedThemes=on
++      shot_long "keycolor-$color-held-inner.png" 3 10 ${S}mod-theme-held --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color" --mod-switch extendedThemes=on
++    done
++    shot_long kb-theme-mirror.png 3 14 ${S}mod-theme-mirror --pinyin-inner-layout --mod-theme-phase write --simulate-no-app-group
++    touch "$SHOTS/.mark"
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id kb-theme-mirror-verify ${S}mod-theme-mirror --pinyin-inner-layout --mod-theme-phase verify --simulate-no-app-group || true
++    sleep 8
++    geo kb-theme-mirror-verify
++    python3 - "$SHOTS/geo-kb-theme-mirror.json" "$SHOTS/geo-kb-theme-mirror-verify.json" <<'PYEOF'
++import json, sys
++main_path, verify_path = sys.argv[1], sys.argv[2]
++try:
++    main = json.load(open(main_path))
++except Exception:
++    main = {}
++try:
++    verify = json.load(open(verify_path))
++except Exception:
++    verify = {}
++main["themeEffectiveAfterRestart"] = verify.get("themeEffective")
++main["themeMirrorStoredAfterRestart"] = verify.get("themeMirrorStored")
++json.dump(main, open(main_path, "w"), ensure_ascii=False, sort_keys=True)
++print(f"theme merge: effectiveAfterRestart={main.get('themeEffectiveAfterRestart')}")
++PYEOF
++    shot_long kb-theme-suite.png 3 12 ${S}mod-theme-suite --pinyin-inner-layout
++    shot_long kb-theme-off.png 3 12 ${S}mod-theme-off --pinyin-inner-layout --mod-switch themeMirror=off --simulate-no-app-group
++    shot_long kb-theme-extended-on.png 3 12 ${S}mod-theme-extended --pinyin-inner-layout --mod-switch extendedThemes=on
++    shot_long kb-theme-extended-off.png 3 12 ${S}mod-theme-extended --pinyin-inner-layout
++    # ME 实验镜像：电池（拼音+英文探针合并）+ 严格模式 + 重启保持
++    # （write 全开 → 新进程 verify，restart 字段合并回电池 geo）+ 回归关。
++    shot_long kb-experiments.png 3 60 ${S}mod-exp-battery --pinyin-inner-layout
++    shot_long kb-experiments-english.png 3 30 ${S}mod-exp-english --pinyin-inner-layout
++    shot_long kb-experiments-strict.png 3 60 ${S}mod-exp-battery --pinyin-inner-layout --simulate-no-app-group
++    shot_long kb-experiments-english-strict.png 3 30 ${S}mod-exp-english --pinyin-inner-layout --simulate-no-app-group
++    touch "$SHOTS/.mark"
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id kb-experiments-write ${S}mod-exp-battery --pinyin-inner-layout --mod-exp-phase write --simulate-no-app-group || true
++    sleep 20
++    geo kb-experiments-write
++    touch "$SHOTS/.mark"
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id kb-experiments-verify ${S}mod-exp-battery --pinyin-inner-layout --mod-exp-phase verify --simulate-no-app-group || true
++    sleep 10
++    geo kb-experiments-verify
++    python3 - "$SHOTS" <<'PYEOF'
++import json, os, sys
++shots = sys.argv[1]
++def load(name):
++    try:
++        return json.load(open(os.path.join(shots, f"geo-{name}.json")))
++    except Exception:
++        return {}
++def merge_english(main_name, english_name):
++    main, english = load(main_name), load(english_name)
++    exps = main.get("experiments") or {}
++    for key, value in (english.get("experiments") or {}).items():
++        exps[key] = value
++    main["experiments"] = exps
++    json.dump(main, open(os.path.join(shots, f"geo-{main_name}.json"), "w"), ensure_ascii=False, sort_keys=True)
++    print(f"exp merge {main_name}: items={len(exps)}")
++merge_english("kb-experiments", "kb-experiments-english")
++merge_english("kb-experiments-strict", "kb-experiments-english-strict")
++main, verify = load("kb-experiments"), load("kb-experiments-verify")
++exps = main.get("experiments") or {}
++for key, value in (verify.get("experiments") or {}).items():
++    entry = exps.get(key) or {}
++    entry["restart"] = value.get("restart")
++    exps[key] = entry
++main["experiments"] = exps
++main["expLangRestart"] = verify.get("expLangRestart")
++main["expDictationRestart"] = verify.get("expDictationRestart")
++json.dump(main, open(os.path.join(shots, "geo-kb-experiments.json"), "w"), ensure_ascii=False, sort_keys=True)
++print(f"exp restart merge: lang={main.get('expLangRestart')}")
++PYEOF
++    shot_long kb-experiments-off.png 3 14 ${S}mod-exp-off --pinyin-inner-layout --mod-switch experimentMirror=off --simulate-no-app-group
++    shot_long kb-join-on.png 3 12 ${S}mod-join --pinyin-inner-layout --mod-join on
++    shot_long kb-join-off.png 3 12 ${S}mod-join --pinyin-inner-layout --mod-join off
++    # M10 回车矩阵：存储关 10 态 + 模块关 10 态 + send/default 内屏 +
++    # 组字回车存储关 + T9 同步探针（开态 8 态由既有 kb-return-* 覆盖）。
++    for rk in default send search go done join route emergency next continue; do
++      shot_long "kb-return-$rk-off.png" 3 12 ${S}mod-return-matrix --pinyin-inner-layout --mod-return-key "$rk" --mod-return-send-store off
++      shot_long "kb-return-$rk-modoff.png" 3 12 ${S}mod-return-matrix --pinyin-inner-layout --mod-return-key "$rk" --mod-return-send-store on --mod-switch returnSend=off
++    done
++    shot_long kb-return-send-inner.png 3 12 ${S}mod-return-matrix --pinyin-inner-layout --mod-return-key send --mod-return-send-store on
++    shot_long kb-return-default-inner.png 3 12 ${S}mod-return-matrix --pinyin-inner-layout --mod-return-send-store on
++    shot kb-return-off.png 3 ${S}mod-return-matrix --pinyin-inner-layout --mod-return-key send --mod-return-send-store off
++    shot_long kb-return-commit-off.png 3 12 ${S}mod-return-commit --pinyin-inner-layout --mod-return-key send --mod-return-send-store off
++    shot_long kb-return-t9.png 1 14 ${S}mod-return-t9 --mod-return-key send --mod-foldform folded=t9 --mod-foldform unfolded=full
++    # M11 计算器：六组合（双态 × 高度系数）+ 输入内候选双态 + 候选关
++    # 对照 + 模块关回归。
++    shot_long kb-calc-inner.png 3 16 ${S}mod-calc-panel --pinyin-inner-layout --mod-height-scale 1.0
++    shot_long kb-calc-fold.png 1 16 ${S}mod-calc-panel --mod-height-scale 1.0
++    shot_long kb-calc-inner-070.png 3 16 ${S}mod-calc-panel --pinyin-inner-layout --mod-height-scale 0.7
++    shot_long kb-calc-inner-130.png 3 16 ${S}mod-calc-panel --pinyin-inner-layout --mod-height-scale 1.3
++    shot_long kb-calc-fold-070.png 1 16 ${S}mod-calc-panel --mod-height-scale 0.7
++    shot_long kb-calc-fold-130.png 1 16 ${S}mod-calc-panel --mod-height-scale 1.3
++    shot_long kb-calc-candidate.png 3 14 ${S}mod-calc-candidate --pinyin-inner-layout --mod-switch calcCandidate=on
++    shot_long kb-calc-candidate-fold.png 1 14 ${S}mod-calc-candidate --mod-switch calcCandidate=on
++    shot_long kb-calc-candidate-off.png 3 14 ${S}mod-calc-candidate --pinyin-inner-layout
++    shot_long kb-calc-off.png 3 12 ${S}mod-calc-off --pinyin-inner-layout --mod-switch calculator=off
++    # ===== 109h shots 结束 =====
++
+     # CPU sampling (host-side process cputime)
+     cpu_sample() {
+       local label="$1" secs="$2"

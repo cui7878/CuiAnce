@@ -3,6 +3,7 @@
 100c-harness-fix2.patch
 100d-harness-fix3.patch
 100e-harness-fix4.patch
+100f-harness-fix5.patch
 101-m1-duo.patch
 102-m2-foldforms.patch
 103-m3-pinyin.patch
@@ -14,3 +15,10 @@
 107-m6-clipboard.patch
 108-m7-dismiss.patch
 104h-harness-m4567.patch
+109-m8-crossdevice.patch
+110-m9-adjust.patch
+111-mt-theme.patch
+112-me-experiments.patch
+113-m10-returnsend.patch
+114-m11-calculator.patch
+109h-harness-m8910.patch

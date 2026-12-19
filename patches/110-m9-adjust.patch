@@ -1,0 +1,124 @@
+diff --git a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift b/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
+index bf85c98..483f566 100644
+--- a/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
++++ b/ios/HEXShared/FullKeyboard/Emoji/EmojiLibrary.swift
+@@ -13,6 +13,8 @@ nonisolated enum EmojiCategory: Int, CaseIterable, Sendable {
+     case flags
+ 
+     var title: String {
++        // hex-mod route2 M9: 表情中文开关开时显示中文分类名（关时逐字原版）
++        if EmojiChineseLexicon.isEnabled(), let zh = EmojiChineseLexicon.categoryTitle(for: "\(self)") { return zh }
+         switch self {
+         case .smileysPeople: "Smileys and people"
+         case .animalsNature: "Animals and nature"
+@@ -404,6 +406,9 @@ nonisolated final class EmojiLibrary: @unchecked Sendable {
+     /// keywords. Whole name words first, then name prefixes, then keywords, each in catalog
+     /// order, with `boost` (your use, 0...1) between equals.
+     func search(_ query: String, limit: Int = 80, boost: (Int) -> Float = { _ in 0 }) -> [Int] {
++        // hex-mod route2 M9: 中文查询先译英文词再走原版搜索（关时原文）
++        let query = EmojiChineseLexicon.isEnabled()
++            ? (EmojiChineseLexicon.translatedQuery(query) ?? query) : query
+         let terms = EmojiText.words(in: query)
+         guard !terms.isEmpty else { return [] }
+         var termBytes = terms.map { Array($0.utf8) }
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+index d9830b4..4ed3f4b 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+@@ -169,6 +169,11 @@ final class FullKeyboardEngine {
+     var pad: KeyboardPadPlacement? { didSet { if pad != oldValue { rebuildLayout() } } }
+     /// The height the keys really have; the rows fit it where iOS gives less than asked for.
+     var availableHeight: CGFloat? { didSet { if availableHeight != oldValue { rebuildLayout() } } }
++    /// hex-mod route2 M9: 高度系数（1=原版几何）。didSet 显式重建（F5），
++    /// 视图层在改值前先取消触摸，不留混排帧。
++    var modHeightScale: CGFloat = 1 { didSet { if modHeightScale != oldValue { rebuildLayout() } } }
++    /// hex-mod route2 M9: 触控板光标逐格回调（震动由视图层守卫执行）。
++    var onCursorStep: (() -> Void)?
+     /// Settings › Keyboard › Hex key: the strip's trailing (Right) or leading (Left) end.
+     var hexPlacement: HexKeyPlacement = .stripTrailing {
+         didSet { if hexPlacement != oldValue { rebuildLayout(cause: "hex_placement") } }
+@@ -815,6 +820,8 @@ final class FullKeyboardEngine {
+         adaptiveTouch?.forget()
+         suggestionSpaceBefore = nil
+         target.adjustTextPosition(byCharacterOffset: offset)
++        // hex-mod route2 M9: 光标逐格回调（视图层按开关震动；nil 时零开销）
++        if let onCursorStep { for _ in 0..<abs(offset) { onCursorStep() } }
+         refreshAutoCapitalization()
+         refreshSuggestions()
+     }
+@@ -1762,7 +1769,8 @@ final class FullKeyboardEngine {
+             commaPeriodKeys: commaPeriodKeys,
+             availableHeight: availableHeight,
+             pinyinPunctuation: pinyinField?.allowsComposition == true, // hex-pinyin
+-            customKey: customKeySettings.isEnabled && !isSearchingEmoji // hex-pinyin
++            customKey: customKeySettings.isEnabled && !isSearchingEmoji, // hex-pinyin
++            modHeightScale: modHeightScale // hex-mod route2 M9
+         )
+         let changed = finishPinyinLayoutFieldChange(from: previous) // hex-pinyin
+         autocorrect.setKeys(layout.language, letters: layout.letters)
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardLayout.swift b/ios/HEXShared/FullKeyboard/KeyboardLayout.swift
+index 5662063..1617496 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardLayout.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardLayout.swift
+@@ -654,7 +654,8 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
+         commaPeriodKeys: Bool = false,
+         availableHeight: CGFloat? = nil,
+         pinyinPunctuation: Bool = false, // hex-pinyin
+-        customKey: Bool = false // hex-pinyin
++        customKey: Bool = false, // hex-pinyin
++        modHeightScale: CGFloat = 1 // hex-mod route2 M9: 高度系数（1=原版）
+     ) {
+         self.width = width
+         // Apple's docked iPad German is QWERTZ without ü, ö and ä, which it holds on u, o and a
+@@ -685,6 +686,7 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
+             orientation, innerWidth: innerWidth, posture: posture, windowInset: windowInset, phoneSize: phoneSize, pad: pad,
+             numberRow: numberRow, joinsUnfoldedKeyboard: joinsUnfoldedKeyboard
+         )
++        metrics = metrics.modScaled(by: modHeightScale) // hex-mod route2 M9: 缩放先于 fitted，任一帧不超宿主高
+         if let availableHeight { metrics = metrics.fitted(toHeight: availableHeight) }
+         self.metrics = metrics
+         if metrics.pad?.isDocked == true {
+@@ -764,9 +766,11 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
+         posture: KeyboardPosture = .phone,
+         phoneSize: KeyboardPhoneSize = .regular,
+         pad: KeyboardPadPlacement? = nil,
+-        numberRow: Bool = false
++        numberRow: Bool = false,
++        modHeightScale: CGFloat = 1 // hex-mod route2 M9: 高度系数（1=原版）
+     ) -> CGFloat {
+-        KeyboardMetrics.for(orientation, posture: posture, phoneSize: phoneSize, pad: pad, numberRow: numberRow).totalHeight
++        KeyboardMetrics.for(orientation, posture: posture, phoneSize: phoneSize, pad: pad, numberRow: numberRow)
++            .modScaled(by: modHeightScale).totalHeight // hex-mod route2 M9
+     }
+ 
+     /// `KeyboardKey.row` for Settings › Keyboard › Number row's digits (row 1 is 0, the strip's
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index b3ab8a8..802220b 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -368,6 +368,7 @@ final class FullKeyboardView: UIView {
+         modSetUpClipboard() // hex-mod route2 M6
+         modSetUpDismissTool() // hex-mod route2 M7
+         modSetUpCrossDevice() // hex-mod route2 M8
++        modSetUpKeyboardAdjust() // hex-mod route2 M9
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
+@@ -458,7 +459,8 @@ final class FullKeyboardView: UIView {
+     /// The strip and the keys, without the lift.
+     private var keysHeight: CGFloat {
+         KeyboardLayout.height(
+-            for: orientation, posture: engine.posture, phoneSize: engine.phoneSize, pad: engine.pad, numberRow: engine.hasNumberRow
++            for: orientation, posture: engine.posture, phoneSize: engine.phoneSize, pad: engine.pad, numberRow: engine.hasNumberRow,
++            modHeightScale: engine.modHeightScale // hex-mod route2 M9
+         )
+     }
+ 
+@@ -763,6 +765,7 @@ final class FullKeyboardView: UIView {
+         }
+         syncSpatialAutocorrect()
+         syncSwipeTyping()
++        modSyncKeyboardAdjust() // hex-mod route2 M9: 高度系数/光标震动同步
+     }
+ 
+     /// Fixtures pin where the Hex key sits; otherwise Settings › Keyboard › Hex key.

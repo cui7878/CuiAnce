@@ -1,0 +1,78 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index dc3fd1b..1963f15 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -606,6 +606,8 @@ struct ContentView: View {
+             PrivacySettingsPage()
+         case .experiments:
+             ExperimentsSettingsPage()
++        case .transfer: // hex-mod route2 M8
++            FileTransferSettingsPage()
+         }
+     }
+ 
+diff --git a/ios/HEXMobile/SettingsComponents.swift b/ios/HEXMobile/SettingsComponents.swift
+index 6a6996c..215e082 100644
+--- a/ios/HEXMobile/SettingsComponents.swift
++++ b/ios/HEXMobile/SettingsComponents.swift
+@@ -6,6 +6,7 @@ enum SettingsPage: String, Hashable, CaseIterable {
+     case keyboard
+     case privacy
+     case experiments
++    case transfer // hex-mod route2 M8: 文件传输页
+ 
+     var title: String {
+         switch self {
+@@ -13,6 +14,7 @@ enum SettingsPage: String, Hashable, CaseIterable {
+         case .keyboard: String(localized: "Keyboard")
+         case .privacy: String(localized: "Privacy")
+         case .experiments: String(localized: "Experiments")
++        case .transfer: String(localized: "文件传输") // hex-mod route2 M8
+         }
+     }
+ 
+@@ -22,6 +24,7 @@ enum SettingsPage: String, Hashable, CaseIterable {
+         case .keyboard: "keyboard"
+         case .privacy: "lock"
+         case .experiments: "testtube.2"
++        case .transfer: "arrow.left.arrow.right" // hex-mod route2 M8
+         }
+     }
+ }
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 07479c9..b3ab8a8 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -367,6 +367,7 @@ final class FullKeyboardView: UIView {
+         modSetUpTranslatePanel() // hex-mod route2 M5
+         modSetUpClipboard() // hex-mod route2 M6
+         modSetUpDismissTool() // hex-mod route2 M7
++        modSetUpCrossDevice() // hex-mod route2 M8
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
+diff --git a/ios/project.yml b/ios/project.yml
+index 6b889ae..20e9af5 100644
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -90,6 +90,10 @@ targets:
+           - shortcuts
+         NSMicrophoneUsageDescription: Hex turns what you say into text on this iPhone. Audio never leaves it and is deleted once it's transcribed.
+         NSSpeechRecognitionUsageDescription: Hex uses Apple's on-device speech recognition to turn what you say into text. Nothing you say is sent to a server.
++        # hex-mod route2 M8: 跨设备局域网直连（本地网络权限说明 + 本地明文 HTTP）
++        NSLocalNetworkUsageDescription: Hex 把你选定的文本和文件直接发到同一 Wi-Fi 下的电脑，不经服务器。
++        NSAppTransportSecurity:
++          NSAllowsLocalNetworking: true
+         NSSupportsLiveActivities: true
+         ITSAppUsesNonExemptEncryption: false
+         UIBackgroundModes:
+@@ -154,6 +158,9 @@ targets:
+         CFBundleDisplayName: Hex Keyboard
+         NSMicrophoneUsageDescription: Hex turns what you say into text on this iPhone. Audio never leaves it and is deleted once it's transcribed.
+         NSSpeechRecognitionUsageDescription: Hex uses Apple's on-device speech recognition to turn what you say into text. Nothing you say is sent to a server.
++        # hex-mod route2 M8: 键盘内跨设备局域网直连（本地明文 HTTP；网络仍需完全访问）
++        NSAppTransportSecurity:
++          NSAllowsLocalNetworking: true
+         CFBundleShortVersionString: $(MARKETING_VERSION)
+         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+         NSExtension:

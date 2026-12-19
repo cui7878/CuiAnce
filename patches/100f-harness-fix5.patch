@@ -1,0 +1,89 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index 638c00f..d21128a 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -226,9 +226,19 @@ struct ContentView: View {
+         var found = false
+         var activated = false
+         var rowHeight = 0.0
+-        if let window = UIApplication.shared.connectedScenes
+-            .compactMap({ $0 as? UIWindowScene }).first?.windows.first,
+-           let element = Self.findAccessibilityElement(id: "settings-row-\(page.rawValue)", in: window) {
++        // 100f: SwiftUI List AX elements materialize lazily after the
++        // onboarding→settings transition; poll for the row before judging.
++        var element: NSObject?
++        for _ in 0..<20 {
++            if let window = UIApplication.shared.connectedScenes
++                .compactMap({ $0 as? UIWindowScene }).first?.windows.first,
++               let hit = Self.findAccessibilityElement(id: "settings-row-\(page.rawValue)", in: window) {
++                element = hit
++                break
++            }
++            try? await Task.sleep(for: .seconds(0.25))
++        }
++        if let element {
+             found = true
+             rowHeight = Double(element.accessibilityFrame.height)
+             activated = element.accessibilityActivate()
+@@ -262,6 +272,16 @@ struct ContentView: View {
+         // keeps the onboarding surface).
+         if target != "onboarding" { onboardingPage = nil }
+         try? await Task.sleep(for: .seconds(1.5))
++        // 100f: wait for the settings AX tree to materialize (same lazy-AX
++        // reason as the tap fixture) before enumerating rows.
++        if target != "onboarding" {
++            for _ in 0..<20 {
++                if let window = UIApplication.shared.connectedScenes
++                    .compactMap({ $0 as? UIWindowScene }).first?.windows.first,
++                   Self.findAccessibilityElement(id: "settings-row-dictation", in: window) != nil { break }
++                try? await Task.sleep(for: .seconds(0.25))
++            }
++        }
+         let engine = CensusEngine(surface: "settings-\(target)", mode: horizontalSizeClass == .regular ? "inner" : "fold")
+         engine.baseline = true // route2 基线面：上游 4 页 + home + onboarding
+         if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first {
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 71b3a8a..714a939 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -310,12 +310,30 @@ printf 'Packages and source: %s\n' "$dist"
+       fi
+     }
+ 
++
++    # 100f: CoreSimulatorService can abort mid-run (connection interrupted);
++    # reboot the simulator and reinstall so later shots still measure.
++    sim_recover() {
++      echo "sim_recover: rebooting simulator $UDID"
++      run_to 60 xcrun simctl shutdown "$UDID" >/dev/null 2>&1 || true
++      run_to 60 xcrun simctl boot "$UDID" >/dev/null 2>&1 || true
++      run_to 180 xcrun simctl bootstatus "$UDID" -b || true
++      run_to 240 xcrun simctl install "$UDID" "$APP" || true
++      POSE="closed"
++    }
++    launch_app() {
++      if ! run_to 30 xcrun simctl launch "$UDID" "$BUNDLE" "$@"; then
++        sim_recover
++        run_to 30 xcrun simctl launch "$UDID" "$BUNDLE" "$@" || true
++      fi
++    }
++
+     shot() {
+       local file="$1" display="$2"; shift 2
+       touch "$SHOTS/.mark"
+       if [ "$display" = "3" ]; then pose open; else pose close; fi
+       xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+-      run_to 30 xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id "${file%.png}" "$@" || true
++      launch_app --pinyin-capture-id "${file%.png}" "$@"
+       sleep 7
+       if [ "$DUO" = "1" ]; then
+         run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
+@@ -332,7 +350,7 @@ printf 'Packages and source: %s\n' "$dist"
+       touch "$SHOTS/.mark"
+       if [ "$display" = "3" ]; then pose open; else pose close; fi
+       xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+-      run_to 30 xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id "${file%.png}" "$@" || true
++      launch_app --pinyin-capture-id "${file%.png}" "$@"
+       sleep "$wait"
+       if [ "$DUO" = "1" ]; then
+         run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \

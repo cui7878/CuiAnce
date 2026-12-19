@@ -1,0 +1,75 @@
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+index 1339724..1dc702c 100644
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -306,7 +306,15 @@ struct FullKeyboardSettings {
+     /// The theme the full keyboard actually draws with: Automatic until the experiment is
+     /// turned on, whatever theme is stored.
+     var effectiveKeyboardTheme: KeyboardTheme {
+-        keyboardThemesEnabled ? keyboardTheme : .automatic
++        // hex-mod route2 M-T: suite 无主题存储值时（全能签）用扩展侧镜像；
++        // suite 有值或镜像关时逐字上游表达式。ME 落地后 keyboardThemesEnabled
++        // 亦经 ExperimentStore 委托，优先级规则不变。
++        if ModSwitch.themeMirror,
++           defaults?.object(forKey: Key.keyboardThemes) == nil,
++           ThemeMirrorStore.shared.enabled {
++            return ThemeMirrorStore.shared.theme
++        }
++        return keyboardThemesEnabled ? keyboardTheme : .automatic
+     }
+ 
+     /// Settings › Experiments › Two-thumb selection: while the space bar is the trackpad, a
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+index 4e7206a..491b71a 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardTheme.swift
+@@ -12,6 +12,10 @@ nonisolated enum KeyboardTheme: String, CaseIterable, Sendable {
+     case navy
+     case forest
+     case ember
++    // hex-mod route2 M-T (optional hunk, delete with ModThemes.swift to
++    // return the theme drawing path to zero touched lines): extended themes.
++    case cocoa
++    case inkTeal
+ 
+     /// The theme's name, in Settings › Experiments' Theme menu.
+     var name: String {
+@@ -22,6 +26,8 @@ nonisolated enum KeyboardTheme: String, CaseIterable, Sendable {
+         case .navy: String(localized: "Navy")
+         case .forest: String(localized: "Forest")
+         case .ember: String(localized: "Ember")
++        case .cocoa: String(localized: "深棕") // hex-mod route2 M-T (optional)
++        case .inkTeal: String(localized: "墨青") // hex-mod route2 M-T (optional)
+         }
+     }
+ 
+@@ -34,6 +40,8 @@ nonisolated enum KeyboardTheme: String, CaseIterable, Sendable {
+         case .navy: KeyboardThemeColors.navy
+         case .forest: KeyboardThemeColors.forest
+         case .ember: KeyboardThemeColors.ember
++        case .cocoa: ModThemes.cocoa // hex-mod route2 M-T (optional)
++        case .inkTeal: ModThemes.inkTeal // hex-mod route2 M-T (optional)
+         }
+     }
+ }
+@@ -64,7 +72,7 @@ nonisolated struct KeyboardThemeColors: Equatable, Sendable {
+     /// theme wants and White cannot use: a white capsule on a white bar is invisible.
+     private let stripPillFillHex: UInt32?
+ 
+-    fileprivate init(
++    init( // hex-mod route2 M-T (optional): internal so ModThemes.swift can build extended palettes
+         isDark: Bool,
+         background: UInt32,
+         keyFill: UInt32,
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 802220b..fe9554a 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -369,6 +369,7 @@ final class FullKeyboardView: UIView {
+         modSetUpDismissTool() // hex-mod route2 M7
+         modSetUpCrossDevice() // hex-mod route2 M8
+         modSetUpKeyboardAdjust() // hex-mod route2 M9
++        modSetUpTheme() // hex-mod route2 M-T
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)

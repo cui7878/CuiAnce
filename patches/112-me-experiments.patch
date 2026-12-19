@@ -1,0 +1,758 @@
+diff --git a/ios/HEXKeyboard/KeyboardViewController.swift b/ios/HEXKeyboard/KeyboardViewController.swift
+index 0272798..5f9a02e 100644
+--- a/ios/HEXKeyboard/KeyboardViewController.swift
++++ b/ios/HEXKeyboard/KeyboardViewController.swift
+@@ -941,6 +941,12 @@ final class KeyboardViewController: UIInputViewController {
+             keyboard.engine.pinyin.engine = pinyinEngine
+             keyboard.engine.pinyin.liveTypingOwnsField = { [weak self] in self?.liveTyping.ownsField == true }
+             keyboard.onEnteringPinyin = { [weak self] in self?.dictationEdits.finish(nil) }
++            // hex-mod ME: 拼音学习清除（先释放 Rime 会话再删 userdb）与模型下载通道
++            keyboard.modOnPinyinClearRequested = { [weak self] in
++                self?.pinyinEngine.releaseSession()
++                PinyinLearningClear.clear()
++            }
++            KeyboardModelDownloader.register(hasFullAccess: { [weak self] in self?.hasFullAccess ?? false })
+             keyboard.hostController = self
+             keyboard.onPreferredHeightChange = { [weak self] in
+                 self?.view.setNeedsLayout()
+diff --git a/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift b/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
+index 4c77378..760d96a 100644
+--- a/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
++++ b/ios/HEXMobile/Settings/ExperimentsSettingsPage.swift
+@@ -53,6 +53,7 @@ struct ExperimentsSettingsPage: View {
+ 
+     var body: some View {
+         SettingsPageScaffold(title: "Experiments") {
++            ExperimentsGuidanceCard() // hex-mod ME: 严格模式指引（App Group 可用时隐藏）
+             dictationSection
+             languagesSection
+             layoutSection
+diff --git a/ios/HEXMobile/Settings/PinyinClearLearnedWordsRow.swift b/ios/HEXMobile/Settings/PinyinClearLearnedWordsRow.swift
+index 382878c..9a99a8f 100644
+--- a/ios/HEXMobile/Settings/PinyinClearLearnedWordsRow.swift
++++ b/ios/HEXMobile/Settings/PinyinClearLearnedWordsRow.swift
+@@ -48,7 +48,10 @@ struct PinyinClearLearnedWordsRow: View {
+         switch settings.result {
+         case nil: nil
+         case .busy: String(localized: "The pinyin keyboard is in use. Close it, then retry.")
+-        case .failed: String(localized: "Couldn’t clear learned pinyin words.")
++        // hex-mod ME: 严格模式下主 App 清不到键盘容器内的学习数据，指引键盘内清除
++        case .failed: ExperimentStore.isStrictMode
++            ? String(localized: "主 App 清不到键盘内的拼音学习，请在键盘内「键盘设置 › 实验 › 清除拼音学习」。")
++            : String(localized: "Couldn’t clear learned pinyin words.")
+         case .done: String(localized: "Learned pinyin words cleared.")
+         }
+     }
+diff --git a/ios/HEXShared/AppleIntelligenceCleanupSettings.swift b/ios/HEXShared/AppleIntelligenceCleanupSettings.swift
+index f4ebba1..2b7701a 100644
+--- a/ios/HEXShared/AppleIntelligenceCleanupSettings.swift
++++ b/ios/HEXShared/AppleIntelligenceCleanupSettings.swift
+@@ -14,7 +14,7 @@ nonisolated struct AppleIntelligenceCleanupSettings {
+ 
+     /// Experiment: one on-device pass fixes misheard words after dictation. Off by default.
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Key.cleanup) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.cleanup) }
++        get { ExperimentStore.bool(key: Key.cleanup, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.cleanup, defaults: defaults) } // hex-mod ME
+     }
+ }
+diff --git a/ios/HEXShared/DictationLanguage.swift b/ios/HEXShared/DictationLanguage.swift
+index 5f3fb47..1549121 100644
+--- a/ios/HEXShared/DictationLanguage.swift
++++ b/ios/HEXShared/DictationLanguage.swift
+@@ -40,8 +40,12 @@ nonisolated struct LanguageSettings {
+     /// A BCP 47 identifier such as `nb-NO`, or nil for Automatic.
+     var dictationLanguage: String? {
+         // hex-mod route2 M3: 无存储时听写默认简体中文（开关关时回上游 Automatic）。
+-        get { defaults?.string(forKey: Key.dictation) ?? (ModSwitch.pinyinDefaults ? "zh-Hans" : nil) }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.dictation) }
++        // hex-mod ME D1: suite 与 M3 默认之间插入键盘侧镜像（严格模式键盘自选听写语言）。
++        get { defaults?.string(forKey: Key.dictation) ?? LanguageLocalMirror.shared.dictationLanguage() ?? (ModSwitch.pinyinDefaults ? "zh-Hans" : nil) }
++        nonmutating set {
++            defaults?.set(newValue, forKey: Key.dictation)
++            LanguageLocalMirror.shared.setDictationLanguage(newValue)
++        }
+     }
+ 
+     /// The language Apple Speech last resolved for dictation (the app or the keyboard), so
+@@ -59,8 +63,11 @@ nonisolated struct LanguageSettings {
+ 
+     /// Languages picked lately, newest first, for the keyboard's quick switch.
+     var recentDictationLanguages: [String] {
+-        get { defaults?.stringArray(forKey: Key.recent) ?? [] }
+-        nonmutating set { defaults?.set(Array(newValue.prefix(Self.maxRecent)), forKey: Key.recent) }
++        get { defaults?.stringArray(forKey: Key.recent) ?? LanguageLocalMirror.shared.recentDictationLanguages() ?? [] } // hex-mod ME D1
++        nonmutating set { // hex-mod ME D1
++            defaults?.set(Array(newValue.prefix(Self.maxRecent)), forKey: Key.recent)
++            LanguageLocalMirror.shared.setRecentDictationLanguages(Array(newValue.prefix(Self.maxRecent)))
++        }
+     }
+ 
+     /// Languages taken off the keyboard's quick switch (as it listed them), so the iPhone's own
+@@ -118,12 +125,13 @@ nonisolated struct LanguageSettings {
+     /// it is first written, the one layout chosen before (`settings.keyboardLayout`).
+     var keyboardLanguages: [KeyboardLanguage] {
+         get {
+-            let stored = defaults?.stringArray(forKey: Key.keyboardLanguages)
+-                ?? defaults?.string(forKey: Key.keyboardLayout).map { [$0] }
++            let stored = defaults?.stringArray(forKey: Key.keyboardLanguages) // hex-mod ME D1
++                ?? LanguageLocalMirror.shared.keyboardLanguages()
++                ?? (defaults?.string(forKey: Key.keyboardLayout) ?? LanguageLocalMirror.shared.keyboardLayout()).map { [$0] }
+                 ?? []
+             var seen = Set<KeyboardLanguage>()
+             let koreanEnabled = KoreanKeyboardExperiment.isEnabled(in: defaults)
+-            let pinyinEnabled = PinyinKeyboardExperiment.isEnabled(in: defaults) // hex-pinyin
++            let pinyinEnabled = ExperimentStore.bool(key: PinyinKeyboardExperiment.key, defaults: defaults, fallback: PinyinKeyboardExperiment.isEnabled(in: defaults)) // hex-mod ME
+             let languages = stored.compactMap(KeyboardLanguage.init(rawValue:))
+                 .filter { seen.insert($0).inserted }
+                 // 한국어 is ignored while its experiment is off, even if it was stored before.
+@@ -141,6 +149,7 @@ nonisolated struct LanguageSettings {
+             let languages = newValue.filter { seen.insert($0).inserted }
+             defaults?.set(languages.map(\.rawValue), forKey: Key.keyboardLanguages)
+             defaults?.set(languages.first?.rawValue, forKey: Key.keyboardLayout)
++            LanguageLocalMirror.shared.setKeyboardLanguages(languages.map(\.rawValue), layout: languages.first?.rawValue) // hex-mod ME D1
+         }
+     }
+ 
+@@ -156,29 +165,31 @@ nonisolated struct LanguageSettings {
+         var all = letterLayouts
+         all[language.rawValue] = language.offered(letters).rawValue
+         defaults?.set(all, forKey: Key.letterLayouts)
++        LanguageLocalMirror.shared.setLetterLayouts(all) // hex-mod ME D1
+     }
+ 
+     /// Every language's chosen layout as stored (code to `KeyboardLetterLayout` raw value).
+     var letterLayouts: [String: String] {
+-        defaults?.dictionary(forKey: Key.letterLayouts) as? [String: String] ?? [:]
++        defaults?.dictionary(forKey: Key.letterLayouts) as? [String: String] ?? LanguageLocalMirror.shared.letterLayouts() ?? [:] // hex-mod ME D1
+     }
+ 
+     /// The language the space bar last switched to, so the keyboard comes back in it.
+     var currentKeyboardLanguage: KeyboardLanguage? {
+         get {
+-            guard let language = defaults?.string(forKey: Key.currentKeyboardLanguage)
++            guard let language = (defaults?.string(forKey: Key.currentKeyboardLanguage) // hex-mod ME D1
++                ?? LanguageLocalMirror.shared.currentKeyboardLanguage())
+                 .flatMap(KeyboardLanguage.init(rawValue:)) else {
+                 // hex-mod route2 M3: 没存过当前语言时直接以简体拼音打开（拼音实验关时不强开）。
+-                return ModSwitch.pinyinDefaults && PinyinKeyboardExperiment.isEnabled(in: defaults)
++                return ModSwitch.pinyinDefaults && ExperimentStore.bool(key: PinyinKeyboardExperiment.key, defaults: defaults, fallback: PinyinKeyboardExperiment.isEnabled(in: defaults))
+                     ? .simplifiedPinyin : nil
+             }
+             let koreanEnabled = KoreanKeyboardExperiment.isEnabled(in: defaults)
+-            if language == .simplifiedPinyin, !PinyinKeyboardExperiment.isEnabled(in: defaults) {
++            if language == .simplifiedPinyin, !ExperimentStore.bool(key: PinyinKeyboardExperiment.key, defaults: defaults, fallback: PinyinKeyboardExperiment.isEnabled(in: defaults)) { // hex-mod ME
+                 return .english // hex-pinyin
+             }
+             return language == .korean && !koreanEnabled ? nil : language
+         }
+-        nonmutating set { defaults?.set(newValue?.rawValue, forKey: Key.currentKeyboardLanguage) }
++        nonmutating set { defaults?.set(newValue?.rawValue, forKey: Key.currentKeyboardLanguage); LanguageLocalMirror.shared.setCurrentKeyboardLanguage(newValue?.rawValue) } // hex-mod ME D1
+     }
+ 
+     /// Settings › Keyboard › Languages › Switch dictation too: switching the keyboard's language
+diff --git a/ios/HEXShared/DictationPipeline.swift b/ios/HEXShared/DictationPipeline.swift
+index 0d1ac79..64d3fce 100644
+--- a/ios/HEXShared/DictationPipeline.swift
++++ b/ios/HEXShared/DictationPipeline.swift
+@@ -56,8 +56,8 @@ nonisolated struct HinglishSettings {
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        get { ExperimentStore.bool(key: Self.enabledKey, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Self.enabledKey, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// "Hinglish" for Hindi while the experiment is on; nil for other languages, or while off.
+@@ -96,8 +96,8 @@ nonisolated struct GreeklishSettings {
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        get { ExperimentStore.bool(key: Self.enabledKey, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Self.enabledKey, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// "Greeklish" for Greek while the experiment is on; nil for other languages, or while off.
+diff --git a/ios/HEXShared/FullKeyboard/AdaptiveTouch.swift b/ios/HEXShared/FullKeyboard/AdaptiveTouch.swift
+index aa4ac1a..d73dba6 100644
+--- a/ios/HEXShared/FullKeyboard/AdaptiveTouch.swift
++++ b/ios/HEXShared/FullKeyboard/AdaptiveTouch.swift
+@@ -19,31 +19,31 @@ struct AdaptiveTouchSettings {
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Key.enabled) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.enabled) }
++        get { ExperimentStore.bool(key: Key.enabled, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.enabled, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// When Reset touch learning (or Delete what Hex learned) last ran: a keyboard holding
+     /// older averages, in memory or on disk, drops them.
+     var resetAt: TimeInterval {
+-        get { defaults?.double(forKey: Key.resetAt) ?? 0 }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.resetAt) }
++        get { ExperimentStore.double(key: Key.resetAt, defaults: defaults) } // hex-mod ME
++        nonmutating set { ExperimentStore.setDouble(newValue, key: Key.resetAt, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// What the keyboard last reported, for Settings: the most taps learned on one keyboard
+     /// size, and whether personal centres are in use. Counts only.
+     var summary: (taps: Int, active: Bool)? {
+         get {
+-            guard let defaults, defaults.object(forKey: Key.summaryTaps) != nil else { return nil }
+-            return (defaults.integer(forKey: Key.summaryTaps), defaults.bool(forKey: Key.summaryActive))
++            guard let taps = ExperimentStore.int(key: Key.summaryTaps, defaults: defaults) else { return nil } // hex-mod ME
++            return (taps, ExperimentStore.bool(key: Key.summaryActive, defaults: defaults, fallback: false)) // hex-mod ME
+         }
+         nonmutating set {
+-            if let newValue {
+-                defaults?.set(newValue.taps, forKey: Key.summaryTaps)
+-                defaults?.set(newValue.active, forKey: Key.summaryActive)
++            if let newValue { // hex-mod ME
++                ExperimentStore.setInt(newValue.taps, key: Key.summaryTaps, defaults: defaults)
++                ExperimentStore.setBool(newValue.active, key: Key.summaryActive, defaults: defaults)
+             } else {
+-                defaults?.removeObject(forKey: Key.summaryTaps)
+-                defaults?.removeObject(forKey: Key.summaryActive)
++                ExperimentStore.remove(key: Key.summaryTaps, defaults: defaults)
++                ExperimentStore.remove(key: Key.summaryActive, defaults: defaults)
+             }
+         }
+     }
+diff --git a/ios/HEXShared/FullKeyboard/Autocorrect/AutocorrectEngine.swift b/ios/HEXShared/FullKeyboard/Autocorrect/AutocorrectEngine.swift
+index 68f5e49..8ea5f6c 100644
+--- a/ios/HEXShared/FullKeyboard/Autocorrect/AutocorrectEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Autocorrect/AutocorrectEngine.swift
+@@ -121,7 +121,7 @@ final class LearnedWordsStore {
+     }
+ 
+     private func load() {
+-        if let data = defaults?.data(forKey: storageKey), data.count <= Self.maxBytes,
++        if let data = ExperimentStore.data(key: storageKey, defaults: defaults), data.count <= Self.maxBytes, // hex-mod ME
+            let decoded = try? JSONDecoder().decode([String].self, from: data) {
+             storage = Array(decoded.lazy.filter { !HanText.contains($0) }.suffix(Self.maxWords)) // hex-pinyin
+             wordSet = Set(storage)
+@@ -130,7 +130,7 @@ final class LearnedWordsStore {
+         guard language != nil else { return }
+         // A language's list starts with the shared words, and remembers that it was made so a
+         // later shared keep doesn't leak into it.
+-        if let data = defaults?.data(forKey: Self.defaultsKey), data.count <= Self.maxBytes,
++        if let data = ExperimentStore.data(key: Self.defaultsKey, defaults: defaults), data.count <= Self.maxBytes, // hex-mod ME
+            let decoded = try? JSONDecoder().decode([String].self, from: data) {
+             storage = Array(decoded.lazy.filter { !HanText.contains($0) }.suffix(Self.maxWords)) // hex-pinyin
+             wordSet = Set(storage)
+@@ -138,12 +138,11 @@ final class LearnedWordsStore {
+         save()
+     }
+ 
+-    private func save() {
+-        guard let defaults else { return }
++    private func save() { // hex-mod ME
+         while true {
+             guard let data = try? JSONEncoder().encode(storage) else { return }
+             if data.count <= Self.maxBytes || storage.isEmpty {
+-                defaults.set(data, forKey: storageKey)
++                ExperimentStore.setData(data, key: storageKey, defaults: defaults)
+                 return
+             }
+             let evicted = storage.removeFirst()
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+index 1dc702c..a22f88f 100644
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -28,7 +28,7 @@ nonisolated enum KoreanKeyboardExperiment {
+         #if targetEnvironment(simulator)
+         if PinyinKeyboardExperiment.isSnapshotProcess { return true } // hex-pinyin
+         #endif
+-        return UserDefaults(suiteName: KeyboardBridge.appGroup)?.bool(forKey: key) ?? false
++        return ExperimentStore.bool(key: key, defaults: UserDefaults(suiteName: KeyboardBridge.appGroup), fallback: false) // hex-mod ME
+     }
+ 
+     /// The flag in a store a caller already owns (LanguageSettings' injected defaults), so a
+@@ -38,7 +38,7 @@ nonisolated enum KoreanKeyboardExperiment {
+         if PinyinKeyboardExperiment.isSnapshotProcess { return true } // hex-pinyin
+         #endif
+         guard let defaults else { return isEnabled }
+-        return defaults.object(forKey: key) as? Bool ?? false
++        return ExperimentStore.bool(key: key, defaults: defaults, fallback: false) // hex-mod ME
+     }
+ }
+ 
+@@ -177,8 +177,8 @@ struct FullKeyboardSettings {
+ 
+     /// Cautious autocorrect on space. On by default.
+     var autocorrect: Bool {
+-        get { defaults?.object(forKey: Key.autocorrect) as? Bool ?? true }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.autocorrect) }
++        get { ExperimentStore.bool(key: Key.autocorrect, defaults: defaults, fallback: true) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.autocorrect, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Keyboard › Spatial autocorrect: autocorrect reads your taps with a language
+@@ -187,8 +187,8 @@ struct FullKeyboardSettings {
+     /// experiment (off by default) that only its switch ever wrote: unset or true is on and
+     /// false off, so testers who never touched it get it and those who turned it off keep it off.
+     var spatialAutocorrect: Bool {
+-        get { defaults?.object(forKey: Key.spatialAutocorrect) as? Bool ?? true }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.spatialAutocorrect) }
++        get { ExperimentStore.bool(key: Key.spatialAutocorrect, defaults: defaults, fallback: true) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.spatialAutocorrect, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › German spatial autocorrect: lets the Deutsch layout read your
+@@ -197,15 +197,16 @@ struct FullKeyboardSettings {
+     /// exactly as before (the dictionary engine, and no word list for the letter odds, the
+     /// strip or a bilingual partner). Stored as `experiments.germanSpatialAutocorrect`.
+     var germanSpatialAutocorrect: Bool {
+-        get { defaults?.object(forKey: Key.germanSpatialAutocorrect) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.germanSpatialAutocorrect) }
++        get { ExperimentStore.bool(key: Key.germanSpatialAutocorrect, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.germanSpatialAutocorrect, defaults: defaults) } // hex-mod ME
+     }
+ 
+     // hex-pinyin
+     var pinyinKeyboard: Bool {
+-        get { PinyinKeyboardExperiment.isEnabled(in: defaults) }
++        // hex-mod ME: 镜像优先，fallback 保留上游判定（快照覆盖/默认逻辑不变）
++        get { ExperimentStore.bool(key: PinyinKeyboardExperiment.key, defaults: defaults, fallback: PinyinKeyboardExperiment.isEnabled(in: defaults)) }
+         nonmutating set {
+-            defaults?.set(newValue, forKey: PinyinKeyboardExperiment.key)
++            ExperimentStore.setBool(newValue, key: PinyinKeyboardExperiment.key, defaults: defaults) // hex-mod ME
+             if newValue { TypingLogSettings(defaults: defaults).isEnabled = false }
+         }
+     }
+@@ -215,8 +216,8 @@ struct FullKeyboardSettings {
+     /// in the field (`HangulComposer`). Off by default: 한국어 isn't offered, Automatic never
+     /// picks it, and a stored "ko" is ignored.
+     var koreanKeyboard: Bool {
+-        get { defaults?.object(forKey: Key.koreanKeyboard) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.koreanKeyboard) }
++        get { ExperimentStore.bool(key: Key.koreanKeyboard, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.koreanKeyboard, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// The typing model the keyboard may read `language`'s taps with: its bundled model, with
+@@ -280,8 +281,8 @@ struct FullKeyboardSettings {
+     /// panel) keeps ABC at the bar's leading end. Stored as
+     /// `experiments.emojiLettersUnderEmojiKey`.
+     var emojiLettersUnderEmojiKey: Bool {
+-        get { defaults?.object(forKey: Key.emojiLettersUnderEmojiKey) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.emojiLettersUnderEmojiKey) }
++        get { ExperimentStore.bool(key: Key.emojiLettersUnderEmojiKey, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.emojiLettersUnderEmojiKey, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › Keyboard themes: the full keyboard draws its own opaque
+@@ -290,17 +291,17 @@ struct FullKeyboardSettings {
+     /// and iOS's own strip above the keyboard keep it either way. Stored as
+     /// `experiments.keyboardThemes`.
+     var keyboardThemesEnabled: Bool {
+-        get { defaults?.object(forKey: Key.keyboardThemes) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.keyboardThemes) }
++        get { ExperimentStore.bool(key: Key.keyboardThemes, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.keyboardThemes, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › Keyboard themes: the theme the full keyboard draws with.
+     /// Automatic when unset, unknown, or without the App Group.
+     var keyboardTheme: KeyboardTheme {
+         get {
+-            defaults?.string(forKey: Key.keyboardTheme).flatMap(KeyboardTheme.init(rawValue:)) ?? .automatic
++            ExperimentStore.string(key: Key.keyboardTheme, defaults: defaults).flatMap(KeyboardTheme.init(rawValue:)) ?? .automatic // hex-mod ME
+         }
+-        nonmutating set { defaults?.set(newValue.rawValue, forKey: Key.keyboardTheme) }
++        nonmutating set { ExperimentStore.setString(newValue.rawValue, key: Key.keyboardTheme, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// The theme the full keyboard actually draws with: Automatic until the experiment is
+@@ -322,8 +323,8 @@ struct FullKeyboardSettings {
+     /// Copy, Dictate and Cancel once both lift. Off by default. Stored as
+     /// `experiments.twoThumbSelection`; off, a second finger is ignored as it always was.
+     var twoThumbSelection: Bool {
+-        get { defaults?.object(forKey: Key.twoThumbSelection) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.twoThumbSelection) }
++        get { ExperimentStore.bool(key: Key.twoThumbSelection, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.twoThumbSelection, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › Hide word suggestions: the strip above the keys stops suggesting
+@@ -334,8 +335,8 @@ struct FullKeyboardSettings {
+     /// word to add it to Custom vocabulary needs a suggestion, so it goes. Off by default.
+     /// Stored as `experiments.hideWordSuggestions`; off, the strip suggests exactly as it did.
+     var hideWordSuggestions: Bool {
+-        get { defaults?.object(forKey: Key.hideWordSuggestions) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.hideWordSuggestions) }
++        get { ExperimentStore.bool(key: Key.hideWordSuggestions, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.hideWordSuggestions, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Keyboard › Swipe typing: slide through a word's letters to type it, on the
+@@ -344,8 +345,8 @@ struct FullKeyboardSettings {
+     /// `experiments.swipeTyping`, from when it was an experiment (off by default): unset or
+     /// true is on and false off, so testers who turned it off keep it off.
+     var swipeTyping: Bool {
+-        get { defaults?.object(forKey: Key.swipeTyping) as? Bool ?? true }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.swipeTyping) }
++        get { ExperimentStore.bool(key: Key.swipeTyping, defaults: defaults, fallback: true) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.swipeTyping, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › Swipe typing in more languages: a swipe reads the layout
+@@ -353,8 +354,8 @@ struct FullKeyboardSettings {
+     /// `swipesIn(_:)`). Off by default, like every experiment. Stored as
+     /// `experiments.swipeMoreLanguages`; off, only English and Spanish swipe as before.
+     var swipeMoreLanguages: Bool {
+-        get { defaults?.object(forKey: Key.swipeMoreLanguages) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.swipeMoreLanguages) }
++        get { ExperimentStore.bool(key: Key.swipeMoreLanguages, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.swipeMoreLanguages, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › Delete swiped words letter by letter: delete right after a swipe
+@@ -364,8 +365,8 @@ struct FullKeyboardSettings {
+     /// Off by default, like every experiment. Stored as
+     /// `experiments.swipeDeleteLetterByLetter`; off, delete takes the whole word back as before.
+     var deletesSwipedWordsLetterByLetter: Bool {
+-        get { defaults?.object(forKey: Key.swipeDeleteLetterByLetter) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.swipeDeleteLetterByLetter) }
++        get { ExperimentStore.bool(key: Key.swipeDeleteLetterByLetter, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.swipeDeleteLetterByLetter, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Keyboard › Hex key: Right (false, the default) or Left. Left puts the Hex key
+@@ -381,8 +382,8 @@ struct FullKeyboardSettings {
+     /// the keys stay exactly on Apple's rows; on, the keyboard grows upward by the row and every
+     /// row below stays where it was (`KeyboardMetrics.withNumberRow`).
+     var numberRow: Bool {
+-        get { defaults?.bool(forKey: Key.numberRow) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.numberRow) }
++        get { ExperimentStore.bool(key: Key.numberRow, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.numberRow, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › Join the keyboard when unfolded: on the Duo unfolded and held
+@@ -391,16 +392,16 @@ struct FullKeyboardSettings {
+     /// at the same row heights and unfoldedTall's side inset. Off by default. Stored as
+     /// `experiments.joinKeyboardWhenUnfolded`.
+     var joinsKeyboardWhenUnfolded: Bool {
+-        get { defaults?.bool(forKey: Key.joinKeyboardWhenUnfolded) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.joinKeyboardWhenUnfolded) }
++        get { ExperimentStore.bool(key: Key.joinKeyboardWhenUnfolded, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.joinKeyboardWhenUnfolded, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › Dvorak punctuation keys (off by default): English's Dvorak
+     /// letters gain comma and period on row 1, ahead of P, and a semicolon left of the space
+     /// bar, which type `<`, `>` and `:` with shift. Stored as `experiments.dvorakPunctuation`.
+     var dvorakPunctuation: Bool {
+-        get { defaults?.bool(forKey: Key.dvorakPunctuation) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.dvorakPunctuation) }
++        get { ExperimentStore.bool(key: Key.dvorakPunctuation, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.dvorakPunctuation, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › Comma and period keys (off by default): a comma just left of the
+@@ -408,8 +409,8 @@ struct FullKeyboardSettings {
+     /// in a text field. Where Dvorak punctuation is drawn its row 1 already has both, so they
+     /// aren't added again. Stored as `experiments.commaPeriodKeys`.
+     var commaPeriodKeys: Bool {
+-        get { defaults?.bool(forKey: Key.commaPeriodKeys) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.commaPeriodKeys) }
++        get { ExperimentStore.bool(key: Key.commaPeriodKeys, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.commaPeriodKeys, defaults: defaults) } // hex-mod ME
+     }
+ 
+     // hex-pinyin
+@@ -424,8 +425,8 @@ struct FullKeyboardSettings {
+     /// #+= pages' held symbols are unchanged. Off by default, like every experiment. Stored as
+     /// `experiments.quickAccents`.
+     var quickAccents: Bool {
+-        get { defaults?.bool(forKey: Key.quickAccents) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.quickAccents) }
++        get { ExperimentStore.bool(key: Key.quickAccents, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.quickAccents, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Experiments › Emoji shortcodes: the strip offers emoji for a ":name" typed
+@@ -435,8 +436,8 @@ struct FullKeyboardSettings {
+     /// Full Access the App Group reads false, which is off. Stored as
+     /// `experiments.emojiShortcodes`.
+     var emojiShortcodes: Bool {
+-        get { defaults?.object(forKey: Key.emojiShortcodes) as? Bool ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.emojiShortcodes) }
++        get { ExperimentStore.bool(key: Key.emojiShortcodes, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.emojiShortcodes, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Settings › Keyboard › Auto-start: when the dictation bar starts dictating by itself.
+diff --git a/ios/HEXShared/FullKeyboard/TypingJournal.swift b/ios/HEXShared/FullKeyboard/TypingJournal.swift
+index 9e86f64..9535649 100644
+--- a/ios/HEXShared/FullKeyboard/TypingJournal.swift
++++ b/ios/HEXShared/FullKeyboard/TypingJournal.swift
+@@ -27,38 +27,35 @@ struct TypingJournalSettings {
+     /// Learn how I type: on until you turn it off. Only a switch you turned off is saved as
+     /// off, so an iPhone that never touched it learns.
+     var isEnabled: Bool {
+-        get { defaults.map { $0.object(forKey: Key.enabled) as? Bool ?? true } ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.enabled) }
++        get { ExperimentStore.isMirrorActive ? ExperimentStore.bool(key: Key.enabled, defaults: defaults, fallback: true) : (defaults.map { $0.object(forKey: Key.enabled) as? Bool ?? true } ?? false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.enabled, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Experiment (Learn each language separately): learned words and fixes stay with the
+     /// language you typed or dictated them in. Off by default, like every experiment: one
+     /// shared list and one shared learning, exactly as before.
+     var learnsPerLanguage: Bool {
+-        get { defaults?.bool(forKey: Key.learnsPerLanguage) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.learnsPerLanguage) }
++        get { ExperimentStore.bool(key: Key.learnsPerLanguage, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Key.learnsPerLanguage, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Learned dictation fixes you switched off in Typing insights (their ids).
+     var disabledDictationFixes: Set<String> {
+-        get { Set(defaults?.stringArray(forKey: Key.disabledDictationFixes) ?? []) }
+-        nonmutating set { defaults?.set(newValue.sorted(), forKey: Key.disabledDictationFixes) }
++        get { Set(ExperimentStore.stringArray(key: Key.disabledDictationFixes, defaults: defaults) ?? []) } // hex-mod ME
++        nonmutating set { ExperimentStore.setStringArray(newValue.sorted(), key: Key.disabledDictationFixes, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// The words autocorrect learned to leave alone (`LearnedWordsStore`), the shared list
+     /// and every language's own.
+-    func eraseLearnedWords() {
+-        guard let defaults else { return }
+-        defaults.removeObject(forKey: LearnedWordsStore.defaultsKey)
+-        for key in defaults.dictionaryRepresentation().keys where LearnedWordsStore.isScopedKey(key) {
+-            defaults.removeObject(forKey: key)
+-        }
++    func eraseLearnedWords() { // hex-mod ME
++        ExperimentStore.remove(key: LearnedWordsStore.defaultsKey, defaults: defaults)
++        ExperimentStore.removeKeys(withPrefix: LearnedWordsStore.scopedPrefix, defaults: defaults)
+     }
+ 
+     /// When Delete what Hex learned last ran, so another process drops what it still holds.
+     var erasedAt: TimeInterval {
+-        get { defaults?.double(forKey: Key.erasedAt) ?? 0 }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.erasedAt) }
++        get { ExperimentStore.double(key: Key.erasedAt, defaults: defaults) } // hex-mod ME
++        nonmutating set { ExperimentStore.setDouble(newValue, key: Key.erasedAt, defaults: defaults) } // hex-mod ME
+     }
+ }
+ 
+@@ -167,9 +164,7 @@ final class TypingJournal {
+     private(set) var revision = 0
+ 
+     init(
+-        directory: URL? = FileManager.default.containerURL(
+-            forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup
+-        ),
++        directory: URL? = JournalLocalStore.defaultDirectory() /* hex-mod ME D4 */,
+         settings: TypingJournalSettings = TypingJournalSettings()
+     ) {
+         url = directory?.appendingPathComponent(Self.fileName)
+@@ -190,9 +185,7 @@ final class TypingJournal {
+     /// autocorrect learned to keep, and (through `erasedAt`) whatever another process still
+     /// holds in memory.
+     static func delete(
+-        in directory: URL? = FileManager.default.containerURL(
+-            forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup
+-        ),
++        in directory: URL? = JournalLocalStore.defaultDirectory() /* hex-mod ME D4 */,
+         settings: TypingJournalSettings = TypingJournalSettings()
+     ) {
+         settings.erasedAt = Date().timeIntervalSince1970
+@@ -207,9 +200,7 @@ final class TypingJournal {
+     /// The learned dictation fixes on disk, for the app's dictation; empty while off.
+     static func storedDictationCorrections(
+         settings: TypingJournalSettings = TypingJournalSettings(),
+-        directory: URL? = FileManager.default.containerURL(
+-            forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup
+-        ),
++        directory: URL? = JournalLocalStore.defaultDirectory() /* hex-mod ME D4 */,
+         language: String? = nil
+     ) -> [DictationCorrection] {
+         guard settings.isEnabled else { return [] }
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index fe9554a..82712c9 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -370,6 +370,7 @@ final class FullKeyboardView: UIView {
+         modSetUpCrossDevice() // hex-mod route2 M8
+         modSetUpKeyboardAdjust() // hex-mod route2 M9
+         modSetUpTheme() // hex-mod route2 M-T
++        modSetUpExperiments() // hex-mod route2 ME
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
+diff --git a/ios/HEXShared/KeyboardParakeetSettings.swift b/ios/HEXShared/KeyboardParakeetSettings.swift
+index 3a75654..13c2220 100644
+--- a/ios/HEXShared/KeyboardParakeetSettings.swift
++++ b/ios/HEXShared/KeyboardParakeetSettings.swift
+@@ -36,8 +36,8 @@ nonisolated struct KeyboardParakeetSettings {
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.object(forKey: Self.enabledKey) as? Bool ?? true }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        get { ExperimentStore.bool(key: Self.enabledKey, defaults: defaults, fallback: true) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Self.enabledKey, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// What the switch shows: on where the iPhone has the memory and the person didn't turn it off.
+@@ -46,38 +46,38 @@ nonisolated struct KeyboardParakeetSettings {
+     /// Turned on by the person (in this build or when it was off by default), as stored: its
+     /// download starts at once on any connection.
+     var isTurnedOnByHand: Bool {
+-        defaults?.object(forKey: Self.enabledKey) as? Bool == true
++        ExperimentStore.objectBool(key: Self.enabledKey, defaults: defaults) == true // hex-mod ME
+     }
+ 
+     /// Turned off by the person, as stored: an App Group iOS doesn't let Hex read yet (before
+     /// the first unlock) reads nil, which must not delete a download.
+     var isTurnedOff: Bool {
+-        defaults?.object(forKey: Self.enabledKey) as? Bool == false
++        ExperimentStore.objectBool(key: Self.enabledKey, defaults: defaults) == false // hex-mod ME
+     }
+ 
+     var keyboardState: (state: KeyboardState, at: Date)? {
+-        guard let raw = defaults?.string(forKey: Self.keyboardStateKey), let state = KeyboardState(rawValue: raw) else {
++        guard let raw = ExperimentStore.string(key: Self.keyboardStateKey, defaults: defaults), let state = KeyboardState(rawValue: raw) else { // hex-mod ME
+             return nil
+         }
+-        let at = defaults?.double(forKey: Self.keyboardStateAtKey) ?? 0
++        let at = ExperimentStore.double(key: Self.keyboardStateAtKey, defaults: defaults) // hex-mod ME
+         return (state, Date(timeIntervalSince1970: at))
+     }
+ 
+     func setKeyboardState(_ state: KeyboardState?, multilingual: Bool = false, now: Date = Date()) {
+-        defaults?.set(state?.rawValue, forKey: Self.keyboardStateKey)
+-        defaults?.set(multilingual, forKey: Self.keyboardStateMultilingualKey)
+-        defaults?.set(now.timeIntervalSince1970, forKey: Self.keyboardStateAtKey)
++        ExperimentStore.setString(state?.rawValue, key: Self.keyboardStateKey, defaults: defaults) // hex-mod ME
++        ExperimentStore.setBool(multilingual, key: Self.keyboardStateMultilingualKey, defaults: defaults) // hex-mod ME
++        ExperimentStore.setDouble(now.timeIntervalSince1970, key: Self.keyboardStateAtKey, defaults: defaults) // hex-mod ME
+     }
+ 
+     /// The keyboard has the multilingual model loaded, so it dictates that model's language
+     /// itself instead of opening Hex (`KeyboardSelfDictation`).
+     var keyboardHasMultilingualModel: Bool {
+-        isEnabled && keyboardState?.state == .ready && defaults?.bool(forKey: Self.keyboardStateMultilingualKey) == true
++        isEnabled && keyboardState?.state == .ready && ExperimentStore.bool(key: Self.keyboardStateMultilingualKey, defaults: defaults, fallback: false) // hex-mod ME
+     }
+ 
+     /// The keyboard's memory limit (bytes), nil until the keyboard first opened on this iPhone.
+     var keyboardLimit: Int? {
+-        defaults?.object(forKey: Self.keyboardLimitKey) as? Int
++        ExperimentStore.int(key: Self.keyboardLimitKey, defaults: defaults) // hex-mod ME
+     }
+ 
+     /// The keyboard, at each launch: its footprint plus `os_proc_available_memory`. Written, and
+@@ -85,7 +85,7 @@ nonisolated struct KeyboardParakeetSettings {
+     func recordKeyboardLimit(_ limit: Int) {
+         guard limit > 0 else { return }
+         if let known = keyboardLimit, abs(known - limit) < KeyboardParakeetBudget.megabyte { return }
+-        defaults?.set(limit, forKey: Self.keyboardLimitKey)
++        ExperimentStore.setInt(limit, key: Self.keyboardLimitKey, defaults: defaults) // hex-mod ME
+         CFNotificationCenterPostNotification(
+             CFNotificationCenterGetDarwinNotifyCenter(),
+             CFNotificationName(Self.keyboardLimitNotification as CFString),
+@@ -131,23 +131,24 @@ nonisolated struct KeyboardParakeetNotice {
+ 
+     /// Not opened from or dismissed, under three showings, and not shown today.
+     func mayShow(now: Date = Date(), calendar: Calendar = .current) -> Bool {
+-        guard let defaults, !defaults.bool(forKey: Self.openedKey), !defaults.bool(forKey: Self.dismissedKey),
+-              defaults.integer(forKey: Self.shownKey) < Self.maximumShowings else { return false }
+-        return defaults.string(forKey: Self.dayKey) != Self.day(now, calendar)
++        guard !ExperimentStore.bool(key: Self.openedKey, defaults: defaults, fallback: false), // hex-mod ME
++              !ExperimentStore.bool(key: Self.dismissedKey, defaults: defaults, fallback: false),
++              (ExperimentStore.int(key: Self.shownKey, defaults: defaults) ?? 0) < Self.maximumShowings else { return false }
++        return ExperimentStore.string(key: Self.dayKey, defaults: defaults) != Self.day(now, calendar) // hex-mod ME
+     }
+ 
+     func recordShown(now: Date = Date(), calendar: Calendar = .current) {
+-        defaults?.set((defaults?.integer(forKey: Self.shownKey) ?? 0) + 1, forKey: Self.shownKey)
+-        defaults?.set(Self.day(now, calendar), forKey: Self.dayKey)
++        ExperimentStore.setInt((ExperimentStore.int(key: Self.shownKey, defaults: defaults) ?? 0) + 1, key: Self.shownKey, defaults: defaults) // hex-mod ME
++        ExperimentStore.setString(Self.day(now, calendar), key: Self.dayKey, defaults: defaults) // hex-mod ME
+     }
+ 
+     func recordOpened() {
+-        defaults?.set(true, forKey: Self.openedKey)
++        ExperimentStore.setBool(true, key: Self.openedKey, defaults: defaults) // hex-mod ME
+     }
+ 
+     /// Its ✕: never again on this iPhone, whatever the counts.
+     func recordDismissed() {
+-        defaults?.set(true, forKey: Self.dismissedKey)
++        ExperimentStore.setBool(true, key: Self.dismissedKey, defaults: defaults) // hex-mod ME
+     }
+ 
+     private static func day(_ date: Date, _ calendar: Calendar) -> String {
+diff --git a/ios/HEXShared/MultilingualParakeetSettings.swift b/ios/HEXShared/MultilingualParakeetSettings.swift
+index 07363e9..a49a637 100644
+--- a/ios/HEXShared/MultilingualParakeetSettings.swift
++++ b/ios/HEXShared/MultilingualParakeetSettings.swift
+@@ -28,22 +28,22 @@ nonisolated struct MultilingualParakeetSettings {
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        get { ExperimentStore.bool(key: Self.enabledKey, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Self.enabledKey, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Turned off by the person, as stored: never set reads false here, and so does an App
+     /// Group iOS doesn't let Hex read yet (a launch before the iPhone's first unlock), which
+     /// must not delete a model that is on.
+     var isTurnedOff: Bool {
+-        defaults?.object(forKey: Self.enabledKey) as? Bool == false
++        ExperimentStore.objectBool(key: Self.enabledKey, defaults: defaults) == false // hex-mod ME
+     }
+ 
+     /// Whether Hex has Parakeet Ultra loaded at least once since it last downloaded or was let
+     /// back in: until then, the keyboard dictates as it would with the experiment off.
+     var isModelReady: Bool {
+-        get { defaults?.bool(forKey: Self.modelReadyKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.modelReadyKey) }
++        get { ExperimentStore.bool(key: Self.modelReadyKey, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Self.modelReadyKey, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// The keyboard's Dictate and Hex keys open Hex for it: on, ready, and the language its.
+diff --git a/ios/HEXShared/TwoLanguageDictationSettings.swift b/ios/HEXShared/TwoLanguageDictationSettings.swift
+index c173f49..41c977b 100644
+--- a/ios/HEXShared/TwoLanguageDictationSettings.swift
++++ b/ios/HEXShared/TwoLanguageDictationSettings.swift
+@@ -16,8 +16,8 @@ nonisolated struct TwoLanguageDictationSettings {
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        get { ExperimentStore.bool(key: Self.enabledKey, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Self.enabledKey, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Simulator scenes pass `--experiment-two-language-dictation` to turn the experiment on.
+diff --git a/ios/HEXShared/VoiceIsolationSettings.swift b/ios/HEXShared/VoiceIsolationSettings.swift
+index 76b93fa..5ca033f 100644
+--- a/ios/HEXShared/VoiceIsolationSettings.swift
++++ b/ios/HEXShared/VoiceIsolationSettings.swift
+@@ -16,8 +16,8 @@ nonisolated struct VoiceIsolationSettings {
+     }
+ 
+     var isEnabled: Bool {
+-        get { defaults?.bool(forKey: Self.enabledKey) ?? false }
+-        nonmutating set { defaults?.set(newValue, forKey: Self.enabledKey) }
++        get { ExperimentStore.bool(key: Self.enabledKey, defaults: defaults, fallback: false) } // hex-mod ME
++        nonmutating set { ExperimentStore.setBool(newValue, key: Self.enabledKey, defaults: defaults) } // hex-mod ME
+     }
+ 
+     /// Simulator scenes pass `--experiment-voice-isolation` to turn the experiment on.

@@ -1,0 +1,32 @@
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+index 79e4d8d..d174724 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+@@ -450,6 +450,7 @@ final class FullKeyboardEngine {
+     func acceptSuggestion(_ suggestion: KeyboardSuggestion) {
+         guard !consumeCustomKeyMarkBeforeAction() else { return } // hex-pinyin
+         guard !isPinyinMode else { return } // hex-pinyin
++        if modAcceptCalculatorSuggestion(suggestion) { return } // hex-mod route2 M11
+         // `typeHeldSpace` asks `spacePending`, so the record stays until the pick's own insert
+         // replaces it; every delete below counts the token in the host's text (`textBefore`).
+         typeHeldSpace(before: suggestion)
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index eaea243..a28c66b 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -374,6 +374,7 @@ final class FullKeyboardView: UIView {
+         modSetUpTheme() // hex-mod route2 M-T
+         modSetUpExperiments() // hex-mod route2 ME
+         modSetUpReturnSend() // hex-mod route2 M10
++        modSetUpCalculator() // hex-mod route2 M11
+ 
+         model.objectWillChange
+             .receive(on: RunLoop.main)
+@@ -1140,6 +1141,7 @@ final class FullKeyboardView: UIView {
+         stripView.modHasFullAccess = model.hasFullAccess // hex-mod route2 M-TB
+         bilingualCoordinator.update(candidates: engine.pinyin.candidates) // hex-mod route2 M4: 双行译文调度
+         stripView.modCandidateHighlight = engine.spaceCandidateSelect.highlightIndex // hex-mod route2 M4: 空格滑选高亮同步
++        modInjectCalculatorSuggestion(&suggestions) // hex-mod route2 M11: 「10-2=8」候选
+         // hex-pinyin: keep the real candidate strip visible while the panel is open.
+         stripView.update(
+             suggestions: suggestions,
