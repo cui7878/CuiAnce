@@ -131,6 +131,27 @@ final class CensusEngine {
         return (true, check.chain, check.desc)
     }
 
+    // hex-mod route2 101h: AX 标识定位 + 坐标点按（M2 T9 面板键/音节钮经
+    // accessibilityIdentifier 定位，落点仍走 window hitTest 全链证明后投递）。
+    static func axView(identifier: String, in root: UIView) -> UIView? {
+        if root.accessibilityIdentifier == identifier { return root }
+        for subview in root.subviews {
+            if let found = axView(identifier: identifier, in: subview) { return found }
+        }
+        return nil
+    }
+
+    func tapAx(identifier: String, in root: UIView) -> (hit: Bool, chain: [String], desc: String) {
+        root.layoutIfNeeded()
+        guard let view = Self.axView(identifier: identifier, in: root), !view.isHidden else {
+            return (false, [], "ax-missing:\(identifier)")
+        }
+        if let control = view as? UIControl {
+            return tapControl(control)
+        }
+        return tapView(view)
+    }
+
     /// 任意视图点按：hitTest 落点证明后对命中 UIControl 投递 touchUpInside，
     /// 非控件则走 accessibilityActivate。
     func tapView(_ view: UIView, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> (hit: Bool, chain: [String], desc: String) {

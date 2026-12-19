@@ -1,0 +1,38 @@
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardLayout.swift b/ios/HEXShared/FullKeyboard/KeyboardLayout.swift
+index 35be9e9..5662063 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardLayout.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardLayout.swift
+@@ -801,6 +801,9 @@ nonisolated struct KeyboardLayout: Equatable, Sendable {
+         return full
+     }
+ 
++    // hex-mod route2 M2: 形态判定透传给 T9 显隐（只读 posture，不改布局数学）。
++    var modFoldForm: FoldForm { FoldForm(posture: posture) }
++
+     /// Where the suggestion / undo strip sits.
+     var stripFrame: CGRect {
+         let full = stripBarFrame
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 59fb9ab..783d5f5 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -41,6 +41,8 @@ final class FullKeyboardView: UIView {
+     let selectionStrip = TrackpadSelectionStripView()
+     /// The keys' touch surface; tests feed it touch samples.
+     let plane: KeyboardKeyPlaneView
++    private let modT9 = T9Controller() // hex-mod route2 M2: 九宫格控制器（新文件承载）
++    var modT9Active: Bool { modT9.isActive } // hex-mod route2 M2: 普查 geo 读取
+     var pinyinKeyOddsPreparation: Task<Void, Never>? // hex-pinyin
+     var pinyinCandidatePanelView: PinyinCandidatePanelView? // hex-pinyin
+     let callout = KeyCalloutView()
+@@ -968,6 +970,10 @@ final class FullKeyboardView: UIView {
+         }
+         layoutEmoji(content: content, lift: lift)
+         layoutPinyinCandidatePanel() // hex-pinyin
++        // hex-mod route2 M2: 按当前形态的选择挂载/隐藏 T9 面板（frame 走 M1 F7 推导）。
++        modT9.sync(host: self, engine: engine, plane: plane, frame: modPanelFrame,
++                   feedback: { [weak self] in self?.keyFeedback() },
++                   refresh: { [weak self] in self?.refreshStrip() })
+ 
+         if let panel = recordingPanel {
+             panel.frame = recordingPanelFrame

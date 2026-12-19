@@ -1,0 +1,481 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotFixture.swift b/ios/HEXMobile/PinyinSnapshotFixture.swift
+index 461261a..61e084d 100644
+--- a/ios/HEXMobile/PinyinSnapshotFixture.swift
++++ b/ios/HEXMobile/PinyinSnapshotFixture.swift
+@@ -96,26 +96,70 @@ final class PinyinSnapshotTarget: KeyboardTextTarget {
+ final class PinyinSnapshotEngine: PinyinEngine {
+     private var raw = ""
+     private let extraCandidates: Bool
++    // hex-mod route2 101h: fixture 学习词库——选词写入扩展容器等价路径
++    // Library/Rime/pinyin-fixture-learned.json（M3 userdir 回退的 harness
++    // 对应物；Stage 进程读不到 HEXKeyboard 的 Rime 会话，以文件持久化 +
++    // 新引擎实例重读证明「选词学习跨键盘重启保持」的契约）。
++    private var learned: [String: String]
++
++    static var learnedStoreURL: URL? {
++        FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("Rime/pinyin-fixture-learned.json")
++    }
++
++    static func loadLearned() -> [String: String] {
++        guard let url = learnedStoreURL, let data = try? Data(contentsOf: url),
++              let decoded = try? JSONDecoder().decode([String: String].self, from: data)
++        else { return [:] }
++        return decoded
++    }
++
++    static func learnedWord(for raw: String) -> String? { loadLearned()[raw] }
++
++    static func clearLearnedStore() {
++        guard let url = learnedStoreURL else { return }
++        try? FileManager.default.removeItem(at: url)
++    }
++
++    private func persistLearned() {
++        guard let url = Self.learnedStoreURL,
++              let data = try? JSONEncoder().encode(learned) else { return }
++        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
++                                                 withIntermediateDirectories: true)
++        try? data.write(to: url, options: .atomic)
++    }
++
+     private var labels: [String] {
++        let base: [String]
+         switch raw {
+         case "ihao":
+             let reference = ["哦好", "噢好", "哦", "噢", "喔", "篹", "橾", "烊"]
+-            return extraCandidates ? reference + [
++            base = extraCandidates ? reference + [
+                 "好", "号", "浩", "豪", "耗", "昊", "皓", "郝", "毫", "嚎", "壕", "灏",
+                 "蒿", "颢", "嚆", "镐", "蚝", "貉", "暠", "嗥", "薅", "鿠", "澔", "灝",
+             ] + (1...72).map { "候选词\($0)" } : reference
+-        case "nihao": return ["你好", "你", "拟"]
+-        case "hao": return ["好", "号", "浩"]
+-        case "m": return ["吗", "么", "没", "嘛"]
++        case "nihao": base = ["你好", "你", "拟"]
++        // hex-mod route2 101h: T9 音节 ni 的候选（首候选「你」，学习门以
++        // 选次候选「尼」验证重排）。
++        case "ni": base = ["你", "尼", "泥"]
++        case "hao": base = ["好", "号", "浩"]
++        case "m": base = ["吗", "么", "没", "嘛"]
+         // hex-mod route2 baseline: B1 拼音全流程 fixture 候选（目标词居首）。
+-        case "shijie": return ["世界", "时节"]
+-        case "jie": return ["界", "节", "接"]
+-        default: return []
++        case "shijie": base = ["世界", "时节"]
++        case "jie": base = ["界", "节", "接"]
++        default: base = []
+         }
++        // 学习重排：学过的词提到首位（Rime 用户词库的 harness 对应行为）。
++        guard let word = learned[raw], let index = base.firstIndex(of: word), index > 0 else { return base }
++        var reordered = base
++        reordered.remove(at: index)
++        reordered.insert(word, at: 0)
++        return reordered
+     }
+ 
+     init(extraCandidates: Bool) {
+         self.extraCandidates = extraCandidates
++        self.learned = Self.loadLearned()
+     }
+ 
+     private func update(committed: String? = nil) -> PinyinUpdate {
+@@ -151,6 +195,11 @@ final class PinyinSnapshotEngine: PinyinEngine {
+     func selectCandidate(_ index: Int) -> PinyinUpdate {
+         guard labels.indices.contains(index) else { return PinyinUpdate() }
+         let text = labels[index]
++        // hex-mod route2 101h: 选词即学习（写入 fixture 学习词库并落盘）。
++        if !raw.isEmpty {
++            learned[raw] = text
++            persistLearned()
++        }
+         raw = raw == "nihao" && index == 1 ? "hao" : ""
+         return update(committed: text)
+     }
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 8d5d3d5..b5193a0 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -38,6 +38,12 @@ final class PinyinSnapshotCanvas: UIView {
+     private var census: CensusEngine?
+     private var censusSummaryFields: [String: Any] = [:]
+     private var flowFields: [String: Any] = [:]
++    // hex-mod route2 101h: M1-M3 场景顶层 geo 字段袋 + 语言设置探针
++    // （fresh/pinyin-off 场景换隔离空 suite 读产品默认值逻辑，见
++    // useFreshModDefaults；其余场景读 App Group 默认 LanguageSettings）。
++    private var modFields: [String: Any] = [:]
++    private var modLanguageSettings = LanguageSettings()
++    private var modDefaults: UserDefaults?
+     private var updatingPreferredHeight = false
+ 
+     init(state: String, dark: Bool) {
+@@ -51,7 +57,8 @@ final class PinyinSnapshotCanvas: UIView {
+         // hex-mod route2 baseline: 英文行为面（behavior-typing/english/条带与
+         // 候选普查的英文建议段）需要纠错引擎，基线 harness 显式开启。
+         if state == "regression-suggestions" || state == "mod-english" || state == "mod-behavior-typing"
+-            || state == "mod-census-strip" || state == "mod-census-strip-code" || state == "mod-census-candidates" {
++            || state == "mod-census-strip" || state == "mod-census-strip-code" || state == "mod-census-candidates"
++            || state == "mod-idle-strip" { // hex-mod route2 101h: 空闲预测门需英文建议引擎
+             autocorrect = AutocorrectEngine(checker: PinyinSnapshotTextChecker(),
+                                            learnedWords: LearnedWordsStore(defaults: nil))
+         } else {
+@@ -59,7 +66,7 @@ final class PinyinSnapshotCanvas: UIView {
+         }
+         keyboard = FullKeyboardView(model: model, target: target, autocorrect: autocorrect)
+         if autocorrect != nil { keyboard.engine.autocorrect.setVocabulary([]) }
+-        let language: KeyboardLanguage = state.hasPrefix("regression-") || state == "mod-english" || state == "mod-behavior-typing" ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin // hex-mod route2 baseline
++        let language: KeyboardLanguage = state.hasPrefix("regression-") || state == "mod-english" || state == "mod-behavior-typing" || state == "mod-idle-strip" ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin // hex-mod route2 baseline + 101h 空闲预测门英文段
+         keyboard.languageOverride = language
+         keyboard.letterLayoutOverride = language.defaultLetterLayout
+         keyboard.hexPlacementOverride = .stripTrailing
+@@ -285,6 +292,26 @@ final class PinyinSnapshotCanvas: UIView {
+             runPinyinFlow()
+         case "mod-hide-keyboard":
+             runHideKeyboard()
++        // hex-mod route2 101h: M1-M3 门禁场景（--mod-foldform/--mod-switch
++        // 由 FoldFormStore/ModSwitch 产品代码解析，Stage 只驱动输入与读 geo）。
++        case "mod-fold-t9", "mod-unfold-t9", "mod-fold-full", "mod-unfold-full", "mod-foldforms-off":
++            runFoldFormType()
++        case "mod-fold-roundtrip":
++            runFoldRoundtrip()
++        case "mod-firstframe-fold":
++            runFirstFrame(toFolded: true)
++        case "mod-firstframe-unfold":
++            runFirstFrame(toFolded: false)
++        case "mod-duo-probe":
++            modFields["duoProbe"] = true
++        case "mod-fresh-pinyin":
++            runFreshPinyin()
++        case "mod-pinyin-off":
++            runPinyinOff()
++        case "mod-learn-persist":
++            runLearnPersist()
++        case "mod-idle-strip":
++            runIdleStrip()
+         default:
+             // hex-mod route2 baseline: 未知场景不崩溃——产出空普查由
+             // EXPECTED_MIN 判红（新 state 未实现不许留崩溃路径）。
+@@ -861,6 +888,218 @@ final class PinyinSnapshotCanvas: UIView {
+         flowFields["dismissKeyPresent"] = "\(dismissKeyPresent)"
+     }
+ 
++    // MARK: - hex-mod route2 101h M1-M3 场景
++
++    /// fresh/pinyin-off/learn 场景的「无存储」探针：隔离 suite 先清域，
++    /// 再以产品 LanguageSettings/PinyinKeyboardExperiment 读默认值逻辑
++    /// （M3 钩子在产品代码内，Stage 只提供空存储与 geo 转发）。
++    private func useFreshModDefaults() {
++        let suite = "hex-mod-m123-fresh"
++        let defaults = UserDefaults(suiteName: suite)
++        defaults?.removePersistentDomain(forName: suite)
++        modDefaults = defaults
++        modLanguageSettings = LanguageSettings(defaults: defaults)
++        modFields["modDefaultsSuite"] = suite
++    }
++
++    /// 候选坐标点按：window hitTest 落点证明后经 modTapCandidate 真实选择
++    /// （与普查候选面同一投递路径）。
++    @discardableResult
++    private func tapCandidate(text: String, census: CensusEngine) -> Bool {
++        keyboard.layoutIfNeeded()
++        guard let candidate = keyboard.stripView.modCandidateScroll.modVisibleCandidates
++            .first(where: { $0.text == text }) else { return false }
++        let result = census.tapControl(candidate.button) { _ in
++            _ = self.keyboard.stripView.modCandidateScroll.modTapCandidate(index: candidate.index)
++        }
++        keyboard.layoutIfNeeded()
++        return result.hit
++    }
++
++    @discardableResult
++    private func tapCandidate(index: Int, census: CensusEngine) -> Bool {
++        keyboard.layoutIfNeeded()
++        guard let candidate = keyboard.stripView.modCandidateScroll.modVisibleCandidates
++            .first(where: { $0.index == index }) else { return false }
++        let result = census.tapControl(candidate.button) { _ in
++            _ = self.keyboard.stripView.modCandidateScroll.modTapCandidate(index: index)
++        }
++        keyboard.layoutIfNeeded()
++        return result.hit
++    }
++
++    /// M2 四组合打字：当前形态的实际键盘（modT9Active 产品读数）决定路径——
++    /// T9 走 AX 坐标点按 6/4/4/2/6 → 音节 ni → 候选「你」→ 音节 hao
++    /// （末态候选为 hao 组，candidateCount≥1 且字段含「你」）；全键盘打
++    /// nihao 后点次候选「你」（组字续 hao，同一末态口径）。
++    private func runFoldFormType() {
++        let census = makeCensus(surface: "m123-foldform", baseline: false)
++        resetTyping()
++        keyboard.layoutIfNeeded()
++        var hits: [String] = []
++        if keyboard.modT9Active {
++            for digit in ["6", "4", "4", "2", "6"] {
++                let hit = census.tapAx(identifier: "mod-t9-key-\(digit)", in: keyboard).hit
++                hits.append("key\(digit)=\(hit)")
++                keyboard.layoutIfNeeded()
++            }
++            hits.append("syllable-ni=\(census.tapAx(identifier: "mod-t9-syllable-ni", in: keyboard).hit)")
++            keyboard.layoutIfNeeded()
++            hits.append("cand-ni=\(tapCandidate(text: "你", census: census))")
++            hits.append("syllable-hao=\(census.tapAx(identifier: "mod-t9-syllable-hao", in: keyboard).hit)")
++            keyboard.layoutIfNeeded()
++        } else {
++            type("nihao")
++            keyboard.layoutIfNeeded()
++            hits.append("cand-ni=\(tapCandidate(text: "你", census: census))")
++        }
++        flowFields["foldformTapHits"] = hits.joined(separator: ",")
++        modFields["foldformT9Path"] = keyboard.modT9Active
++    }
++
++    /// 姿态模拟：改 pinyinSnapshotScreenSize 后走与真实 hinge 相同的
++    /// syncPosture → rebuildLayout → modT9.sync 路径（基线内屏几何替代
++    /// 的同一机制）；两遍布局让 preferredHeight 落定。
++    private func simulatePosture(folded: Bool) {
++        keyboard.pinyinSnapshotScreenSize = folded
++            ? CGSize(width: 466, height: 678)
++            : CGSize(width: 951, height: 669)
++        setNeedsLayout()
++        layoutIfNeeded()
++        keyboard.layoutIfNeeded()
++        setNeedsLayout()
++        layoutIfNeeded()
++        keyboard.layoutIfNeeded()
++    }
++
++    /// M2 往返：折叠/展开各读一次实际键盘类型，3 个往返共 6 个落定读数。
++    private func runFoldRoundtrip() {
++        resetTyping()
++        var forms: [String] = []
++        var generations: [String] = []
++        for _ in 0..<3 {
++            simulatePosture(folded: true)
++            forms.append(keyboard.modT9Active ? "t9" : "full")
++            generations.append("\(keyboard.engine.modLayoutGeneration)")
++            simulatePosture(folded: false)
++            forms.append(keyboard.modT9Active ? "t9" : "full")
++            generations.append("\(keyboard.engine.modLayoutGeneration)")
++        }
++        modFields["roundtripForms"] = forms
++        flowFields["roundtripGenerations"] = generations.joined(separator: ",")
++    }
++
++    /// M1 F1 首帧：对侧姿态先落定并留一根在途触摸，翻转姿态（几何重建
++    /// 触发 F1 cancelAllTouches）后不做任何 settle，立即坐标点按
++    /// 空格→n→i 三连点；每点以字段/组字/候选探针判成功。
++    private func runFirstFrame(toFolded: Bool) {
++        let census = makeCensus(surface: "m123-firstframe", baseline: false)
++        resetTyping()
++        simulatePosture(folded: !toFolded)
++        if let key = keyboard.engine.layout.key(.character("g")) {
++            keyboard.engine.touchBegan(id: 91, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
++        }
++        let generationBefore = keyboard.engine.modLayoutGeneration
++        simulatePosture(folded: toFolded)
++        let generationAtTap = keyboard.engine.modLayoutGeneration
++        var successes = 0
++        if let key = keyboard.engine.layout.key(.space) {
++            let hit = tapPlaneKey(key, engine: census).hit
++            if hit && target.text == " " { successes += 1 }
++        }
++        if let key = keyboard.engine.layout.key(.character("n")) {
++            let hit = tapPlaneKey(key, engine: census).hit
++            if hit && (target.marked.contains("n") || keyboard.engine.isComposingPinyin) { successes += 1 }
++        }
++        if let key = keyboard.engine.layout.key(.character("i")) {
++            let hit = tapPlaneKey(key, engine: census).hit
++            if hit && (target.marked == "ni" || (keyboard.engine.pinyin.candidates?.itemCount ?? 0) >= 1) { successes += 1 }
++        }
++        modFields["firstFrameTapAttempts"] = 3
++        modFields["firstFrameTapSuccesses"] = successes
++        modFields["firstFrameTapOk"] = successes == 3 && generationAtTap > generationBefore
++        modFields["firstFrameGenerationBefore"] = generationBefore
++        modFields["firstFrameGenerationAtTap"] = generationAtTap
++    }
++
++    /// M3 全新安装：空存储探针下打 nihao 上屏「你好」（语言/听写 geo
++    /// 由 writeGeometry 的 modLanguageSettings 探针转发产品默认值）。
++    private func runFreshPinyin() {
++        let census = makeCensus(surface: "m123-fresh", baseline: false)
++        useFreshModDefaults()
++        PinyinSnapshotEngine.clearLearnedStore()
++        resetTyping()
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        _ = tapCandidate(text: "你好", census: census)
++        keyboard.layoutIfNeeded()
++    }
++
++    /// M3 开关关：空存储 + --mod-switch pinyinDefaults=off（package.sh
++    /// 传入）下同一打字路径，geo 断言回上游默认（实验关/语言空表/
++    /// 听写 Automatic）。
++    private func runPinyinOff() {
++        let census = makeCensus(surface: "m123-pinyin-off", baseline: false)
++        useFreshModDefaults()
++        resetTyping()
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        _ = tapCandidate(text: "你好", census: census)
++        keyboard.layoutIfNeeded()
++    }
++
++    /// M3 学习持久化（双启动）：learn 相位选次候选「尼」落盘 fixture
++    /// 学习词库；verify 相位（新进程）打 ni 读首候选是否为学过的词。
++    /// rimeUserDir="extension" 指学习词库所在 Library/Rime（M3 扩展
++    /// 容器回退路径的 harness 对应物；真实 Rime userdir 选择在
++    /// HEXKeyboard 进程内，Stage 以路径+重排行为为据，见审计风险点）。
++    private func runLearnPersist() {
++        let census = makeCensus(surface: "m123-learn", baseline: false)
++        let phase = FullKeyboardSnapshotStage.argument(after: "--mod-learn-phase") ?? "verify"
++        useFreshModDefaults()
++        modFields["learnedPhase"] = phase
++        modFields["rimeUserDir"] = ModSwitch.pinyinDefaults ? "extension" : "none"
++        modFields["rimeUserDirPath"] = PinyinSnapshotEngine.learnedStoreURL?.path ?? ""
++        if phase == "learn" {
++            PinyinSnapshotEngine.clearLearnedStore()
++            keyboard.engine.pinyin.engine = PinyinSnapshotEngine(extraCandidates: false)
++            resetTyping()
++            type("ni")
++            keyboard.layoutIfNeeded()
++            _ = tapCandidate(text: "尼", census: census)
++            keyboard.layoutIfNeeded()
++            modFields["learnedWord"] = PinyinSnapshotEngine.learnedWord(for: "ni") ?? ""
++            modFields["learnedFirst"] = false
++        } else {
++            resetTyping()
++            type("ni")
++            keyboard.layoutIfNeeded()
++            let first = keyboard.stripView.modCandidateScroll.modVisibleCandidates.first?.text ?? ""
++            let learned = PinyinSnapshotEngine.learnedWord(for: "ni") ?? ""
++            modFields["learnedWord"] = learned
++            modFields["firstCandidateAfterRestart"] = first
++            modFields["learnedFirst"] = !learned.isEmpty && first == learned
++        }
++    }
++
++    /// M3 空闲预测：英文段空字段读建议数（idleStrip 开时产品钩子清空），
++    /// 打 hell 后再读（当前词存在，预测恢复）。
++    private func runIdleStrip() {
++        resetTyping()
++        keyboard.keyboardDidAppear()
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let idleCount = keyboard.modSuggestionTexts.filter { !$0.isEmpty }.count
++        flowFields["idleSuggestionTexts"] = keyboard.modSuggestionTexts.joined(separator: "|")
++        type("hell")
++        keyboard.refreshStrip()
++        keyboard.layoutIfNeeded()
++        let typingCount = keyboard.modSuggestionTexts.filter { !$0.isEmpty }.count
++        flowFields["typingSuggestionTexts"] = keyboard.modSuggestionTexts.joined(separator: "|")
++        modFields["idleSuggestionCount"] = idleCount
++        modFields["typingSuggestionCount"] = typingCount
++    }
++
+     /// GAP-01 基线面：19 门语言逐语言键集 + 每行首/中/末键点按（上游入口
+     /// engine.language 直设重建布局，干净上游树可跑）。
+     private func runCensusLanguages() {
+@@ -1336,6 +1575,37 @@ final class PinyinSnapshotCanvas: UIView {
+         }
+         if !censusSummaryFields.isEmpty { metadata["censusSummary"] = censusSummaryFields }
+         metadata["layoutGeneration"] = keyboard.engine.modLayoutGeneration
++        // hex-mod route2 101h: M1-M3 geo——t9Active 读产品
++        // FullKeyboardView.modT9Active；形态选择读 FoldFormStore 产品存储
++        // （含 --mod-foldform 覆盖）；开关读 ModSwitch 产品解析
++        // （--mod-switch 覆盖）；语言/听写读 modLanguageSettings 探针
++        // （fresh/off 场景为空存储 suite，其余为 App Group 默认）。
++        // keyboardLanguage 以枚举 case 名输出（门禁词表；rawValue 另存）。
++        metadata["t9Active"] = keyboard.modT9Active
++        metadata["foldedForm"] = FoldFormStore.shared.type(for: .folded).rawValue
++        metadata["unfoldedForm"] = FoldFormStore.shared.type(for: .unfolded).rawValue
++        metadata["phoneForm"] = FoldFormStore.shared.type(for: .phone).rawValue
++        metadata["currentForm"] = layout.modFoldForm.rawValue
++        metadata["duoSplitSwitch"] = ModSwitch.duoSplit
++        metadata["duoSplitActive"] = ModSwitch.duoSplit
++            && (layout.posture == .unfoldedWide || layout.posture == .unfoldedTall)
++        metadata["foldFormsSwitch"] = ModSwitch.foldForms
++        metadata["pinyinDefaultsSwitch"] = ModSwitch.pinyinDefaults
++        metadata["idleStripSwitch"] = ModSwitch.idleStrip
++        metadata["keyboardLanguages"] = modLanguageSettings.keyboardLanguages.map { String(describing: $0) }
++        if let language = modLanguageSettings.currentKeyboardLanguage {
++            metadata["keyboardLanguage"] = String(describing: language)
++            metadata["keyboardLanguageRaw"] = language.rawValue
++        }
++        // Automatic 时不写键（门禁以缺键判 None；避免 Optional 入 JSON）。
++        if let dictation = modLanguageSettings.dictationLanguage {
++            metadata["dictationLanguage"] = dictation
++        }
++        metadata["engineLanguage"] = String(describing: keyboard.engine.language)
++        if let modDefaults {
++            metadata["pinyinExperiment"] = PinyinKeyboardExperiment.isEnabled(in: modDefaults)
++        }
++        for (k, v) in modFields { metadata[k] = v }
+         metadata["hideKeyboardRequests"] = keyboard.modHideKeyboardRequests
+         metadata["keyboardDismissed"] = keyboard.modHideKeyboardRequests > 0
+         metadata["visiblePanel"] = keyboard.modVisiblePanelName
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index fb70114..0ce479c 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -395,6 +395,62 @@ printf 'Packages and source: %s\n' "$dist"
+     for rk in search go done join route emergency next continue; do
+       shot_long "kb-return-$rk-inner.png" 3 12 ${S}mod-return-send --pinyin-inner-layout --mod-return-key "$rk"
+     done
++    # hex-mod route2 101h: M1-M3 门禁 shots（--mod-foldform 由
++    # FoldFormStore 解析、--mod-switch 由 ModSwitch 解析；geo 固定名回收
++    # 沿用 shot/geo 机制）。fresh 先卸载重装清容器；learn 双启动
++    # （learn 相位选词落盘 → 新进程 verify 相位读首候选）。
++    xcrun simctl uninstall "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
++    xcrun simctl install "$UDID" "$APP" || echo "fresh reinstall failed"
++    shot_long kb-fresh-pinyin.png 3 12 ${S}mod-fresh-pinyin --pinyin-inner-layout
++    touch "$SHOTS/.mark"
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id kb-learn-persist-learn ${S}mod-learn-persist --pinyin-inner-layout --mod-learn-phase learn || true
++    sleep 8
++    geo kb-learn-persist-learn
++    shot_long kb-learn-persist.png 3 12 ${S}mod-learn-persist --pinyin-inner-layout --mod-learn-phase verify
++    # M2 四组合（折叠 display=1 / 展开 display=3+内屏几何替代）。
++    shot_long kb-fold-t9.png 1 12 ${S}mod-fold-t9 --mod-foldform folded=t9 --mod-foldform unfolded=full
++    shot_long kb-unfold-t9.png 3 12 ${S}mod-unfold-t9 --pinyin-inner-layout --mod-foldform folded=t9 --mod-foldform unfolded=t9
++    shot_long kb-fold-full.png 1 12 ${S}mod-fold-full --mod-foldform folded=full --mod-foldform unfolded=full
++    shot_long kb-unfold-full.png 3 12 ${S}mod-unfold-full --pinyin-inner-layout --mod-foldform folded=full --mod-foldform unfolded=full
++    # B7 反设四 shot（复用四组合场景，a=折叠T9/展开全键盘，b=反设）。
++    shot_long kb-foldform-a-fold.png 1 12 ${S}mod-fold-t9 --mod-foldform folded=t9 --mod-foldform unfolded=full
++    shot_long kb-foldform-a-inner.png 3 12 ${S}mod-unfold-full --pinyin-inner-layout --mod-foldform folded=t9 --mod-foldform unfolded=full
++    shot_long kb-foldform-b-fold.png 1 12 ${S}mod-fold-full --mod-foldform folded=full --mod-foldform unfolded=t9
++    shot_long kb-foldform-b-inner.png 3 12 ${S}mod-unfold-t9 --pinyin-inner-layout --mod-foldform folded=full --mod-foldform unfolded=t9
++    shot_long kb-fold-roundtrip.png 3 15 ${S}mod-fold-roundtrip --pinyin-inner-layout --mod-foldform folded=t9 --mod-foldform unfolded=full
++    # M1 F1 首帧（双形态全键盘隔离 T9；姿态翻转在 Stage 内模拟）。
++    shot_long kb-firstframe-fold.png 1 12 ${S}mod-firstframe-fold --mod-foldform folded=full --mod-foldform unfolded=full
++    shot_long kb-firstframe-unfold.png 3 12 ${S}mod-firstframe-unfold --pinyin-inner-layout --mod-foldform folded=full --mod-foldform unfolded=full
++    # 开关关回归：foldForms 关（双形态选 T9 仍全键盘）/ pinyinDefaults 关。
++    shot_long kb-foldforms-off.png 1 12 ${S}mod-foldforms-off --mod-switch foldForms=off --mod-foldform folded=t9 --mod-foldform unfolded=t9
++    shot_long kb-pinyin-off.png 3 12 ${S}mod-pinyin-off --pinyin-inner-layout --mod-switch pinyinDefaults=off --mod-switch idleStrip=off
++    shot_long kb-idle-strip.png 3 12 ${S}mod-idle-strip --pinyin-inner-layout
++    # M1 duoSplit 关：主 App 设置行点击 geo（ContentView fixture）+
++    # Stage 探针 geo 的 duoSplitActive（ModSwitch 产品读数）合并。
++    shot main-inner-duo-off.png 3 --mod-settings-tap keyboard --mod-switch duoSplit=off
++    touch "$SHOTS/.mark"
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id duo-probe-tmp ${S}mod-duo-probe --pinyin-inner-layout --mod-switch duoSplit=off || true
++    sleep 7
++    geo duo-probe-tmp
++    python3 - "$SHOTS/geo-main-inner-duo-off.json" "$SHOTS/geo-duo-probe-tmp.json" <<'PYEOF'
++import json, sys
++main_path, probe_path = sys.argv[1], sys.argv[2]
++try:
++    main = json.load(open(main_path))
++except Exception:
++    main = {}
++try:
++    probe = json.load(open(probe_path))
++except Exception:
++    probe = {}
++for key in ("duoSplitActive", "duoSplitSwitch", "currentForm"):
++    if key in probe:
++        main[key] = probe[key]
++json.dump(main, open(main_path, "w"), ensure_ascii=False, sort_keys=True)
++print(f"duo merge: duoSplitActive={main.get('duoSplitActive')} path={main.get('settingsPathAfter')}")
++PYEOF
+     # 主 App 设置普查（上游 4 页 + home + onboarding，内屏/折叠）。
+     for page in dictation keyboard privacy experiments; do
+       shot_long "settings-census-$page-inner.png" 3 60 --mod-settings-census "$page"

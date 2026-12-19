@@ -1,0 +1,98 @@
+diff --git a/ios/HEXKeyboard/Pinyin/RimePinyinEngine.swift b/ios/HEXKeyboard/Pinyin/RimePinyinEngine.swift
+index 3a1470d..fd9110e 100644
+--- a/ios/HEXKeyboard/Pinyin/RimePinyinEngine.swift
++++ b/ios/HEXKeyboard/Pinyin/RimePinyinEngine.swift
+@@ -52,12 +52,20 @@ final class RimePinyinEngine: PinyinEngine {
+             return nil
+         }
+         let files = FileManager.default
+-        let user = files.containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup)?
++        // hex-mod route2 M3: App Group 容器优先（与上游一致）；不可用时（全能签）
++        // 用户词库改存扩展容器 Library/Rime，保证选词学习持久化。开关关时只走上游路径。
++        let groupUser = files.containerURL(forSecurityApplicationGroupIdentifier: KeyboardBridge.appGroup)?
+             .appendingPathComponent("Library/Rime", isDirectory: true)
+-        guard let user, hexrime_accepts_user_dir(user.path),
+-              (try? files.createDirectory(at: user, withIntermediateDirectories: true)) != nil,
+-              files.isWritableFile(atPath: user.path)
+-        else { return hexrime_start_with_status(shared.path, nil, &permanentFailure) }
++        let localUser = ModSwitch.pinyinDefaults
++            ? files.urls(for: .libraryDirectory, in: .userDomainMask).first?
++                .appendingPathComponent("Rime", isDirectory: true)
++            : nil
++        let user = [groupUser, localUser].compactMap { $0 }.first {
++            hexrime_accepts_user_dir($0.path)
++                && (try? files.createDirectory(at: $0, withIntermediateDirectories: true)) != nil
++                && files.isWritableFile(atPath: $0.path)
++        }
++        guard let user else { return hexrime_start_with_status(shared.path, nil, &permanentFailure) }
+ 
+         return hexrime_start_with_status(shared.path, user.path, &permanentFailure)
+     }
+diff --git a/ios/HEXShared/DictationLanguage.swift b/ios/HEXShared/DictationLanguage.swift
+index 9f6cae6..5f3fb47 100644
+--- a/ios/HEXShared/DictationLanguage.swift
++++ b/ios/HEXShared/DictationLanguage.swift
+@@ -39,7 +39,8 @@ nonisolated struct LanguageSettings {
+ 
+     /// A BCP 47 identifier such as `nb-NO`, or nil for Automatic.
+     var dictationLanguage: String? {
+-        get { defaults?.string(forKey: Key.dictation) }
++        // hex-mod route2 M3: 无存储时听写默认简体中文（开关关时回上游 Automatic）。
++        get { defaults?.string(forKey: Key.dictation) ?? (ModSwitch.pinyinDefaults ? "zh-Hans" : nil) }
+         nonmutating set { defaults?.set(newValue, forKey: Key.dictation) }
+     }
+ 
+@@ -128,6 +129,9 @@ nonisolated struct LanguageSettings {
+                 // 한국어 is ignored while its experiment is off, even if it was stored before.
+                 .filter { $0 != .korean || koreanEnabled }
+                 .filter { $0 != .simplifiedPinyin || pinyinEnabled } // hex-pinyin
++            // hex-mod route2 M3: 从未存过语言列表时默认 [简体拼音, English]（空格可切换）；
++            // 存过但拼音被关的情形仍走上游回退，不复活已关的拼音。
++            if stored.isEmpty, ModSwitch.pinyinDefaults { return [.simplifiedPinyin, .english] }
+             // hex-pinyin: a disabled pinyin-only list falls back to English.
+             return languages.isEmpty && stored.contains(KeyboardLanguage.simplifiedPinyin.rawValue)
+                 ? [.english] : languages
+@@ -163,7 +167,11 @@ nonisolated struct LanguageSettings {
+     var currentKeyboardLanguage: KeyboardLanguage? {
+         get {
+             guard let language = defaults?.string(forKey: Key.currentKeyboardLanguage)
+-                .flatMap(KeyboardLanguage.init(rawValue:)) else { return nil }
++                .flatMap(KeyboardLanguage.init(rawValue:)) else {
++                // hex-mod route2 M3: 没存过当前语言时直接以简体拼音打开（拼音实验关时不强开）。
++                return ModSwitch.pinyinDefaults && PinyinKeyboardExperiment.isEnabled(in: defaults)
++                    ? .simplifiedPinyin : nil
++            }
+             let koreanEnabled = KoreanKeyboardExperiment.isEnabled(in: defaults)
+             if language == .simplifiedPinyin, !PinyinKeyboardExperiment.isEnabled(in: defaults) {
+                 return .english // hex-pinyin
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 783d5f5..042fd74 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -1105,6 +1105,12 @@ final class FullKeyboardView: UIView {
+         if hidesWordSuggestions {
+             suggestions = suggestions.filter { $0.kind == .revert }
+         }
++        // hex-mod route2 M3: 未开始输入（无组字、无当前词）时候选栏不显示预测/联想词，
++        // 开始输入后才出现、清空后收起（与 M-TB 空闲条带配套；开关关时回上游预测）。
++        if ModSwitch.idleStrip, engine.pinyin.candidates == nil,
++           AutocorrectEngine.currentToken(in: engine.target.documentContextBeforeInput) == nil {
++            suggestions = []
++        }
+         // hex-pinyin: keep the real candidate strip visible while the panel is open.
+         stripView.update(
+             suggestions: suggestions,
+diff --git a/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift b/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
+index 197fd96..6b749ce 100644
+--- a/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
++++ b/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
+@@ -11,6 +11,9 @@ nonisolated enum PinyinKeyboardExperiment {
+         #if targetEnvironment(simulator)
+         if let snapshotOverride { return snapshotOverride }
+         #endif
++        // hex-mod route2 M3: 全能签下 App Group 读不到主 App 的开关，未写过该键时
++        // 默认开（显式 false 才关）；开关关时回上游默认关。
++        if ModSwitch.pinyinDefaults { return defaults?.object(forKey: key) as? Bool ?? true }
+         return defaults?.bool(forKey: key) ?? false
+     }
+ 

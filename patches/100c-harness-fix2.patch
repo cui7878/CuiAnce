@@ -1,0 +1,137 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 8d5d3d5..8ab2a04 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -1097,7 +1097,10 @@ final class PinyinSnapshotCanvas: UIView {
+ 
+     private func revealLaterPage(revision: UInt64) {
+         let engine = keyboard.engine
++        var pageGuard = 0
+         while engine.pinyin.panel?.hasMore == true {
++            pageGuard += 1
++            precondition(pageGuard <= 64, "Snapshot later-page paging did not terminate")
+             precondition(engine.loadMorePinyinCandidates(revision: revision))
+         }
+         keyboard.layoutIfNeeded()
+@@ -1114,7 +1117,10 @@ final class PinyinSnapshotCanvas: UIView {
+ 
+     private func revealLaterBarPage() {
+         let engine = keyboard.engine
++        var barGuard = 0
+         while let state = engine.pinyin.candidates, let cursor = state.barCursor {
++            barGuard += 1
++            precondition(barGuard <= 64, "Snapshot later bar-page paging did not terminate")
+             precondition(engine.loadMorePinyinBarCandidates(revision: state.revision, expectedCursor: cursor))
+         }
+         keyboard.layoutIfNeeded()
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index fb70114..2bd7c4d 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -219,6 +219,17 @@ printf 'Packages and source: %s\n' "$dist"
+   sim_status="FAIL"
+   (
+     set -x
++    # run_to: portable timeout (background + watchdog kill). simctl/hinge/
++    # xcodebuild can wedge on CI; every external call is capped so the
++    # sim-verify block always reaches the sim-shots push with partial data.
++    run_to() {
++      local secs="$1"; shift
++      "$@" & local pid=$!
++      ( sleep "$secs"; kill -9 "$pid" 2>/dev/null ) & local wpid=$!
++      wait "$pid"; local rc=$?
++      kill "$wpid" 2>/dev/null; wait "$wpid" 2>/dev/null
++      return $rc
++    }
+     export HEXPY_THIRD_PARTY="$third_party"
+     cd "$repo/ios" || exit 11
+     xcodegen generate || exit 12
+@@ -226,7 +237,7 @@ printf 'Packages and source: %s\n' "$dist"
+     resolved="HEXMobile.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+     mkdir -p "$(dirname "$resolved")"
+     cp Package.resolved "$resolved"
+-    xcodebuild -project HEXMobile.xcodeproj -scheme HEXMobile \
++    run_to 1800 xcodebuild -project HEXMobile.xcodeproj -scheme HEXMobile \
+       -destination 'generic/platform=iOS Simulator' \
+       -derivedDataPath "$repo/../sim-derived" \
+       CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 \
+@@ -259,8 +270,8 @@ printf 'Packages and source: %s\n' "$dist"
+     test -n "$UDID" || exit 16
+     echo "UDID=$UDID DUO=$DUO"
+     xcrun simctl boot "$UDID" >/dev/null 2>&1 || true
+-    xcrun simctl bootstatus "$UDID" -b
+-    xcrun simctl install "$UDID" "$APP" || exit 20
++    run_to 180 xcrun simctl bootstatus "$UDID" -b || echo "bootstatus timed out/failed; continuing"
++    run_to 240 xcrun simctl install "$UDID" "$APP" || exit 20
+ 
+     # geometry capture: stage publishes fixture geometry to app container
+     geo() {
+@@ -291,7 +302,7 @@ printf 'Packages and source: %s\n' "$dist"
+       [ "$DUO" = "1" ] || return 0
+       [ "$POSE" = "$1" ] && return 0
+       if command -v hinge >/dev/null 2>&1; then
+-        hinge -d "$UDID" "$1" || echo "hinge $1 failed"
++        run_to 30 hinge -d "$UDID" "$1" || echo "hinge $1 failed/timeout"
+         sleep 4
+         POSE="$1"
+       else
+@@ -304,13 +315,13 @@ printf 'Packages and source: %s\n' "$dist"
+       touch "$SHOTS/.mark"
+       if [ "$display" = "3" ]; then pose open; else pose close; fi
+       xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+-      xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id "${file%.png}" "$@" || true
++      run_to 30 xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id "${file%.png}" "$@" || true
+       sleep 7
+       if [ "$DUO" = "1" ]; then
+-        xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
+-          xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++        run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
++          run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+       else
+-        xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++        run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+       fi
+       geo "${file%.png}"
+       echo "shot $file display=$display"
+@@ -321,13 +332,13 @@ printf 'Packages and source: %s\n' "$dist"
+       touch "$SHOTS/.mark"
+       if [ "$display" = "3" ]; then pose open; else pose close; fi
+       xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+-      xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id "${file%.png}" "$@" || true
++      run_to 30 xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id "${file%.png}" "$@" || true
+       sleep "$wait"
+       if [ "$DUO" = "1" ]; then
+-        xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
+-          xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++        run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
++          run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+       else
+-        xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++        run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+       fi
+       geo "${file%.png}"
+       echo "shot_long $file display=$display wait=$wait"
+@@ -457,7 +468,22 @@ open(sys.argv[1],"a").write("\n".join(out)+"\n")
+ print("\n".join(out))
+ PYEOF
+     ls -lh "$SHOTS/"
+-  ) > "$sim_log" 2>&1
++  ) > "$sim_log" 2>&1 &
++  sim_pid=$!
++  sim_waited=0
++  while kill -0 "$sim_pid" 2>/dev/null; do
++    if [ "$sim_waited" -ge 3000 ]; then
++      echo "::error::sim-verify watchdog timeout (3000s); killing sim block, pushing partial shots"
++      pkill -9 -P "$sim_pid" 2>/dev/null || true
++      kill -9 "$sim_pid" 2>/dev/null || true
++      pkill -9 -f "simctl io" 2>/dev/null || true
++      pkill -9 -f "xcodebuild" 2>/dev/null || true
++      break
++    fi
++    sleep 10
++    sim_waited=$((sim_waited + 10))
++  done
++  wait "$sim_pid" 2>/dev/null
+   sim_rc=$?
+   if [ "$sim_rc" -eq 0 ]; then sim_status="OK"; fi
+   echo "sim-verify rc=$sim_rc status=$sim_status"

@@ -1,1 +1,5 @@
 ios/HEXMobile/CensusFixture.swift
+ios/HEXShared/FullKeyboard/Mod/ModSwitch.swift
+ios/HEXMobile/Mod/DuoSplitContainer.swift
+ios/HEXShared/FullKeyboard/Mod/FoldFormStore.swift
+ios/HEXShared/FullKeyboard/Mod/T9Keyboard.swift

@@ -1,0 +1,99 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index 10a6db6..dc3fd1b 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -167,13 +167,24 @@ struct ContentView: View {
+     // MARK: - Standalone App
+ 
+     private var standaloneView: some View {
+-        NavigationStack(path: $settingsPath) {
+-            homeView
+-                .navigationTitle("Hex")
+-                .toolbar(.hidden, for: .navigationBar)
+-                .navigationDestination(for: SettingsPage.self) { page in
++        Group {
++            if ModSwitch.duoSplit, horizontalSizeClass == .regular {
++                // hex-mod route2 M1: regular 态双列（左原版 home、右承接 settingsPath 的栈，R-06）。
++                DuoSplitContainer(settingsPath: $settingsPath) {
++                    homeView.navigationTitle("Hex").toolbar(.hidden, for: .navigationBar)
++                } detail: { page in
+                     settingsPage(page)
+                 }
++            } else {
++                NavigationStack(path: $settingsPath) {
++                    homeView
++                        .navigationTitle("Hex")
++                        .toolbar(.hidden, for: .navigationBar)
++                        .navigationDestination(for: SettingsPage.self) { page in
++                            settingsPage(page)
++                        }
++                }
++            }
+         }
+         .onChange(of: openPage.wrappedValue, initial: true) { _, page in
+             guard let page else { return }
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+index 423d18f..061261e 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+@@ -1729,6 +1729,11 @@ final class FullKeyboardEngine {
+     @discardableResult // hex-pinyin
+     func rebuildLayout(cause: String, pinyinField: PinyinGestureField?) -> Bool { // hex-pinyin
+         modLayoutGeneration += 1 // hex-mod route2 baseline
++        // hex-mod route2 M1 F1: 几何（宽/姿态/方向）变化的重建前取消在途触摸，与 language
++        // didSet 的既有 cancelAllTouches 先例对齐；非几何重建（层切换等）不触碰触摸。
++        if layout.width != width || layout.posture != posture || layout.orientation != orientation {
++            cancelAllTouches()
++        }
+         if layout.layer != layerState.layer { flushCustomKeyMark() } // hex-pinyin
+         let previous = updatePinyinLayoutField(pinyinField) // hex-pinyin
+         layout = KeyboardLayout(
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 27474df..59fb9ab 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -459,6 +459,13 @@ final class FullKeyboardView: UIView {
+         max(0, min(lift, bounds.height - keysHeight))
+     }
+ 
++    // hex-mod route2 M1 F7: lift 面板 frame 统一由 layout metrics 推导（strip 底边以下
++    // 的键区矩形），后续模块（M2 T9 / M5-M8 lift 面板）只读此值，不再各算一份。
++    var modPanelFrame: CGRect {
++        let top = appliedLift + engine.layout.stripFrame.maxY
++        return CGRect(x: 0, y: top, width: bounds.width, height: max(0, bounds.height - top))
++    }
++
+     // hex-pinyin: the simulator snapshot fixture uses inner-display geometry when its surface is unavailable.
+     #if targetEnvironment(simulator)
+     var pinyinSnapshotScreenSize: CGSize?
+diff --git a/ios/project.yml b/ios/project.yml
+index c43362f..6b889ae 100644
+--- a/ios/project.yml
++++ b/ios/project.yml
+@@ -116,7 +116,7 @@ targets:
+         CURRENT_PROJECT_VERSION: 1
+         GENERATE_INFOPLIST_FILE: NO
+         MARKETING_VERSION: 9.0.0
+-        TARGETED_DEVICE_FAMILY: "1"
++        TARGETED_DEVICE_FAMILY: "1,2" # hex-mod route2 M1: Duo 展开全宽（通用 App），无此行内屏被系统缩放
+         OTHER_LDFLAGS: $(inherited) -weak_framework FoundationModels
+         OTHER_SWIFT_FLAGS: $(inherited) -Xfrontend -disable-autolink-framework -Xfrontend FoundationModels
+         PRODUCT_BUNDLE_IDENTIFIER: $(HEXPY_BUNDLE_PREFIX)
+@@ -182,7 +182,7 @@ targets:
+         CURRENT_PROJECT_VERSION: 1
+         GENERATE_INFOPLIST_FILE: NO
+         MARKETING_VERSION: 9.0.0
+-        TARGETED_DEVICE_FAMILY: "1"
++        TARGETED_DEVICE_FAMILY: "1,2" # hex-mod route2 M1: Duo 展开全宽（通用 App），无此行内屏被系统缩放
+         PRODUCT_BUNDLE_IDENTIFIER: $(HEXPY_BUNDLE_PREFIX).keyboard
+         PRODUCT_NAME: HEXKeyboard
+         SKIP_INSTALL: YES
+@@ -210,7 +210,7 @@ targets:
+         CURRENT_PROJECT_VERSION: 1
+         GENERATE_INFOPLIST_FILE: NO
+         MARKETING_VERSION: 9.0.0
+-        TARGETED_DEVICE_FAMILY: "1"
++        TARGETED_DEVICE_FAMILY: "1,2" # hex-mod route2 M1: Duo 展开全宽（通用 App），无此行内屏被系统缩放
+         PRODUCT_BUNDLE_IDENTIFIER: $(HEXPY_BUNDLE_PREFIX).widgets
+         PRODUCT_NAME: HEXWidgets
+         SKIP_INSTALL: YES
