@@ -33,6 +33,7 @@ nonisolated enum KeyboardLocalSettings {
         static let pinyinKeyboard = "exp.pinyinKeyboard"
         static let swipeMoreLanguages = "exp.swipeMoreLanguages"
         static let germanSpatialAutocorrect = "exp.germanSpatialAutocorrect"
+        static let spatialAutocorrect = "exp.spatialAutocorrect"
         static let emojiLetters = "exp.emojiLetters"
         static let deletesSwipedLetterByLetter = "exp.deletesSwipedLetterByLetter"
         static let bilingualCandidates = "exp.bilingualCandidates"

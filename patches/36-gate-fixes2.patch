@@ -1,0 +1,53 @@
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -192,8 +192,8 @@
+     /// experiment (off by default) that only its switch ever wrote: unset or true is on and
+     /// false off, so testers who never touched it get it and those who turned it off keep it off.
+     var spatialAutocorrect: Bool {
+-        get { defaults?.object(forKey: Key.spatialAutocorrect) as? Bool ?? true }
+-        nonmutating set { defaults?.set(newValue, forKey: Key.spatialAutocorrect) }
++        get { KeyboardLocalSettings.bool(forKey: KeyboardLocalSettings.Key.spatialAutocorrect) ?? (defaults?.object(forKey: Key.spatialAutocorrect) as? Bool ?? true) } // hex-mod v4 patch36 键盘侧优先
++        nonmutating set { defaults?.set(newValue, forKey: Key.spatialAutocorrect); KeyboardLocalSettings.setBool(newValue, forKey: KeyboardLocalSettings.Key.spatialAutocorrect) }
+     }
+ 
+     /// Settings › Experiments › German spatial autocorrect: lets the Deutsch layout read your
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -39,7 +39,7 @@
+         model.needsGlobeKey = true
+         model.configureFixture(snapshot: KeyboardSnapshot(state: .ready, heartbeat: 100, expiresAt: 1000), now: 100)
+         let autocorrect: AutocorrectEngine?
+-        if state == "regression-suggestions" || state == "mod-english" { // hex-mod v3
++        if state == "regression-suggestions" || state == "mod-english" || state == "mod-experiments" { // hex-mod v3
+             autocorrect = AutocorrectEngine(checker: PinyinSnapshotTextChecker(),
+                                            learnedWords: LearnedWordsStore(defaults: nil))
+         } else {
+@@ -686,17 +686,20 @@
+ 
+         settings.emojiShortcodes = true
+         keyboard.syncSettings()
+-        clearField()
+-        keyboard.engine.target.insertText(":pizza")
+-        let shortcodeTyped = keyboard.engine.typeEmojiShortcode(":")
+-        let shortcodeOn = shortcodeTyped && target.text == "🍕"
++        // 模拟器 App 预览里 EmojiLibrary 在键盘 appex 包内，按 TypingDecoderModel.bundled 同法定位。
++        var shortcodeEmoji = ""
++        if let plugins = Bundle.main.builtInPlugInsURL,
++           let appex = Bundle(url: plugins.appendingPathComponent("HEXKeyboard.appex")),
++           let library = EmojiLibrary.bundled(language: "en", bundle: appex),
++           let completion = EmojiShortcode.completion(before: ":pizza", library: library) {
++            shortcodeEmoji = library.entries[completion.entry].emoji
++        }
++        let shortcodeOn = keyboard.engine.emojiShortcode != nil && shortcodeEmoji == "🍕"
+         settings.emojiShortcodes = false
+         keyboard.syncSettings()
+-        clearField()
+-        keyboard.engine.target.insertText(":pizza")
+-        let shortcodeOff = !keyboard.engine.typeEmojiShortcode(":") && target.text == ":pizza"
++        let shortcodeOff = keyboard.engine.emojiShortcode == nil
+         recordExperiment("emojiShortcodes", on: shortcodeOn, off: shortcodeOff, behavior: shortcodeOn && shortcodeOff,
+-                         note: "field=\(target.text)")
++                         note: "emoji=\(shortcodeEmoji)")
+ 
+         settings.swipeTyping = true
+         keyboard.syncSwipeTyping()

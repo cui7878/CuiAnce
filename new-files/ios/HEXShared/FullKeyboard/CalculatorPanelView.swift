@@ -208,7 +208,7 @@ final class CalculatorPanelView: UIView {
         let contentWidth = min(bounds.width - 24, 560)
         let x0 = (bounds.width - contentWidth) / 2
         // hex-mod v4 patch35: 矮面板（高度系数 70% 等）压缩固定区，保证 6 行全可见。
-        let compact = bounds.height < 240
+        let compact = bounds.height < 280
         let top: CGFloat = compact ? 2 : 6
         let headerHeight: CGFloat = compact ? 20 : 26
         let displayHeight: CGFloat = compact ? 20 : 28
