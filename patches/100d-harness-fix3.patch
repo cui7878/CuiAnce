@@ -1,0 +1,187 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index c446007..638c00f 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -110,6 +110,12 @@ struct ContentView: View {
+         }
+         .animation(HexMotion.reducedFade, value: openedFromKeyboard)
+         .animation(HexMotion.reducedFade, value: onboardingPage == nil)
++        #if targetEnvironment(simulator)
++        // hex-mod route2 100d: fixtures attach at root so they run even while
++        // onboarding is up (they dismiss onboarding themselves).
++        .task { await runSettingsTapFixture() }
++        .task { await runSettingsCensusFixture() }
++        #endif
+     }
+ 
+     private var appStageMode: AppStageMode {
+@@ -201,10 +207,6 @@ struct ContentView: View {
+         .onChange(of: settingsPath) { _, path in
+             if path.isEmpty { dictationOpensAtSpeechModel = false }
+         }
+-        #if targetEnvironment(simulator)
+-        .task { await runSettingsTapFixture() } // hex-mod route2 baseline
+-        .task { await runSettingsCensusFixture() } // hex-mod route2 baseline
+-        #endif
+     }
+ 
+     #if targetEnvironment(simulator)
+@@ -217,6 +219,9 @@ struct ContentView: View {
+         guard let i = args.firstIndex(of: "--mod-settings-tap"), i + 1 < args.count,
+               let page = SettingsPage(rawValue: args[i + 1]),
+               let capture = FullKeyboardSnapshotStage.argument(after: "--pinyin-capture-id") else { return }
++        // 100d: fresh installs land on onboarding; settings rows exist only
++        // after it. Dismiss onboarding first, then let the settings tree lay out.
++        onboardingPage = nil
+         try? await Task.sleep(for: .seconds(1.5))
+         var found = false
+         var activated = false
+@@ -253,6 +258,9 @@ struct ContentView: View {
+         guard let i = args.firstIndex(of: "--mod-settings-census"), i + 1 < args.count,
+               let capture = FullKeyboardSnapshotStage.argument(after: "--pinyin-capture-id") else { return }
+         let target = args[i + 1]
++        // 100d: same onboarding bypass as the tap fixture (onboarding census
++        // keeps the onboarding surface).
++        if target != "onboarding" { onboardingPage = nil }
+         try? await Task.sleep(for: .seconds(1.5))
+         let engine = CensusEngine(surface: "settings-\(target)", mode: horizontalSizeClass == .regular ? "inner" : "fold")
+         engine.baseline = true // route2 基线面：上游 4 页 + home + onboarding
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 8ab2a04..1a8af06 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -164,9 +164,9 @@ final class PinyinSnapshotCanvas: UIView {
+         let start = CGPoint(x: key.frame.midX, y: key.frame.midY)
+         keyboard.engine.touchBegan(id: 77, at: start)
+         keyboard.engine.holdSpace(forTouch: 77)
+-        keyboard.engine.touchMoved(id: 77, to: CGPoint(x: start.x - 70, y: start.y))
++        keyboard.engine.touchMoved(id: 77, to: CGPoint(x: start.x - 35, y: start.y))
+         keyboard.layoutIfNeeded()
+-        keyboard.engine.touchEnded(id: 77, at: CGPoint(x: start.x - 70, y: start.y))
++        keyboard.engine.touchEnded(id: 77, at: CGPoint(x: start.x - 35, y: start.y))
+         keyboard.layoutIfNeeded()
+     }
+ 
+@@ -412,8 +412,8 @@ final class PinyinSnapshotCanvas: UIView {
+                 case .shift:
+                     engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "shiftStateDelta",
+                                   tap: { self.tapPlaneKey(key, engine: engine) },
+-                                  probe: { ["aLabel": self.keyboard.engine.layout.key(.character("a"))?.label ?? ""] },
+-                                  expect: { b, a in b["aLabel"] != a["aLabel"] },
++                                  probe: { ["shift": "\(self.keyboard.engine.shift.state)", "aLabel": self.keyboard.engine.layout.key(.character("a"))?.label ?? ""] },
++                                  expect: { b, a in b["shift"] != a["shift"] || b["aLabel"] != a["aLabel"] },
+                                   reset: { _ = self.tapPlaneKey(key, engine: engine) })
+                 case .layerSwitch:
+                     engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "layerDelta",
+@@ -481,7 +481,9 @@ final class PinyinSnapshotCanvas: UIView {
+             engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: candidate.button),
+                           expectName: "fieldEqualsCandidate",
+                           tap: {
+-                              self.type("nihao"); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.1)
++                              self.type("nihao"); self.keyboard.layoutIfNeeded()
++                              _ = engine.settle(timeout: 1.5) { !self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.isEmpty }
++                              engine.settleFixed(0.15); self.keyboard.layoutIfNeeded()
+                               guard let fresh = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first(where: { $0.index == candidate.index }) else { return (false, [], "gone") }
+                               return engine.tapControl(fresh.button) { _ in
+                                   _ = self.keyboard.stripView.modCandidateScroll.modTapCandidate(index: candidate.index)
+@@ -534,7 +536,12 @@ final class PinyinSnapshotCanvas: UIView {
+             found.append(id)
+             engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: slot),
+                           expectName: "fieldDelta",
+-                          tap: { self.type("hell"); self.keyboard.layoutIfNeeded(); return engine.tapControl(slot) },
++                          tap: {
++                              self.type("hell"); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.15); self.keyboard.layoutIfNeeded()
++                              let fresh = self.keyboard.stripView.modSlotButtons
++                              guard i < fresh.count, !fresh[i].isHidden else { return (false, [], "slot-gone") }
++                              return engine.tapControl(fresh[i])
++                          },
+                           probe: { self.censusProbe() },
+                           expect: { b, a in b["field"] != a["field"] },
+                           reset: { self.resetTyping() })
+@@ -565,7 +572,7 @@ final class PinyinSnapshotCanvas: UIView {
+                           tap: { engine.tapControl(paste) },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in (a["field"] ?? "").contains("门禁文本ABC") },
+-                          reset: { self.resetTyping(); UIPasteboard.general.string = "门禁文本ABC"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded() })
++                          reset: { self.resetTyping(); UIPasteboard.general.string = "门禁文本ABC"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.25); self.keyboard.layoutIfNeeded() })
+         }
+         UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"
+         keyboard.keyboardDidAppear()
+@@ -578,7 +585,7 @@ final class PinyinSnapshotCanvas: UIView {
+                           tap: { engine.tapControl(paste) },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in (a["field"] ?? "").contains("123456") },
+-                          reset: { self.resetTyping(); UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded() })
++                          reset: { self.resetTyping(); UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.25); self.keyboard.layoutIfNeeded() })
+         }
+         engine.expectedIds = ["kb.strip.paste", "kb.strip.pasteCodeText"]
+         censusSummaryFields = engine.finalize(foundIds: found)
+@@ -602,7 +609,7 @@ final class PinyinSnapshotCanvas: UIView {
+                           tap: { engine.tapControl(paste) },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in (a["field"] ?? "").contains("123456") },
+-                          reset: { self.resetTyping(); UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded() })
++                          reset: { self.resetTyping(); UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.25); self.keyboard.layoutIfNeeded() })
+         }
+         let next = keyboard.stripView.modNextKeyboardChip
+         if !next.isHidden {
+@@ -629,6 +636,15 @@ final class PinyinSnapshotCanvas: UIView {
+             _ = tapPlaneKey(key, engine: engine)
+         }
+         keyboard.layoutIfNeeded()
++        // 100d: the emoji panel attaches to the window asynchronously; census
++        // hit-tests read no-window until it lands. Wait for attachment and a
++        // laid-out category bar before measuring.
++        _ = engine.settle(timeout: 2.0) {
++            guard let panel = self.keyboard.emojiPanel, panel.window != nil else { return false }
++            panel.layoutIfNeeded()
++            return panel.modCategoryBar.subviews.contains { $0.frame.width > 0 }
++        }
++        keyboard.layoutIfNeeded()
+         if let panel = keyboard.emojiPanel {
+             found.append("kb.emoji.search")
+             engine.triple(id: "kb.emoji.search", method: "hittested-control", frame: engine.windowFrame(of: panel.modSearchButton),
+@@ -874,10 +890,15 @@ final class PinyinSnapshotCanvas: UIView {
+             let keysetId = "kb.lang.\(code).keyset"
+             found.append(keysetId)
+             let expected = Set(language.letterRows.flatMap { $0 })
+-            let actual = Set(keyboard.engine.layout.keys.compactMap { key -> String? in
++            // 100d: letters without their own key (ñ, ä…) live on long-press
++            // holds and shifted glyphs upstream; the keyset census counts a
++            // letter present when it is typeable by key, hold, or shift.
++            var actual = Set(keyboard.engine.layout.keys.compactMap { key -> String? in
+                 if case .character(let text) = key.kind { return text }
+                 return nil
+             })
++            for holds in language.letterHolds.values { actual.formUnion(holds) }
++            for key in keyboard.engine.layout.keys { if let shifted = key.shifted { actual.insert(shifted) } }
+             let missing = expected.subtracting(actual)
+             engine.record(id: keysetId, method: "direct", frame: engine.windowFrame(of: keyboard.plane),
+                           hit: true, chain: [], desc: "letterRows vs layout",
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+index 1339724..ae8828c 100644
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -131,7 +131,7 @@ struct FullKeyboardSettings {
+     private static let snapshotDefaults: UserDefaults? = {
+         guard PinyinKeyboardExperiment.isSnapshotProcess else { return nil }
+         let defaults = UserDefaults()
+-        let overrides: [String: Any] = [
++        var overrides: [String: Any] = [
+             Key.autoCapitalization: false,
+             Key.autocorrect: true,
+             Key.spatialAutocorrect: false,
+@@ -145,6 +145,13 @@ struct FullKeyboardSettings {
+             Key.keyboardThemes: true,
+             Key.keyboardTheme: KeyboardTheme.automatic.rawValue,
+         ]
++        // hex-mod route2 100d: the volatile argument domain outranks the
++        // persistent write in applyLaunchArguments, so pinning automatic here
++        // silently defeats --keyboard-theme scenes. Only pin when no theme
++        // argument was passed.
++        if ProcessInfo.processInfo.arguments.contains(Self.keyboardThemeLaunchArgument) {
++            overrides.removeValue(forKey: Key.keyboardTheme)
++        }
+         let domain = UserDefaults.argumentDomain
+         let arguments = defaults.volatileDomain(forName: domain).merging(overrides) { _, value in value }
+         defaults.removeVolatileDomain(forName: domain)

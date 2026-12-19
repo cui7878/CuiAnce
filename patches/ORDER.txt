@@ -1,6 +1,7 @@
 100-harness-baseline.patch
 100b-harness-fix1.patch
 100c-harness-fix2.patch
+100d-harness-fix3.patch
 101-m1-duo.patch
 102-m2-foldforms.patch
 103-m3-pinyin.patch

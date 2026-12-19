@@ -244,7 +244,7 @@ for _mode in ("inner", "fold"):
          f"field={_g.get('fieldText')!r} expected={_expected!r} hi={_hi} row={_g.get('spaceHighlightBeforeLiftRow')}")
     _g = geo(f"kb-space-cursor-{_mode}")
     gate(f"space-cursor-{_mode}",
-         _g.get("fieldText") == "你好世界" and (_g.get("cursorLocation") or 99) < 4
+         _g.get("fieldText") == "你好世界" and (_g.get("cursorLocation") if _g.get("cursorLocation") is not None else 99) < 4
          and img(f"kb-space-cursor-{_mode}.png") is not None,
          f"field={_g.get('fieldText')!r} cursor={_g.get('cursorLocation')}")
 
