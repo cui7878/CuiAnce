@@ -1,0 +1,2014 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index 8d5f366..10a6db6 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -36,6 +36,7 @@ struct ContentView: View {
+     @Environment(\.openURL) private var openURL
+     @Environment(\.scenePhase) private var scenePhase
+     @Environment(\.accessibilityReduceMotion) private var reduceMotion
++    @Environment(\.horizontalSizeClass) private var horizontalSizeClass // hex-mod route2 baseline: 普查内屏/折叠判定
+     @Bindable var dictation: DictationController
+     @Binding var openedFromKeyboard: Bool
+     @Binding var showSetup: Bool
+@@ -200,8 +201,245 @@ struct ContentView: View {
+         .onChange(of: settingsPath) { _, path in
+             if path.isEmpty { dictationOpensAtSpeechModel = false }
+         }
++        #if targetEnvironment(simulator)
++        .task { await runSettingsTapFixture() } // hex-mod route2 baseline
++        .task { await runSettingsCensusFixture() } // hex-mod route2 baseline
++        #endif
+     }
+ 
++    #if targetEnvironment(simulator)
++    /// hex-mod route2 baseline: 设置行点击门——启动参数 --mod-settings-tap <page>
++    /// 时，经无障碍激活真实点按该设置行，记录点按前后的 settingsPath 并
++    /// 写 pinyin-snapshot.json 供门禁断言（内屏分栏与折叠单栏各跑一遍）。
++    @MainActor
++    private func runSettingsTapFixture() async {
++        let args = ProcessInfo.processInfo.arguments
++        guard let i = args.firstIndex(of: "--mod-settings-tap"), i + 1 < args.count,
++              let page = SettingsPage(rawValue: args[i + 1]),
++              let capture = FullKeyboardSnapshotStage.argument(after: "--pinyin-capture-id") else { return }
++        try? await Task.sleep(for: .seconds(1.5))
++        var found = false
++        var activated = false
++        var rowHeight = 0.0
++        if let window = UIApplication.shared.connectedScenes
++            .compactMap({ $0 as? UIWindowScene }).first?.windows.first,
++           let element = Self.findAccessibilityElement(id: "settings-row-\(page.rawValue)", in: window) {
++            found = true
++            rowHeight = Double(element.accessibilityFrame.height)
++            activated = element.accessibilityActivate()
++        }
++        try? await Task.sleep(for: .seconds(0.8))
++        let metadata: [String: Any] = [
++            "capture": capture,
++            "settingsTapPage": page.rawValue,
++            "settingsTapFound": found,
++            "settingsTapActivated": activated,
++            "settingsRowHeight": rowHeight,
++            "settingsPathAfter": settingsPath.map(\.rawValue),
++            "settingsRegularWidth": horizontalSizeClass == .regular,
++        ]
++        if let data = try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]),
++           let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
++            try? data.write(to: docs.appendingPathComponent("pinyin-snapshot.json"))
++        }
++    }
++
++    /// hex-mod route2 baseline: 主 App 全量普查（基线面，AX 枚举+激活）——
++    /// --mod-settings-census <dictation|keyboard|privacy|experiments|transfer|home|onboarding>。
++    /// 逐项三连激活：开关翻转后复位、导航后回退；滚动枚举防漏行。
++    @MainActor
++    private func runSettingsCensusFixture() async {
++        let args = ProcessInfo.processInfo.arguments
++        guard let i = args.firstIndex(of: "--mod-settings-census"), i + 1 < args.count,
++              let capture = FullKeyboardSnapshotStage.argument(after: "--pinyin-capture-id") else { return }
++        let target = args[i + 1]
++        try? await Task.sleep(for: .seconds(1.5))
++        let engine = CensusEngine(surface: "settings-\(target)", mode: horizontalSizeClass == .regular ? "inner" : "fold")
++        engine.baseline = true // route2 基线面：上游 4 页 + home + onboarding
++        if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first {
++            engine.rootView = window
++        }
++        if target == "onboarding" {
++            onboardingPage = .setup
++            try? await Task.sleep(for: .seconds(1.0))
++            await censusOnboarding(engine: engine)
++        } else if target == "home" {
++            settingsPath = []
++            try? await Task.sleep(for: .seconds(0.8))
++            await censusAxPage(engine: engine, pageName: "home", restore: { self.settingsPath = [] })
++        } else if let page = SettingsPage(rawValue: target) {
++            settingsPath = [page]
++            try? await Task.sleep(for: .seconds(1.0))
++            await censusAxPage(engine: engine, pageName: page.rawValue, restore: { self.settingsPath = [page] })
++        } else {
++            engine.recordMissing(id: "settings.\(target)", detail: "unknown census page")
++        }
++        let summary = engine.finalize(foundIds: engine.recordedIdsList)
++        var metadata: [String: Any] = [
++            "capture": capture,
++            "censusItems": engine.items,
++            "censusSummary": summary,
++            "censusSurface": engine.surface,
++            "censusMode": engine.mode,
++            "censusBaseline": engine.baseline,
++            "settingsPathAfter": settingsPath.map(\.rawValue),
++            "settingsRegularWidth": horizontalSizeClass == .regular,
++        ]
++        metadata["fieldText"] = ""
++        if let data = try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]),
++           let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
++            try? data.write(to: docs.appendingPathComponent("pinyin-snapshot.json"))
++        }
++    }
++
++    @MainActor
++    private func censusAxPage(engine: CensusEngine, pageName: String, restore: @escaping () -> Void) async {
++        var seen: [String: Int] = [:]
++        var processed = Set<String>()
++        for scrollStep in 0...4 {
++            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first else { break }
++            let elements = Self.collectAxElements(in: window)
++            for element in elements {
++                let label = element.accessibilityLabel ?? ""
++                if label.isEmpty { continue }
++                let base = "settings.\(pageName).\(CensusEngine.slug(label))"
++                let count = seen[base, default: 0]
++                seen[base] = count + 1
++                let id = count == 0 ? base : "\(base).\(count)"
++                if processed.contains(id) { continue }
++                processed.insert(id)
++                await censusAxElement(engine: engine, id: id, label: label, restore: restore)
++            }
++            // 滚动一屏再枚举（SwiftUI List 只暴露可见行）。
++            if let scroll = Self.firstScrollView(in: window) {
++                let maxOffset = max(0, scroll.contentSize.height - scroll.bounds.height)
++                let next = min(maxOffset, scroll.contentOffset.y + scroll.bounds.height * 0.8)
++                if next <= scroll.contentOffset.y + 1 { break }
++                scroll.setContentOffset(CGPoint(x: 0, y: next), animated: false)
++                try? await Task.sleep(for: .seconds(0.4))
++            } else { break }
++            _ = scrollStep
++        }
++        restore()
++    }
++
++    @MainActor
++    private func censusAxElement(engine: CensusEngine, id: String, label: String, restore: @escaping () -> Void) async {
++        var successes = 0
++        var lastDetail = ""
++        var frame: [Double] = [0, 0, 0, 0]
++        for _ in 0..<3 {
++            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first,
++                  let element = Self.findAxElement(label: label, in: window) else {
++                lastDetail = "element gone"
++                continue
++            }
++            let f = element.accessibilityFrame
++            frame = [Double(f.minX), Double(f.minY), Double(f.width), Double(f.height)]
++            let beforeValue = element.accessibilityValue ?? ""
++            let beforePath = settingsPath.map(\.rawValue).joined(separator: "/")
++            let beforeLabel = element.accessibilityLabel ?? ""
++            let toggleLike = beforeValue == "1" || beforeValue == "0"
++            let activated = element.accessibilityActivate()
++            try? await Task.sleep(for: .seconds(0.35))
++            let afterPath = settingsPath.map(\.rawValue).joined(separator: "/")
++            let after = Self.findAxElement(label: label, in: window)
++            let afterValue = after?.accessibilityValue ?? ""
++            let afterLabel = after?.accessibilityLabel ?? ""
++            let responded = activated && (afterValue != beforeValue || afterPath != beforePath || afterLabel != beforeLabel || after == nil)
++            if responded { successes += 1 }
++            lastDetail = "value \(beforeValue)->\(afterValue) path \(beforePath)->\(afterPath)"
++            // 复位：开关翻回、导航回退。
++            if toggleLike, let again = Self.findAxElement(label: label, in: window) {
++                _ = again.accessibilityActivate()
++                try? await Task.sleep(for: .seconds(0.25))
++            }
++            if settingsPath.map(\.rawValue).joined(separator: "/") != beforePath {
++                restore()
++                try? await Task.sleep(for: .seconds(0.4))
++            }
++        }
++        engine.record(id: id, method: "ax-activate", frame: frame, hit: successes > 0 || frame[2] > 0,
++                      chain: [], desc: label, tapped: true, responded: successes == 3,
++                      expectName: "axActivateResponds", detail: lastDetail,
++                      attempts: 3, successes: successes, failKind: successes == 3 ? nil : (successes == 0 ? "swallowed" : "wrong"))
++    }
++
++    @MainActor
++    private func censusOnboarding(engine: CensusEngine) async {
++        var found: [String] = []
++        for step in 0..<8 {
++            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first else { break }
++            let labels = Self.collectAxElements(in: window).compactMap { $0.accessibilityLabel }
++            let id = "onboarding.step.\(step)"
++            found.append(id)
++            let advance = ["Continue", "Next", "Get started", "Allow", "Done", "继续", "下一步", "开始", "完成"]
++            guard let buttonLabel = labels.first(where: { advance.contains($0) }),
++                  let element = Self.findAxElement(label: buttonLabel, in: window) else {
++                engine.recordMissing(id: id, detail: "no advance button; labels=\(labels.prefix(6).joined(separator: "|"))")
++                break
++            }
++            let before = labels.joined(separator: "|")
++            _ = element.accessibilityActivate()
++            try? await Task.sleep(for: .seconds(0.6))
++            let afterLabels = Self.collectAxElements(in: window).compactMap { $0.accessibilityLabel }
++            let advanced = afterLabels.joined(separator: "|") != before || onboardingPage == nil
++            engine.record(id: id, method: "ax-activate", frame: [0, 0, 0, 0], hit: true, chain: [],
++                          desc: buttonLabel, tapped: true, responded: advanced,
++                          expectName: "onboardingAdvances", detail: "button=\(buttonLabel)",
++                          attempts: 1, successes: advanced ? 1 : 0, failKind: advanced ? nil : "swallowed")
++            if onboardingPage == nil { break }
++        }
++        engine.expectedIds = found
++    }
++
++    @MainActor
++    private static func collectAxElements(in root: UIView) -> [NSObject] {
++        var out: [NSObject] = []
++        func walk(_ object: NSObject) {
++            let traits = object.accessibilityTraits
++            let actionable = traits.contains(.button) || traits.contains(.link) || traits.contains(.adjustable)
++                || object.accessibilityValue != nil
++            if actionable, let label = object.accessibilityLabel, !label.isEmpty {
++                out.append(object)
++            }
++            for child in object.accessibilityElements ?? [] { walk(child as NSObject) }
++        }
++        walk(root)
++        return out
++    }
++
++    @MainActor
++    private static func findAxElement(label: String, in root: UIView) -> NSObject? {
++        collectAxElements(in: root).first { ($0.accessibilityLabel ?? "") == label }
++    }
++
++    @MainActor
++    private static func firstScrollView(in view: UIView) -> UIScrollView? {
++        if let scroll = view as? UIScrollView, scroll.contentSize.height > scroll.bounds.height { return scroll }
++        for subview in view.subviews {
++            if let found = firstScrollView(in: subview) { return found }
++        }
++        return nil
++    }
++
++    @MainActor
++    private static func findAccessibilityElement(id: String, in root: UIView) -> NSObject? {
++        func search(_ object: NSObject) -> NSObject? {
++            if object.accessibilityIdentifier == id { return object }
++            for child in object.accessibilityElements ?? [] {
++                if let hit = search(child as NSObject) { return hit }
++            }
++            return nil
++        }
++        if let hit = search(root) { return hit }
++        for subview in root.subviews {
++            if let hit = findAccessibilityElement(id: id, in: subview) { return hit }
++        }
++        return nil
++    }
++    #endif
++
+     private var setupIsShowing: Bool {
+         scenePhase == .active && (settingsPath.isEmpty || showSetup)
+     }
+@@ -265,6 +503,7 @@ struct ContentView: View {
+                             SettingsLinkLabel(title: page.title, icon: page.icon)
+                         }
+                         .buttonStyle(.plain)
++                        .accessibilityIdentifier("settings-row-\(page.rawValue)") // hex-mod route2 baseline: 设置行点击门定位
+                     }
+                 }
+                 .padding(.top, 8)
+diff --git a/ios/HEXMobile/PinyinSnapshotFixture.swift b/ios/HEXMobile/PinyinSnapshotFixture.swift
+index c6f48af..461261a 100644
+--- a/ios/HEXMobile/PinyinSnapshotFixture.swift
++++ b/ios/HEXMobile/PinyinSnapshotFixture.swift
+@@ -10,10 +10,53 @@ final class PinyinSnapshotTarget: KeyboardTextTarget {
+     }
+ 
+     var text: String { field.text }
++    var cursorLocation: Int { field.cursorIndex } // hex-mod route2 baseline: 空格光标门
+     var keyboardAppearance: UIKeyboardAppearance? { field.keyboardAppearance }
+     var autocapitalizationType: UITextAutocapitalizationType? { UITextAutocapitalizationType.none }
+-    var keyboardType: UIKeyboardType? { .default }
+-    var returnKeyType: UIReturnKeyType? { .default }
++    // hex-mod route2 baseline: --mod-field-type number|password|email|url|code
++    // 设定宿主字段类型（GAP-12：数字 handOff / 敏感字段 / 附加键）。
++    var keyboardType: UIKeyboardType? {
++        switch Self.fieldKindArg {
++        case "number": return .numberPad
++        case "email": return .emailAddress
++        case "url": return .URL
++        case "code": return .numberPad
++        default: return .default
++        }
++    }
++    var textContentType: UITextContentType? {
++        switch Self.fieldKindArg {
++        case "password": return .password
++        case "code": return .oneTimeCode
++        case "email": return .emailAddress
++        case "url": return .URL
++        default: return nil
++        }
++    }
++    var isSecureTextEntry: Bool? { Self.fieldKindArg == "password" }
++    static var fieldKindArg: String {
++        let args = ProcessInfo.processInfo.arguments
++        guard let i = args.firstIndex(of: "--mod-field-type"), i + 1 < args.count else { return "" }
++        return args[i + 1]
++    }
++    // hex-mod route2 baseline: --mod-return-key <type> 设定宿主
++    // returnKeyType，供回车 10 态门禁截图（缺省 .default）。
++    var returnKeyType: UIReturnKeyType? {
++        let args = ProcessInfo.processInfo.arguments
++        guard let i = args.firstIndex(of: "--mod-return-key"), i + 1 < args.count else { return .default }
++        switch args[i + 1] {
++        case "send": return .send
++        case "search": return .search
++        case "go": return .go
++        case "done": return .done
++        case "join": return .join
++        case "route": return .route
++        case "emergency": return .emergencyCall
++        case "next": return .next
++        case "continue": return .continue
++        default: return .default
++        }
++    }
+     var smartQuotesType: UITextSmartQuotesType? { nil }
+     var smartDashesType: UITextSmartDashesType? { nil }
+     var documentContextAfterInput: String? { field.documentContextAfterInput }
+@@ -64,6 +107,9 @@ final class PinyinSnapshotEngine: PinyinEngine {
+         case "nihao": return ["你好", "你", "拟"]
+         case "hao": return ["好", "号", "浩"]
+         case "m": return ["吗", "么", "没", "嘛"]
++        // hex-mod route2 baseline: B1 拼音全流程 fixture 候选（目标词居首）。
++        case "shijie": return ["世界", "时节"]
++        case "jie": return ["界", "节", "接"]
+         default: return []
+         }
+     }
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 42eac7e..8d5d3d5 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -13,6 +13,12 @@ struct PinyinSnapshotStage: UIViewRepresentable {
+     func updateUIView(_ view: PinyinSnapshotCanvas, context: Context) {}
+ }
+ 
++// hex-mod route2 baseline (M0): 上游舞台 + 基线普查 harness。产品行为零改动：
++// 本文件仅模拟器构建包含，全部场景由 --snap-state full-keyboard-pinyin-mod-*
++// 与 --mod-* 启动参数触发；普查面只用上游已有入口（keys/中文候选/languages/
++// behavior/panels 表情·语音·菜单/条带芯片/回车 10 态/字段面/timing/拼音流程/
++// 收起/语音两态/听写 replay/CPU 循环）。mod 专属面（kbsettings/strip 工具/
++// 计算器/剪贴板历史/翻译/跨屏/T9/双语）不在基线，随各模块叠加。
+ @MainActor
+ final class PinyinSnapshotCanvas: UIView {
+     private let state: String
+@@ -28,6 +34,10 @@ final class PinyinSnapshotCanvas: UIView {
+     private var lastGeometry: Data?
+     private var appliedScenario = false
+     private var laterPageCandidateVisible = false
++    // hex-mod route2 baseline: 普查引擎与流程 geo 字段袋。
++    private var census: CensusEngine?
++    private var censusSummaryFields: [String: Any] = [:]
++    private var flowFields: [String: Any] = [:]
+     private var updatingPreferredHeight = false
+ 
+     init(state: String, dark: Bool) {
+@@ -38,7 +48,10 @@ final class PinyinSnapshotCanvas: UIView {
+         model.needsGlobeKey = true
+         model.configureFixture(snapshot: KeyboardSnapshot(state: .ready, heartbeat: 100, expiresAt: 1000), now: 100)
+         let autocorrect: AutocorrectEngine?
+-        if state == "regression-suggestions" {
++        // hex-mod route2 baseline: 英文行为面（behavior-typing/english/条带与
++        // 候选普查的英文建议段）需要纠错引擎，基线 harness 显式开启。
++        if state == "regression-suggestions" || state == "mod-english" || state == "mod-behavior-typing"
++            || state == "mod-census-strip" || state == "mod-census-strip-code" || state == "mod-census-candidates" {
+             autocorrect = AutocorrectEngine(checker: PinyinSnapshotTextChecker(),
+                                            learnedWords: LearnedWordsStore(defaults: nil))
+         } else {
+@@ -46,7 +59,7 @@ final class PinyinSnapshotCanvas: UIView {
+         }
+         keyboard = FullKeyboardView(model: model, target: target, autocorrect: autocorrect)
+         if autocorrect != nil { keyboard.engine.autocorrect.setVocabulary([]) }
+-        let language: KeyboardLanguage = state.hasPrefix("regression-") ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin
++        let language: KeyboardLanguage = state.hasPrefix("regression-") || state == "mod-english" || state == "mod-behavior-typing" ? FullKeyboardSnapshotStage.layout : .simplifiedPinyin // hex-mod route2 baseline
+         keyboard.languageOverride = language
+         keyboard.letterLayoutOverride = language.defaultLetterLayout
+         keyboard.hexPlacementOverride = .stripTrailing
+@@ -125,6 +138,11 @@ final class PinyinSnapshotCanvas: UIView {
+             setNeedsLayout()
+         }
+         writeGeometry(scale: scale)
++        // hex-mod route2 baseline: 模型同步（录音面板/预览显隐）在布局后异步
++        // 落定，延迟重写几何以捕获落定后的状态（writeGeometry 自带去重）。
++        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
++            self?.writeGeometry(scale: scale)
++        }
+     }
+ 
+     private func tap(_ kind: KeyKind) {
+@@ -140,9 +158,29 @@ final class PinyinSnapshotCanvas: UIView {
+         for letter in text { tap(.character(String(letter))) }
+     }
+ 
++    // hex-mod route2 baseline: 空格长按滑动移光标（无候选时原版触控板路径）。
++    private func spaceCursorSwipe() {
++        guard let key = keyboard.engine.layout.key(.space) else { return }
++        let start = CGPoint(x: key.frame.midX, y: key.frame.midY)
++        keyboard.engine.touchBegan(id: 77, at: start)
++        keyboard.engine.holdSpace(forTouch: 77)
++        keyboard.engine.touchMoved(id: 77, to: CGPoint(x: start.x - 70, y: start.y))
++        keyboard.layoutIfNeeded()
++        keyboard.engine.touchEnded(id: 77, at: CGPoint(x: start.x - 70, y: start.y))
++        keyboard.layoutIfNeeded()
++    }
++
+     private func applyScenario() {
+         let engine = keyboard.engine
+-        switch state {
++        // hex-mod route2 baseline: 语音场景间设置会持久化进容器，非语音场景
++        // 复位直达上屏模式，避免预览态泄漏到其他场景几何。
++        if !state.contains("voice") {
++            keyboard.model.liveText.begin(showsPreview: false, typesIntoField: true)
++        }
++        // 场景名可带 -dark 后缀（深色外观由外层 preferredColorScheme 决定，
++        // FullKeyboardSnapshotStage 已剥离后缀并传 dark，此处再剥一层防直达）。
++        let scenario = state.hasSuffix("-dark") ? String(state.dropLast("-dark".count)) : state
++        switch scenario {
+         case "idle", "regression-english":
+             break
+         case "composing", "expanded", "expanded-paged":
+@@ -173,9 +211,888 @@ final class PinyinSnapshotCanvas: UIView {
+             keyboard.openEmojiPanel()
+         case "regression-suggestions":
+             type("hell")
++        // hex-mod route2 baseline: 基线门禁场景（上游入口）。
++        case "mod-typing":
++            type("nihao")
++        case "mod-english":
++            type("hell")
++        case "mod-idle":
++            break
++        case "mod-cand-retype":
++            type("nihao")
++            tap(.delete)
++            tap(.delete)
++            type("ma")
++        case "mod-code":
++            keyboard.keyboardDidAppear()
++        case "mod-dictation":
++            runDictationReplay()
++        case "mod-typing-loop":
++            runTypingLoop()
++        case "mod-dictation-loop":
++            runDictationLoop()
++        case "mod-return-send":
++            type("nihao")
++        case "mod-return-commit":
++            type("nihao")
++            tap(.returnKey)
++        case "mod-return-behavior":
++            type("nihao")
++            tap(.space)
++            tap(.returnKey)
++            flowFields["returnFieldAfter"] = target.text
++        case "mod-voice-bar":
++            runVoiceScene(preview: false, words: true)
++        case "mod-voice-preview":
++            runVoiceScene(preview: true, words: false)
++        case "mod-voice-preview-words":
++            runVoiceScene(preview: true, words: true)
++        case "mod-space-cursor":
++            type("nihao")
++            tap(.space)
++            type("shijie")
++            tap(.space)
++            keyboard.layoutIfNeeded()
++            spaceCursorSwipe()
++        case "mod-theme-held":
++            if let key = keyboard.engine.layout.key(.character("g")) {
++                keyboard.engine.touchBegan(id: 9, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
++                keyboard.layoutIfNeeded()
++            }
++        case "mod-census-keys":
++            runCensusKeys()
++        case "mod-census-strip":
++            runCensusStrip()
++        case "mod-census-strip-code":
++            runCensusStripCode()
++        case "mod-census-candidates":
++            runCensusCandidates()
++        case "mod-census-panels":
++            runCensusPanels()
++        case "mod-census-timing":
++            runCensusTiming()
++        case "mod-census-languages":
++            runCensusLanguages()
++        case "mod-behavior-typing":
++            runBehaviorTyping()
++        case "mod-behavior-pinyin":
++            runBehaviorPinyin()
++        case "mod-behavior-korean":
++            runBehaviorKorean()
++        case "mod-behavior-fields":
++            runBehaviorFields()
++        case "mod-pinyin-flow":
++            runPinyinFlow()
++        case "mod-hide-keyboard":
++            runHideKeyboard()
+         default:
+-            preconditionFailure("Unknown keyboard snapshot: \(state)")
++            // hex-mod route2 baseline: 未知场景不崩溃——产出空普查由
++            // EXPECTED_MIN 判红（新 state 未实现不许留崩溃路径）。
++            let engine = makeCensus(surface: scenario)
++            engine.recordMissing(id: "scenario.\(scenario)", detail: "unknown snapshot state")
++            censusSummaryFields = engine.finalize(foundIds: [])
++        }
++    }
++
++    // MARK: - hex-mod route2 baseline 普查（只用上游已有入口）
++
++    private func makeCensus(surface: String, baseline: Bool = true) -> CensusEngine {
++        let mode = substitutesInnerGeometry ? "inner" : "fold"
++        let engine = CensusEngine(surface: surface, mode: mode)
++        engine.baseline = baseline
++        engine.rootView = keyboard
++        engine.layoutGeneration = { [weak self] in self?.keyboard.engine.modLayoutGeneration ?? -1 }
++        census = engine
++        return engine
++    }
++
++    private func censusProbe() -> [String: String] {
++        [
++            "field": target.text,
++            "composing": "\(keyboard.engine.isComposingPinyin)",
++            "cand": "\(keyboard.engine.pinyin.candidates?.itemCount ?? 0)",
++            "panel": keyboard.modVisiblePanelName,
++            "hideReq": "\(keyboard.modHideKeyboardRequests)",
++            "layer": "\(keyboard.engine.layout.layer)",
++            "recording": "\(keyboard.showsRecording)",
++            "slots": keyboard.modSuggestionTexts.joined(separator: "|"),
++        ]
++    }
++
++    private func resetTyping() {
++        keyboard.engine.cancelAllTouches()
++        var guardCount = 0
++        while keyboard.engine.isComposingPinyin && guardCount < 16 {
++            tap(.delete)
++            guardCount += 1
++        }
++        clearField()
++        keyboard.layoutIfNeeded()
++    }
++
++    private func closePanels() {
++        keyboard.closeEmojiPanel()
++        keyboard.dismissStyleMenu()
++        keyboard.layoutIfNeeded()
++    }
++
++    /// 平面键坐标注入：window hitTest 落点须在 plane 内，再经引擎真实触摸。
++    private func tapPlaneKey(_ key: KeyboardKey, engine: CensusEngine) -> (hit: Bool, chain: [String], desc: String) {
++        keyboard.layoutIfNeeded()
++        let local = CGPoint(x: key.frame.midX, y: key.frame.midY)
++        let point = keyboard.plane.convert(local, to: nil)
++        let check = engine.hitCheck(target: keyboard.plane, point: point)
++        guard check.ok else { return (false, check.chain, check.desc) }
++        keyboard.engine.touchBegan(id: 42, at: local)
++        keyboard.engine.touchEnded(id: 42, at: local)
++        keyboard.layoutIfNeeded()
++        return (true, check.chain, check.desc)
++    }
++
++    private func keyId(_ key: KeyboardKey) -> String {
++        switch key.kind {
++        case .character(let text): return "kb.key.\(text)"
++        case .shift: return "kb.key.shift.tap"
++        case .layerSwitch(let layer): return "kb.key.layer.\(layer)"
++        case .delete: return "kb.key.delete.tap"
++        case .space: return "kb.key.space.tap"
++        case .custom: return "kb.key.custom.tap"
++        case .returnKey: return "kb.key.return.tap"
++        case .hex: return "kb.voice.hexKey.tap"
++        case .globe: return "kb.key.globe.tap"
++        case .emoji: return "kb.key.emoji"
++        case .dismiss: return "kb.key.dismiss"
++        }
++    }
++
++    /// 基线面：平面键全量（字母/数字/符号三层 + 功能键），上游入口
++    /// engine.layout.keys + plane hitTest，干净上游树可跑。
++    private func runCensusKeys() {
++        let engine = makeCensus(surface: "keys")
++        var found: [String] = []
++        var seenLayers: [KeyboardLayer] = []
++        func censusLayer() {
++            keyboard.layoutIfNeeded()
++            let layer = keyboard.engine.layout.layer
++            if seenLayers.contains(layer) { return }
++            seenLayers.append(layer)
++            for key in keyboard.engine.layout.keys {
++                let id = keyId(key) + (layer == .letters ? "" : ".\(layer)")
++                if found.contains(id) { continue }
++                found.append(id)
++                let keyFrame: [Double] = {
++                    let r = keyboard.plane.convert(key.frame, to: nil)
++                    return [Double(r.minX), Double(r.minY), Double(r.width), Double(r.height)]
++                }()
++                switch key.kind {
++                case .character:
++                    engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "composingOrFieldDelta",
++                                  tap: { self.tapPlaneKey(key, engine: engine) },
++                                  probe: { self.censusProbe() },
++                                  expect: { b, a in b["composing"] != a["composing"] || b["field"] != a["field"] || b["cand"] != a["cand"] },
++                                  reset: { self.resetTyping() })
++                case .delete:
++                    engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "fieldShrinks",
++                                  tap: { self.type("ni"); return self.tapPlaneKey(key, engine: engine) },
++                                  probe: { self.censusProbe() },
++                                  expect: { b, a in (a["field"]?.count ?? 0) < (b["field"]?.count ?? 0) || b["composing"] != a["composing"] || b["cand"] != a["cand"] },
++                                  reset: { self.resetTyping() })
++                case .space:
++                    engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "candidateCommitOrSpace",
++                                  tap: { self.type("nihao"); return self.tapPlaneKey(key, engine: engine) },
++                                  probe: { self.censusProbe() },
++                                  expect: { _, a in !(a["field"] ?? "").isEmpty },
++                                  reset: { self.resetTyping() })
++                case .returnKey:
++                    engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "rawCommitOrNewline",
++                                  tap: { self.type("nihao"); return self.tapPlaneKey(key, engine: engine) },
++                                  probe: { self.censusProbe() },
++                                  expect: { _, a in (a["field"] ?? "").contains("nihao") || (a["field"] ?? "").contains("\n") },
++                                  reset: { self.resetTyping() })
++                case .shift:
++                    engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "shiftStateDelta",
++                                  tap: { self.tapPlaneKey(key, engine: engine) },
++                                  probe: { ["aLabel": self.keyboard.engine.layout.key(.character("a"))?.label ?? ""] },
++                                  expect: { b, a in b["aLabel"] != a["aLabel"] },
++                                  reset: { _ = self.tapPlaneKey(key, engine: engine) })
++                case .layerSwitch:
++                    engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "layerDelta",
++                                  tap: { self.tapPlaneKey(key, engine: engine) },
++                                  probe: { self.censusProbe() },
++                                  expect: { b, a in b["layer"] != a["layer"] },
++                                  reset: { self.returnToLetters() })
++                case .emoji:
++                    engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "emojiPanelOpens",
++                                  tap: { self.tapPlaneKey(key, engine: engine) },
++                                  probe: { self.censusProbe() },
++                                  expect: { _, a in a["panel"] == "emoji" },
++                                  reset: { self.closePanels() })
++                case .hex, .globe, .dismiss, .custom:
++                    // hex/globe 由覆盖钮接管、dismiss 需宿主：命中证明 + 分发记录，
++                    // method=direct 白名单（gates 校验白名单）。
++                    let local = CGPoint(x: key.frame.midX, y: key.frame.midY)
++                    let point = keyboard.plane.convert(local, to: nil)
++                    let check = engine.hitCheck(target: keyboard, point: point)
++                    engine.record(id: id, method: "direct", frame: keyFrame, hit: check.ok,
++                                  chain: check.chain, desc: check.desc, tapped: check.ok,
++                                  responded: check.ok, expectName: "overlayDispatch",
++                                  detail: "overlay/host key: hit proof only in stage", attempts: 1,
++                                  successes: check.ok ? 1 : 0, failKind: check.ok ? nil : "miss")
++                }
++            }
++        }
++        censusLayer()
++        // 数字层与符号层逐层普查后回字母层。
++        if let key = keyboard.engine.layout.key(.layerSwitch(.numbers)) {
++            _ = tapPlaneKey(key, engine: engine)
++            censusLayer()
++        }
++        if let key = keyboard.engine.layout.key(.layerSwitch(.symbols)) {
++            _ = tapPlaneKey(key, engine: engine)
++            censusLayer()
++        }
++        returnToLetters()
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    private func returnToLetters() {
++        keyboard.layoutIfNeeded()
++        if keyboard.engine.layout.layer != .letters,
++           let key = keyboard.engine.layout.key(.layerSwitch(.letters)) {
++            keyboard.engine.touchBegan(id: 43, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
++            keyboard.engine.touchEnded(id: 43, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
++            keyboard.layoutIfNeeded()
++        }
++    }
++
++    /// 基线面：中文候选逐个（上游 PinyinCandidateScrollView 入口）+ 展开钮
++    /// 与展开面板候选 + 英文建议槽（切英文语言段）。
++    private func runCensusCandidates() {
++        let engine = makeCensus(surface: "candidates")
++        var found: [String] = []
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        engine.settleFixed(0.35)
++        let candidates = keyboard.stripView.modCandidateScroll.modVisibleCandidates
++        for candidate in candidates {
++            let id = "kb.cand.zh.\(candidate.index)"
++            found.append(id)
++            engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: candidate.button),
++                          expectName: "fieldEqualsCandidate",
++                          tap: {
++                              self.type("nihao"); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.1)
++                              guard let fresh = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first(where: { $0.index == candidate.index }) else { return (false, [], "gone") }
++                              return engine.tapControl(fresh.button) { _ in
++                                  _ = self.keyboard.stripView.modCandidateScroll.modTapCandidate(index: candidate.index)
++                              }
++                          },
++                          probe: { self.censusProbe() },
++                          expect: { _, a in (a["field"] ?? "").contains(candidate.text) },
++                          reset: { self.resetTyping() })
++        }
++        // 候选展开钮 + 展开面板候选（动态族运行时展开）。
++        resetTyping()
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        let toggle = keyboard.stripView.modCandidatePanelToggle
++        if !toggle.isHidden {
++            found.append("kb.cand.toggle")
++            engine.triple(id: "kb.cand.toggle", method: "hittested-control", frame: engine.windowFrame(of: toggle),
++                          expectName: "candidatePanelToggles",
++                          tap: { engine.tapControl(toggle, event: .primaryActionTriggered) },
++                          probe: { ["panel": "\(self.keyboard.pinyinCandidatePanelView != nil)"] },
++                          expect: { b, a in b["panel"] != a["panel"] },
++                          reset: { if self.keyboard.pinyinCandidatePanelView != nil { _ = engine.tapControl(toggle, event: .primaryActionTriggered) } })
++            if keyboard.pinyinCandidatePanelView == nil { _ = engine.tapControl(toggle, event: .primaryActionTriggered) }
++            keyboard.layoutIfNeeded()
++            if let panel = keyboard.pinyinCandidatePanelView {
++                let buttons = panel.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
++                for (i, button) in buttons.prefix(6).enumerated() {
++                    let id = "kb.cand.panelItem.\(i)"
++                    found.append(id)
++                    let title = button.currentTitle ?? ""
++                    engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: button),
++                                  expectName: "fieldEqualsPanelCandidate",
++                                  tap: { engine.tapControl(button) },
++                                  probe: { self.censusProbe() },
++                                  expect: { _, a in title.isEmpty || (a["field"] ?? "").contains(title) },
++                                  reset: { self.resetTyping(); self.type("nihao"); self.keyboard.layoutIfNeeded(); if self.keyboard.pinyinCandidatePanelView == nil { _ = engine.tapControl(toggle, event: .primaryActionTriggered) }; self.keyboard.layoutIfNeeded() })
++                }
++            }
++        }
++        // 英文建议槽（基线面，上游建议条）：切英文语言段后逐槽点击。
++        resetTyping()
++        let originalLanguage = keyboard.engine.language
++        keyboard.engine.language = .english
++        keyboard.layoutIfNeeded()
++        type("hell")
++        keyboard.layoutIfNeeded()
++        engine.settleFixed(0.2)
++        for (i, slot) in keyboard.stripView.modSlotButtons.enumerated() where !slot.isHidden {
++            let id = "kb.strip.slot\(i)"
++            found.append(id)
++            engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: slot),
++                          expectName: "fieldDelta",
++                          tap: { self.type("hell"); self.keyboard.layoutIfNeeded(); return engine.tapControl(slot) },
++                          probe: { self.censusProbe() },
++                          expect: { b, a in b["field"] != a["field"] },
++                          reset: { self.resetTyping() })
++        }
++        keyboard.engine.language = originalLanguage
++        keyboard.layoutIfNeeded()
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    /// 基线面：条带芯片（普通字段）——粘贴芯片逐项（普通文本/含码文本）。
++    /// 验证码字段面（code 芯片 + 下一键盘芯片）由 census-strip-code 单独跑
++    /// （--mod-field-type code），因 offer 按字段类型分流。
++    private func runCensusStrip() {
++        let engine = makeCensus(surface: "strip")
++        var found: [String] = []
++        resetTyping()
++        closePanels()
++        UIPasteboard.general.string = "门禁文本ABC"
++        keyboard.keyboardDidAppear()
++        keyboard.layoutIfNeeded()
++        engine.settleFixed(0.2)
++        let paste = keyboard.stripView.modPasteControl
++        if !paste.isHidden {
++            found.append("kb.strip.paste")
++            engine.triple(id: "kb.strip.paste", method: "hittested-control", frame: engine.windowFrame(of: paste),
++                          expectName: "pasteInserts",
++                          tap: { engine.tapControl(paste) },
++                          probe: { self.censusProbe() },
++                          expect: { _, a in (a["field"] ?? "").contains("门禁文本ABC") },
++                          reset: { self.resetTyping(); UIPasteboard.general.string = "门禁文本ABC"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded() })
++        }
++        UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"
++        keyboard.keyboardDidAppear()
++        keyboard.layoutIfNeeded()
++        engine.settleFixed(0.2)
++        if !paste.isHidden {
++            found.append("kb.strip.pasteCodeText")
++            engine.triple(id: "kb.strip.pasteCodeText", method: "hittested-control", frame: engine.windowFrame(of: paste),
++                          expectName: "pasteInsertsCodeText",
++                          tap: { engine.tapControl(paste) },
++                          probe: { self.censusProbe() },
++                          expect: { _, a in (a["field"] ?? "").contains("123456") },
++                          reset: { self.resetTyping(); UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded() })
++        }
++        engine.expectedIds = ["kb.strip.paste", "kb.strip.pasteCodeText"]
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    /// 基线面：验证码字段条带——code 芯片（粘贴钮 code 态）+ 下一键盘芯片。
++    /// 须以 --mod-field-type code 启动（oneTimeCode + numberPad）。
++    private func runCensusStripCode() {
++        let engine = makeCensus(surface: "strip-code")
++        var found: [String] = []
++        resetTyping()
++        UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"
++        keyboard.keyboardDidAppear()
++        keyboard.layoutIfNeeded()
++        engine.settleFixed(0.2)
++        let paste = keyboard.stripView.modPasteControl
++        if !paste.isHidden {
++            found.append("kb.strip.codeChip")
++            engine.triple(id: "kb.strip.codeChip", method: "hittested-control", frame: engine.windowFrame(of: paste),
++                          expectName: "codeFills",
++                          tap: { engine.tapControl(paste) },
++                          probe: { self.censusProbe() },
++                          expect: { _, a in (a["field"] ?? "").contains("123456") },
++                          reset: { self.resetTyping(); UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded() })
++        }
++        let next = keyboard.stripView.modNextKeyboardChip
++        if !next.isHidden {
++            found.append("kb.strip.nextKeyboard")
++            let point = engine.windowPoint(of: next)
++            let check = engine.hitCheck(target: next, point: point)
++            engine.record(id: "kb.strip.nextKeyboard", method: "direct", frame: engine.windowFrame(of: next),
++                          hit: check.ok, chain: check.chain, desc: check.desc, tapped: check.ok,
++                          responded: check.ok, expectName: "hostSwitchDispatch",
++                          detail: "stage has no host input-mode switch; hit proof only", attempts: 1,
++                          successes: check.ok ? 1 : 0, failKind: check.ok ? nil : "miss")
++        }
++        engine.expectedIds = ["kb.strip.codeChip", "kb.strip.nextKeyboard"]
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    /// 基线面：表情面板 + 录音条 + Hex 风格菜单逐页。
++    private func runCensusPanels() {
++        let engine = makeCensus(surface: "panels")
++        var found: [String] = []
++        resetTyping()
++        // 表情面板。
++        if let key = keyboard.engine.layout.key(.emoji) {
++            _ = tapPlaneKey(key, engine: engine)
++        }
++        keyboard.layoutIfNeeded()
++        if let panel = keyboard.emojiPanel {
++            found.append("kb.emoji.search")
++            engine.triple(id: "kb.emoji.search", method: "hittested-control", frame: engine.windowFrame(of: panel.modSearchButton),
++                          expectName: "emojiSearchOpens",
++                          tap: { engine.tapControl(panel.modSearchButton) },
++                          probe: { ["ax": self.axDigest(self.keyboard.emojiPanel), "field": self.target.text, "panel": self.keyboard.modVisiblePanelName] },
++                          expect: { b, a in b != a },
++                          reset: { self.closePanels(); if let k = self.keyboard.engine.layout.key(.emoji) { _ = self.tapPlaneKey(k, engine: engine) }; self.keyboard.layoutIfNeeded() })
++            let categories = panel.modCategoryBar.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
++            for (i, button) in categories.enumerated() {
++                let id = "kb.emoji.category.\(i)"
++                found.append(id)
++                engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: button),
++                              expectName: "emojiCategoryJumps",
++                              tap: { engine.tapControl(button) },
++                              probe: { ["offset": "\(panel.modGrid.contentOffset.y)"] },
++                              expect: { b, a in b["offset"] != a["offset"] || i == 0 },
++                              reset: {})
++            }
++            let cells = panel.modGrid.visibleCells.prefix(6)
++            for (i, cell) in cells.enumerated() {
++                let id = "kb.emoji.cell.\(i)"
++                found.append(id)
++                engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: cell),
++                              expectName: "emojiInserts",
++                              tap: {
++                                  guard let ip = panel.modGrid.indexPath(for: cell) else { return (false, [], "no-ip") }
++                                  return engine.tapView(cell) { panel.modGrid.delegate?.collectionView?(panel.modGrid, didSelectItemAt: ip) }
++                              },
++                              probe: { self.censusProbe() },
++                              expect: { b, a in (a["field"]?.count ?? 0) > (b["field"]?.count ?? 0) },
++                              reset: { self.resetTyping() })
++            }
++            found.append("kb.emoji.delete")
++            // 删除键需字段先有字：手动三连（setup 插字 → 点删除 → 断言缩短）。
++            var deleteSuccesses = 0
++            var deleteHit = false
++            var deleteChain: [String] = []
++            var deleteDesc = ""
++            for _ in 0..<3 {
++                self.resetTyping()
++                self.target.insertText("abc")
++                self.keyboard.layoutIfNeeded()
++                let beforeCount = self.target.text.count
++                let result = engine.tapControl(panel.modDeleteButton) { control in
++                    control.sendActions(for: .touchDown)
++                    control.sendActions(for: .touchUpInside)
++                }
++                deleteHit = result.hit
++                deleteChain = result.chain
++                deleteDesc = result.desc
++                _ = engine.settle(timeout: 1.0) { self.target.text.count < beforeCount }
++                if result.hit && self.target.text.count < beforeCount { deleteSuccesses += 1 }
++            }
++            engine.record(id: "kb.emoji.delete", method: "hittested-control", frame: engine.windowFrame(of: panel.modDeleteButton),
++                          hit: deleteHit, chain: deleteChain, desc: deleteDesc, tapped: true,
++                          responded: deleteSuccesses == 3, expectName: "emojiDeleteDeletes",
++                          detail: "successes=\(deleteSuccesses)/3 field=\(self.target.text)",
++                          attempts: 3, successes: deleteSuccesses,
++                          failKind: deleteSuccesses == 3 ? nil : (deleteHit ? "swallowed" : "miss"))
++            found.append("kb.emoji.letters")
++            engine.triple(id: "kb.emoji.letters", method: "hittested-control", frame: engine.windowFrame(of: panel.modLettersButton),
++                          expectName: "emojiPanelCloses",
++                          tap: { engine.tapControl(panel.modLettersButton) },
++                          probe: { self.censusProbe() },
++                          expect: { _, a in a["panel"] != "emoji" },
++                          reset: { if let k = self.keyboard.engine.layout.key(.emoji) { _ = self.tapPlaneKey(k, engine: engine) }; self.keyboard.layoutIfNeeded() })
++        } else {
++            engine.recordMissing(id: "kb.emoji.panel", detail: "emoji panel did not open")
++        }
++        closePanels()
++        // 录音条（fixture 场景驱动，基线面）。
++        runVoiceScene(preview: false, words: true)
++        keyboard.layoutIfNeeded()
++        if let rec = keyboard.recordingPanel {
++            found.append("kb.voice.cancel")
++            engine.triple(id: "kb.voice.cancel", method: "hittested-control", frame: engine.windowFrame(of: rec.modCancelButton),
++                          expectName: "recordingCancels",
++                          tap: { engine.tapControl(rec.modCancelButton) },
++                          probe: { self.censusProbe() },
++                          expect: { _, a in a["recording"] == "false" },
++                          reset: { self.runVoiceScene(preview: false, words: true); self.keyboard.layoutIfNeeded() })
++            found.append("kb.voice.done")
++            engine.triple(id: "kb.voice.done", method: "hittested-control", frame: engine.windowFrame(of: rec.modDoneButton),
++                          expectName: "recordingFinishes",
++                          tap: { engine.tapControl(rec.modDoneButton) },
++                          probe: { self.censusProbe() },
++                          expect: { _, a in a["recording"] == "false" },
++                          reset: { self.runVoiceScene(preview: false, words: true); self.keyboard.layoutIfNeeded() })
++            // 风格钮可见性如实登记（隐藏即死控件红，基线实测判定）。
++            found.append("kb.voice.style")
++            let style = rec.modStyleButton
++            engine.record(id: "kb.voice.style", method: "hittested-control", frame: engine.windowFrame(of: style),
++                          hit: !style.isHidden, chain: [], desc: style.isHidden ? "style button hidden" : "visible",
++                          tapped: false, responded: !style.isHidden, expectName: "styleCycles",
++                          detail: style.isHidden ? "recording style button hidden in fixture scene" : "visible",
++                          attempts: 1, successes: style.isHidden ? 0 : 1, failKind: style.isHidden ? "miss" : nil)
++        } else {
++            engine.recordMissing(id: "kb.voice.panel", detail: "recording panel missing in fixture scene")
++        }
++        keyboard.model.liveText.end()
++        keyboard.layoutIfNeeded()
++        // Hex 风格菜单（debug 入口，基线面）：逐页枚举按钮。
++        for (pageName, page) in [("styles", HexStyleMenuView.Page.styles), ("languages", .languages), ("translate", .translation)] {
++            keyboard.debugShowStyleMenu(page: page)
++            keyboard.layoutIfNeeded()
++            guard let menu = keyboard.modStyleMenu else {
++                engine.recordMissing(id: "kb.menu.\(pageName)", detail: "style menu page did not open")
++                continue
++            }
++            let buttons = allButtons(in: menu)
++            for (i, button) in buttons.enumerated() {
++                let id = "kb.menu.\(pageName).\(i)"
++                found.append(id)
++                engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: button),
++                              expectName: "menuRowActs",
++                              tap: {
++                                  if self.keyboard.modStyleMenu == nil { self.keyboard.debugShowStyleMenu(page: page); self.keyboard.layoutIfNeeded() }
++                                  guard let menu = self.keyboard.modStyleMenu else { return (false, [], "no-menu") }
++                                  let fresh = self.allButtons(in: menu)
++                                  guard fresh.indices.contains(i) else { return (false, [], "gone") }
++                                  return engine.tapControl(fresh[i])
++                              },
++                              probe: { ["ax": self.axDigest(self.keyboard.modStyleMenu), "menu": "\(self.keyboard.modStyleMenu != nil)"] },
++                              expect: { b, a in b != a },
++                              reset: {})
++            }
++            keyboard.dismissStyleMenu()
+         }
++        // 听写条 Paste dictation 芯片（GAP-14）：无未上屏听写 fixture 时
++        // 登记 missing（harness 边界，后续模块补 fixture 后转绿）。
++        found.append("kb.strip.pasteDictation")
++        engine.recordMissing(id: "kb.strip.pasteDictation", detail: "no pending-dictation fixture in stage (GAP-14)")
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    private func allButtons(in view: UIView) -> [UIButton] {
++        var out: [UIButton] = []
++        func walk(_ v: UIView) {
++            if let b = v as? UIButton, !b.isHidden { out.append(b) }
++            v.subviews.forEach(walk)
++        }
++        walk(view)
++        return out
++    }
++
++    private func axDigest(_ view: UIView?) -> String {
++        guard let view else { return "none" }
++        var labels: [String] = []
++        func walk(_ v: UIView) {
++            if let l = v.accessibilityLabel, !l.isEmpty { labels.append(l) }
++            v.subviews.forEach(walk)
++        }
++        walk(view)
++        return labels.joined(separator: "|")
++    }
++
++    /// 时序面（F8，基线面）：停顿 300ms 点候选 / 0.6s 慢点按 / 首帧点按。
++    private func runCensusTiming() {
++        let engine = makeCensus(surface: "timing")
++        var found: [String] = []
++        func candidateTapAfter(delay: TimeInterval, id: String, expectName: String) {
++            found.append(id)
++            engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: keyboard.stripView),
++                          expectName: expectName,
++                          tap: {
++                              self.resetTyping()
++                              self.type("nihao")
++                              self.keyboard.layoutIfNeeded()
++                              engine.settleFixed(delay)
++                              guard let cand = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first else { return (false, [], "no-candidate") }
++                              return engine.tapControl(cand.button) { _ in
++                                  _ = self.keyboard.stripView.modCandidateScroll.modTapCandidate(index: cand.index)
++                              }
++                          },
++                          probe: { self.censusProbe() },
++                          expect: { _, a in (a["field"] ?? "") == "你好" },
++                          reset: { self.resetTyping() })
++        }
++        candidateTapAfter(delay: 0.3, id: "timing.candidate-after-300ms", expectName: "candidateCommitsAfterPause")
++        candidateTapAfter(delay: 0.6, id: "timing.candidate-slow-600ms", expectName: "candidateCommitsSlowTap")
++        candidateTapAfter(delay: 0.0, id: "timing.candidate-first-frame", expectName: "candidateCommitsFirstFrame")
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    /// B1 简体拼音全流程（基线面，上游拼音引擎）：组字→候选→上屏→续打→删除重输。
++    private func runPinyinFlow() {
++        resetTyping()
++        type("nihao")
++        keyboard.layoutIfNeeded()
++        flowFields["step1Composing"] = "\(keyboard.engine.isComposingPinyin)"
++        flowFields["step1CandidateCount"] = "\(keyboard.stripView.modCandidateScroll.modVisibleCandidates.count)"
++        flowFields["step1FirstCandidate"] = keyboard.stripView.modCandidateScroll.modVisibleCandidates.first?.text ?? ""
++        _ = keyboard.stripView.modCandidateScroll.modTapCandidate(index: 0)
++        keyboard.layoutIfNeeded()
++        flowFields["step2Field"] = target.text
++        type("shijie")
++        keyboard.layoutIfNeeded()
++        flowFields["step3Composing"] = "\(keyboard.engine.isComposingPinyin)"
++        flowFields["step3FirstCandidate"] = keyboard.stripView.modCandidateScroll.modVisibleCandidates.first?.text ?? ""
++        _ = keyboard.stripView.modCandidateScroll.modTapCandidate(index: 0)
++        keyboard.layoutIfNeeded()
++        flowFields["step4Field"] = target.text
++        tap(.delete)
++        keyboard.layoutIfNeeded()
++        flowFields["step5FieldAfterDelete"] = target.text
++        type("jie")
++        keyboard.layoutIfNeeded()
++        flowFields["step6CandidateCount"] = "\(keyboard.stripView.modCandidateScroll.modVisibleCandidates.count)"
++    }
++
++    /// 收起键盘（基线面，A-ENG-29）：点布局收起键（存在时），请求计数为据；
++    /// 舞台布局无收起键时经 modRequestDismiss 同一请求路径，geo 如实标注。
++    private func runHideKeyboard() {
++        let before = keyboard.modHideKeyboardRequests
++        var dismissKeyPresent = false
++        if let key = keyboard.engine.layout.key(.dismiss) {
++            dismissKeyPresent = true
++            keyboard.engine.touchBegan(id: 47, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
++            keyboard.engine.touchEnded(id: 47, at: CGPoint(x: key.frame.midX, y: key.frame.midY))
++        } else {
++            keyboard.modRequestDismiss()
++        }
++        keyboard.layoutIfNeeded()
++        flowFields["hideRequestsBefore"] = "\(before)"
++        flowFields["hideRequestsAfter"] = "\(keyboard.modHideKeyboardRequests)"
++        flowFields["keyboardDismissed"] = "\(keyboard.modHideKeyboardRequests > before)"
++        flowFields["dismissKeyPresent"] = "\(dismissKeyPresent)"
++    }
++
++    /// GAP-01 基线面：19 门语言逐语言键集 + 每行首/中/末键点按（上游入口
++    /// engine.language 直设重建布局，干净上游树可跑）。
++    private func runCensusLanguages() {
++        let engine = makeCensus(surface: "languages")
++        var found: [String] = []
++        let original = keyboard.engine.language
++        for language in KeyboardLanguage.allCases {
++            keyboard.engine.language = language
++            keyboard.layoutIfNeeded()
++            let code = language.rawValue
++            let keysetId = "kb.lang.\(code).keyset"
++            found.append(keysetId)
++            let expected = Set(language.letterRows.flatMap { $0 })
++            let actual = Set(keyboard.engine.layout.keys.compactMap { key -> String? in
++                if case .character(let text) = key.kind { return text }
++                return nil
++            })
++            let missing = expected.subtracting(actual)
++            engine.record(id: keysetId, method: "direct", frame: engine.windowFrame(of: keyboard.plane),
++                          hit: true, chain: [], desc: "letterRows vs layout",
++                          tapped: false, responded: missing.isEmpty, expectName: "keysetMatchesLetterRows",
++                          detail: missing.isEmpty ? "all \(expected.count) letters present" : "missing \(missing.sorted().joined(separator: ","))",
++                          attempts: 1, successes: missing.isEmpty ? 1 : 0, failKind: missing.isEmpty ? nil : "wrong")
++            for (rowIndex, row) in language.letterRows.enumerated() {
++                let samples = [row.first, row[row.count / 2], row.last].compactMap { $0 }
++                for (sampleIndex, letter) in samples.enumerated() {
++                    guard let key = keyboard.engine.layout.key(.character(letter)) else { continue }
++                    let id = "kb.lang.\(code).row\(rowIndex).s\(sampleIndex)"
++                    found.append(id)
++                    engine.triple(id: id, method: "engine-touch", frame: engine.windowFrame(of: keyboard.plane),
++                                  expectName: "letterTypes",
++                                  tap: { self.tapPlaneKey(key, engine: engine) },
++                                  probe: { self.censusProbe() },
++                                  expect: { b, a in b["composing"] != a["composing"] || b["field"] != a["field"] || b["cand"] != a["cand"] },
++                                  reset: { self.resetTyping() })
++                }
++            }
++        }
++        keyboard.engine.language = original
++        keyboard.layoutIfNeeded()
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    /// GAP-06 行为序列（基线面，英文模式）：纠错/撤销/双击空格/智能标点/下一词预测/建议接受。
++    private func runBehaviorTyping() {
++        let engine = makeCensus(surface: "behavior")
++        var found: [String] = []
++        func behavior(_ id: String, _ expectName: String, run: () -> [String: String], expect: ([String: String]) -> Bool) {
++            found.append(id)
++            let result = run()
++            let ok = expect(result)
++            engine.record(id: id, method: "engine-touch", frame: engine.windowFrame(of: keyboard.plane),
++                          hit: true, chain: [], desc: "fixed input sequence", tapped: true,
++                          responded: ok, expectName: expectName,
++                          detail: result.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " "),
++                          attempts: 1, successes: ok ? 1 : 0, failKind: ok ? nil : "wrong")
++        }
++        behavior("behavior.autocorrect", "tehBecomesThe") {
++            self.resetTyping(); self.type("teh"); self.tap(.space); self.keyboard.layoutIfNeeded()
++            return ["field": self.target.text]
++        } expect: { $0["field"] == "the " }
++        behavior("behavior.revert", "revertOffered") {
++            self.resetTyping(); self.type("teh"); self.tap(.space); self.tap(.delete); self.keyboard.layoutIfNeeded()
++            return ["field": self.target.text, "slots": self.keyboard.modSuggestionTexts.joined(separator: "|")]
++        } expect: { ($0["slots"] ?? "").contains("teh") }
++        behavior("behavior.double-space-period", "periodInserted") {
++            self.resetTyping(); self.type("hi"); self.tap(.space); self.tap(.space); self.keyboard.layoutIfNeeded()
++            return ["field": self.target.text]
++        } expect: { $0["field"] == "hi. " }
++        behavior("behavior.smart-punctuation", "dashConverted") {
++            self.resetTyping(); self.type("a"); self.tap(.layerSwitch(.numbers)); self.type("--"); self.tap(.layerSwitch(.letters)); self.type("b"); self.keyboard.layoutIfNeeded()
++            return ["field": self.target.text]
++        } expect: { ($0["field"] ?? "").contains("—") }
++        behavior("behavior.next-word", "nextWordOffered") {
++            self.resetTyping(); self.type("I"); self.tap(.space); self.type("am"); self.tap(.space); self.keyboard.layoutIfNeeded()
++            return ["slots": self.keyboard.modSuggestionTexts.joined(separator: "|")]
++        } expect: { !($0["slots"] ?? "").isEmpty }
++        behavior("behavior.suggestion-accept", "helloAccepted") {
++            self.resetTyping(); self.type("hell"); self.keyboard.layoutIfNeeded()
++            if let slot = self.keyboard.stripView.modSlotButtons.first(where: { ($0.accessibilityLabel ?? "").contains("hello") }) {
++                _ = engine.tapControl(slot)
++            }
++            return ["field": self.target.text]
++        } expect: { ($0["field"] ?? "").contains("hello") }
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    /// GAP-07 拼音行为面（基线面）：数字混输/删除逐级/选区保留组字/滑行/回车原文。
++    private func runBehaviorPinyin() {
++        let engine = makeCensus(surface: "behavior-pinyin")
++        var found: [String] = []
++        func behavior(_ id: String, _ expectName: String, run: () -> [String: String], expect: ([String: String]) -> Bool) {
++            found.append(id)
++            let result = run()
++            let ok = expect(result)
++            engine.record(id: id, method: "engine-touch", frame: engine.windowFrame(of: keyboard.plane),
++                          hit: true, chain: [], desc: "fixed input sequence", tapped: true,
++                          responded: ok, expectName: expectName,
++                          detail: result.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " "),
++                          attempts: 1, successes: ok ? 1 : 0, failKind: ok ? nil : "wrong")
++        }
++        behavior("pinyin.mixed-digits", "mixedCandidates") {
++            self.resetTyping(); self.type("di"); self.tap(.layerSwitch(.numbers)); self.type("3"); self.tap(.layerSwitch(.letters)); self.keyboard.layoutIfNeeded()
++            return ["cand": "\(self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.count)",
++                    "first": self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first?.text ?? ""]
++        } expect: { (Int($0["cand"] ?? "0") ?? 0) > 0 }
++        behavior("pinyin.delete-levels", "preeditShrinks") {
++            self.resetTyping(); self.type("nihao")
++            let before = self.keyboard.engine.pinyin.candidates?.itemCount ?? 0
++            self.tap(.delete); self.keyboard.layoutIfNeeded()
++            return ["composing": "\(self.keyboard.engine.isComposingPinyin)", "before": "\(before)"]
++        } expect: { $0["composing"] == "true" }
++        behavior("pinyin.selection-keeps-composition", "preeditKept") {
++            self.resetTyping(); self.type("nihao")
++            self.target.adjustTextPosition(byCharacterOffset: -1)
++            self.keyboard.layoutIfNeeded()
++            return ["composing": "\(self.keyboard.engine.isComposingPinyin)"]
++        } expect: { $0["composing"] == "true" }
++        behavior("pinyin.swipe", "swipeCandidates") {
++            self.resetTyping()
++            let letters = ["n", "i", "h", "a", "o"]
++            var points: [CGPoint] = []
++            for letter in letters {
++                if let key = self.keyboard.engine.layout.key(.character(letter)) {
++                    points.append(CGPoint(x: key.frame.midX, y: key.frame.midY))
++                }
++            }
++            if let first = points.first {
++                self.keyboard.engine.touchBegan(id: 46, at: first)
++                for point in points.dropFirst() { self.keyboard.engine.touchMoved(id: 46, to: point) }
++                if let last = points.last { self.keyboard.engine.touchEnded(id: 46, at: last) }
++            }
++            self.keyboard.layoutIfNeeded()
++            return ["cand": "\(self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.count)",
++                    "field": self.target.text]
++        } expect: { (Int($0["cand"] ?? "0") ?? 0) > 0 || !($0["field"] ?? "").isEmpty }
++        behavior("pinyin.return-raw", "rawCommitted") {
++            self.resetTyping(); self.type("nihao"); self.tap(.returnKey); self.keyboard.layoutIfNeeded()
++            return ["field": self.target.text]
++        } expect: { ($0["field"] ?? "").contains("nihao") }
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    /// GAP-13 韩语组合逐 jamo（基线面）。
++    private func runBehaviorKorean() {
++        let engine = makeCensus(surface: "behavior-korean")
++        var found: [String] = []
++        let original = keyboard.engine.language
++        keyboard.engine.language = .korean
++        keyboard.layoutIfNeeded()
++        func tapJamo(_ jamo: String) {
++            if let key = keyboard.engine.layout.key(.character(jamo)) {
++                _ = tapPlaneKey(key, engine: engine)
++            }
++        }
++        found.append("behavior.korean-compose")
++        resetTyping()
++        tapJamo("ㅎ"); tapJamo("ㅏ"); tapJamo("ㄴ")
++        keyboard.layoutIfNeeded()
++        let composed = target.text
++        engine.record(id: "behavior.korean-compose", method: "engine-touch", frame: engine.windowFrame(of: keyboard.plane),
++                      hit: true, chain: [], desc: "jamo sequence", tapped: true,
++                      responded: composed == "한", expectName: "hangulComposes",
++                      detail: "field=\(composed)", attempts: 1, successes: composed == "한" ? 1 : 0,
++                      failKind: composed == "한" ? nil : "wrong")
++        found.append("behavior.korean-delete")
++        tap(.delete); keyboard.layoutIfNeeded()
++        let afterDelete = target.text
++        engine.record(id: "behavior.korean-delete", method: "engine-touch", frame: engine.windowFrame(of: keyboard.plane),
++                      hit: true, chain: [], desc: "jamo delete", tapped: true,
++                      responded: afterDelete == "하", expectName: "jamoDeleteSteps",
++                      detail: "field=\(afterDelete)", attempts: 1, successes: afterDelete == "하" ? 1 : 0,
++                      failKind: afterDelete == "하" ? nil : "wrong")
++        keyboard.engine.language = original
++        keyboard.layoutIfNeeded()
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    /// GAP-12 字段面（基线面）：数字 handOff / 附加键 / 敏感字段学习门控。
++    /// 字段类型由 --mod-field-type 在启动时决定（fixture target traits）。
++    private func runBehaviorFields() {
++        let engine = makeCensus(surface: "behavior-fields")
++        var found: [String] = []
++        let kind = PinyinSnapshotTarget.fieldKindArg
++        keyboard.layoutIfNeeded()
++        found.append("behavior.field-kind")
++        engine.record(id: "behavior.field-kind", method: "direct", frame: engine.windowFrame(of: keyboard.plane),
++                      hit: true, chain: [], desc: "field traits", tapped: false,
++                      responded: true, expectName: "fieldKindRead",
++                      detail: "arg=\(kind) engineField=\(keyboard.engine.field) layer=\(keyboard.engine.layout.layer)",
++                      attempts: 1, successes: 1)
++        if kind == "number" || kind == "code" {
++            found.append("behavior.numeric-handoff")
++            let layer = keyboard.engine.layout.layer
++            engine.record(id: "behavior.numeric-handoff", method: "direct", frame: engine.windowFrame(of: keyboard.plane),
++                          hit: true, chain: [], desc: "numeric pad handOff is VC-level; stage engine layer read",
++                          tapped: false, responded: layer == .numbers, expectName: "numbersLayer",
++                          detail: "layer=\(layer)", attempts: 1, successes: layer == .numbers ? 1 : 0,
++                          failKind: layer == .numbers ? nil : "wrong")
++        }
++        if kind == "url" || kind == "email" {
++            found.append("behavior.field-extra-keys")
++            let chars = Set(keyboard.engine.layout.keys.compactMap { key -> String? in
++                if case .character(let text) = key.kind { return text }
++                return nil
++            })
++            let need: Set<String> = kind == "url" ? [".", "/"] : ["@", "."]
++            let ok = need.isSubset(of: chars)
++            engine.record(id: "behavior.field-extra-keys", method: "direct", frame: engine.windowFrame(of: keyboard.plane),
++                          hit: true, chain: [], desc: "field accessory keys", tapped: false,
++                          responded: ok, expectName: "extraKeysPresent",
++                          detail: "need=\(need.sorted().joined(separator: ","))", attempts: 1,
++                          successes: ok ? 1 : 0, failKind: ok ? nil : "wrong")
++        }
++        if kind == "password" {
++            found.append("behavior.sensitive-no-learn")
++            let before = TypingJournal.sharedIfEnabled()?.revision ?? -1
++            type("secret")
++            keyboard.layoutIfNeeded()
++            let after = TypingJournal.sharedIfEnabled()?.revision ?? -1
++            engine.record(id: "behavior.sensitive-no-learn", method: "engine-touch", frame: engine.windowFrame(of: keyboard.plane),
++                          hit: true, chain: [], desc: "journal revision delta in secure field", tapped: true,
++                          responded: after == before, expectName: "noJournalGrowth",
++                          detail: "before=\(before) after=\(after)", attempts: 1,
++                          successes: after == before ? 1 : 0, failKind: after == before ? nil : "wrong")
++        }
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
+     }
+ 
+     private func revealLaterPage(revision: UInt64) {
+@@ -215,6 +1132,112 @@ final class PinyinSnapshotCanvas: UIView {
+         precondition(laterPageCandidateVisible, "Snapshot later-page candidate is outside the bar viewport")
+     }
+ 
++    // hex-mod route2 baseline: 听写 replay 验证（模拟器测路径与上屏延迟；
++    // 真实 ASR 首字延迟的绝对毫秒需真机复核，几何里分开标注）。
++    private var dictationFirstInsertMs: Double = -1
++    private var dictationStreamedBeforeStop = false
++    private var dictationFinalText = ""
++
++    private func runTypingLoop() {
++        let engine = keyboard.engine
++        let letters = Array("nihaoshijie")
++        var index = 0
++        func step() {
++            if index < letters.count {
++                _ = engine.typePinyinLetter(String(letters[index]))
++                index += 1
++                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { step() }
++            } else {
++                if let state = engine.pinyin.candidates, state.itemCount > 0 {
++                    _ = engine.choosePinyinCandidate(.native(0), revision: state.revision)
++                }
++                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
++                    for _ in 0..<4 { engine.deleteBackward() }
++                    index = 0
++                    step()
++                }
++            }
++        }
++        step()
++    }
++
++    private func runDictationLoop() {
++        let target = self.target
++        guard let typing = LiveFieldTyping(target: target) else { return }
++        func cycle() {
++            for words in ["你", "你好", "你好世", "你好世界"] { typing.show(words) }
++            _ = typing.takeBack()
++            target.insertText("你好世界。")
++            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
++                while target.hasText { target.deleteBackward() }
++                cycle()
++            }
++        }
++        cycle()
++    }
++
++    // hex-mod route2 baseline: 原版语音两态场景（录音 fixture 与原版测试同法）。
++    private var voicePreviewScene = false
++
++    private func runVoiceScene(preview: Bool, words: Bool) {
++        voicePreviewScene = preview
++        let model = keyboard.model
++        model.liveText.begin(showsPreview: preview, typesIntoField: !preview)
++        model.configureFixture(
++            snapshot: KeyboardSnapshot(state: .recording, heartbeat: 100, expiresAt: 1000,
++                                       recordingStartedAt: 99, audioLevel: 0.4, jobID: "live"),
++            now: 100)
++        keyboard.layoutIfNeeded()
++        if preview {
++            if words {
++                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
++                    guard let self else { return }
++                    model.liveText.update(LiveTranscript(settled: "你好", tentative: "世界"))
++                    self.updateComposer()
++                    self.setNeedsLayout()
++                }
++            }
++        } else if let typing = LiveFieldTyping(target: target) {
++            let start = Date()
++            for step in ["你", "你好", "你好世", "你好世界"] {
++                typing.show(step)
++                if dictationFirstInsertMs < 0, !target.text.isEmpty {
++                    dictationFirstInsertMs = Date().timeIntervalSince(start) * 1000
++                }
++                model.liveText.update(LiveTranscript(settled: step))
++            }
++            dictationStreamedBeforeStop = !target.text.isEmpty
++            dictationFinalText = target.text
++            updateComposer()
++        }
++    }
++
++    private func runDictationReplay() {
++        guard let typing = LiveFieldTyping(target: target) else { return }
++        let start = Date()
++        for words in ["你", "你好", "你好世", "你好世界"] {
++            typing.show(words)
++            if dictationFirstInsertMs < 0, !target.text.isEmpty {
++                dictationFirstInsertMs = Date().timeIntervalSince(start) * 1000
++            }
++        }
++        dictationStreamedBeforeStop = !target.text.isEmpty
++        _ = typing.takeBack()
++        target.insertText("你好世界。")
++        dictationFinalText = target.text
++        updateComposer()
++    }
++
++    private func clearField() {
++        var guardCount = 0
++        while !target.text.isEmpty && guardCount < 64 {
++            keyboard.engine.deleteBackward()
++            guardCount += 1
++        }
++        keyboard.engine.textDidChange()
++        keyboard.layoutIfNeeded()
++    }
++
+     private func updateComposer() {
+         let text = NSMutableAttributedString(string: target.text.isEmpty && target.marked.isEmpty
+                                              ? "  信息" : "  " + target.text)
+@@ -241,7 +1264,101 @@ final class PinyinSnapshotCanvas: UIView {
+             "pinyinExperiment": PinyinKeyboardExperiment.isEnabled,
+             "fitScale": scale, "split": layout.isSplit,
+             "substitute": substitutesInnerGeometry,
++            // hex-mod route2 baseline: 门禁断言字段。
++            "candidateCount": keyboard.engine.pinyin.candidates?.itemCount ?? 0,
++            "suggestionTexts": keyboard.modSuggestionTexts,
++            "themeName": FullKeyboardSettings().effectiveKeyboardTheme.rawValue,
++            "keyColorName": FullKeyboardSettings().effectiveKeyboardTheme.rawValue,
++            "dictationFirstInsertMs": dictationFirstInsertMs,
++            "dictationStreamedBeforeStop": dictationStreamedBeforeStop,
++            "dictationFinalText": dictationFinalText,
++            // 回车 10 态字段——上游 ReturnKeyStyle 符号/动作态/无障碍文案，
++            // 组词态与字段文本（组词回车上屏原文断言）。
++            "returnKeyText": keyboard.plane.returnStyle.symbol,
++            "returnKeySymbol": keyboard.plane.returnStyle.symbol,
++            "returnKeyLabel": keyboard.plane.returnStyle.accessibilityLabel,
++            "returnKeyIsAction": keyboard.plane.returnStyle.isAction,
++            "composing": keyboard.engine.isComposingPinyin,
++            "fieldText": target.text,
++            "cursorLocation": target.cursorLocation,
+         ]
++        if let bar = keyboard.stripView.subviews.compactMap({ $0 as? PinyinCandidateScrollView }).first {
++            metadata["visibleCandidateCount"] = bar.modVisibleCandidateCount
++        }
++        // 语音两态几何——录音面板/波形条/✕/✓/预览/地球键。
++        metadata["showsRecording"] = keyboard.showsRecording
++        metadata["planeAlpha"] = Double(keyboard.plane.alpha)
++        metadata["voicePreviewScene"] = voicePreviewScene
++        metadata["liveShowsPreview"] = keyboard.model.liveText.showsPreview
++        metadata["liveTypesIntoField"] = keyboard.model.liveText.typesIntoField
++        func windowRect(_ view: UIView, _ rect: CGRect) -> [Double] {
++            let r = view.convert(rect, to: nil)
++            return [r.minX, r.minY, r.width, r.height]
++        }
++        if let panel = keyboard.recordingPanel {
++            metadata["voicePanel"] = windowRect(panel, panel.bounds)
++            metadata["voiceWell"] = windowRect(panel, panel.modWellFrame)
++            metadata["voiceCancel"] = windowRect(panel, panel.modCancelFrame)
++            metadata["voiceDone"] = windowRect(panel, panel.modDoneFrame)
++            metadata["voiceDoneAccent"] = panel.modDoneAccent
++        }
++        func findPreview(_ view: UIView) -> LiveDictationPreviewView? {
++            if let preview = view as? LiveDictationPreviewView { return preview }
++            for subview in view.subviews {
++                if let found = findPreview(subview) { return found }
++            }
++            return nil
++        }
++        if let preview = findPreview(keyboard) {
++            metadata["voicePreviewFrame"] = windowRect(preview, preview.bounds)
++            metadata["voicePlaceholder"] = preview.accessibilityLabel ?? ""
++            metadata["voiceGlobe"] = preview.globeFrame != nil
++            metadata["voiceWordsFrame"] = windowRect(preview.words, preview.words.bounds)
++        }
++        // 键间隙采样点（相邻两键中点，换算到屏幕坐标），脚本据此断言
++        // 主题背景色（gap/panel/strip 三点与上游色表对照）。
++        let row0 = layout.keys.filter { $0.row == 0 }.sorted { $0.frame.minX < $1.frame.minX }
++        if row0.count >= 2 {
++            let a = row0[0].frame
++            let b = row0[1].frame
++            let point = CGPoint(x: (a.maxX + b.minX) / 2, y: a.midY)
++            let inWindow = keyboard.convert(point, to: nil)
++            metadata["gapPoint"] = [inWindow.x, inWindow.y]
++            metadata["keyPoint"] = [keyboard.convert(CGPoint(x: a.midX, y: a.midY), to: nil).x,
++                                    keyboard.convert(CGPoint(x: a.midX, y: a.midY), to: nil).y]
++        }
++        // 普查字段合并（censusItems 逐项 + summary + 基线标注）。
++        if let census {
++            metadata["censusItems"] = census.items
++            metadata["censusSurface"] = census.surface
++            metadata["censusMode"] = census.mode
++            metadata["censusBaseline"] = census.baseline
++        }
++        if !censusSummaryFields.isEmpty { metadata["censusSummary"] = censusSummaryFields }
++        metadata["layoutGeneration"] = keyboard.engine.modLayoutGeneration
++        metadata["hideKeyboardRequests"] = keyboard.modHideKeyboardRequests
++        metadata["keyboardDismissed"] = keyboard.modHideKeyboardRequests > 0
++        metadata["visiblePanel"] = keyboard.modVisiblePanelName
++        metadata["candidateTexts"] = keyboard.stripView.modCandidateScroll.modCandidateTexts
++        for (k, v) in flowFields { metadata["flow_\(k)"] = v }
++        // 主题门 2d-2h 采样点（屏幕坐标）+ 外观。
++        metadata["appearance"] = traitCollection.userInterfaceStyle == .dark ? "dark" : "light"
++        func keyCenter(_ kind: KeyKind) -> [Double]? {
++            guard let key = layout.key(kind) else { return nil }
++            let p = keyboard.plane.convert(CGPoint(x: key.frame.midX, y: key.frame.midY), to: nil)
++            return [Double(p.x), Double(p.y)]
++        }
++        var keyPoints: [String: Any] = [:]
++        if let p = keyCenter(.character("g")) { keyPoints["letter"] = p }
++        if let p = keyCenter(.shift) { keyPoints["function"] = p }
++        if let p = keyCenter(.space) { keyPoints["space"] = p }
++        if let p = keyCenter(.returnKey) { keyPoints["return"] = p }
++        if let gap = metadata["gapPoint"] { keyPoints["gap"] = gap }
++        let stripPoint = keyboard.stripView.convert(CGPoint(x: 6, y: keyboard.stripView.bounds.midY), to: nil)
++        keyPoints["strip"] = [Double(stripPoint.x), Double(stripPoint.y)]
++        let panelPoint = keyboard.convert(CGPoint(x: keyboard.bounds.width - 4, y: 4), to: nil)
++        keyPoints["panel"] = [Double(panelPoint.x), Double(panelPoint.y)]
++        metadata["keyPoints"] = keyPoints
+         if substitutesInnerGeometry {
+             let rect = marker.convert(marker.bounds, to: screen.coordinateSpace)
+             metadata["marker"] = [rect.minX, rect.minY, rect.width, rect.height]
+diff --git a/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift b/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift
+index eefdc1e..96299c2 100644
+--- a/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift
++++ b/ios/HEXShared/FullKeyboard/Emoji/EmojiPanelView.swift
+@@ -75,6 +75,15 @@ final class EmojiPanelView: UIView, UICollectionViewDataSource, UICollectionView
+     private let grid: UICollectionView
+     private let categoryBar: EmojiCategoryBar
+     private let lettersKey = PanelKeyButton()
++
++    // hex-mod route2 baseline: 普查访问器——搜索/ABC/删除钮、网格、分类栏。
++    var modLettersKeyFrame: CGRect { lettersKey.frame }
++    var modSearchButton: UIButton { searchButton }
++    var modLettersButton: UIControl { lettersKey }
++    var modDeleteButton: UIControl { deleteKey }
++    var modGrid: UICollectionView { grid }
++    var modCategoryBar: UIView { categoryBar }
++    var modVisibleCellCount: Int { grid.visibleCells.count }
+     private let deleteKey = PanelKeyButton()
+     private let callout = KeyCalloutView()
+     private let tonePicker = AccentCalloutView()
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+index 81433c4..423d18f 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+@@ -1722,8 +1722,13 @@ final class FullKeyboardEngine {
+         rebuildLayout(cause: cause, pinyinField: currentPinyinGestureField) // hex-pinyin
+     }
+ 
++    /// hex-mod route2 baseline: 布局代次计数（坐标级普查门 F8）——每次重建
++    /// 自增，普查断言点按时代次与 frame 捕获时代次一致，量测瞬态窗口。
++    private(set) var modLayoutGeneration = 0
++
+     @discardableResult // hex-pinyin
+     func rebuildLayout(cause: String, pinyinField: PinyinGestureField?) -> Bool { // hex-pinyin
++        modLayoutGeneration += 1 // hex-mod route2 baseline
+         if layout.layer != layerState.layer { flushCustomKeyMark() } // hex-pinyin
+         let previous = updatePinyinLayoutField(pinyinField) // hex-pinyin
+         layout = KeyboardLayout(
+diff --git a/ios/HEXShared/FullKeyboard/HexKeyViews.swift b/ios/HEXShared/FullKeyboard/HexKeyViews.swift
+index cc33efb..51c8982 100644
+--- a/ios/HEXShared/FullKeyboard/HexKeyViews.swift
++++ b/ios/HEXShared/FullKeyboard/HexKeyViews.swift
+@@ -253,6 +253,24 @@ final class HexKeyRecordingPanel: UIView {
+     private let well = UIView()
+     private let cancelButton = PanelKeyButton()
+     private let doneButton = PanelKeyButton()
++
++    // hex-mod route2 baseline: 普查/门禁访问器——录音条三钮本体与几何
++    // （window hitTest 点击 + 波形条/✕/✓ 在面板内的坐标）。
++    var modCancelButton: UIControl { cancelButton }
++    var modDoneButton: UIControl { doneButton }
++    var modStyleButton: UIButton { styleButton }
++    var modWellFrame: CGRect { well.frame }
++    var modCancelFrame: CGRect {
++        CGRect(x: cancelButton.center.x - cancelButton.bounds.width / 2,
++               y: cancelButton.center.y - cancelButton.bounds.height / 2,
++               width: cancelButton.bounds.width, height: cancelButton.bounds.height)
++    }
++    var modDoneFrame: CGRect {
++        CGRect(x: doneButton.center.x - doneButton.bounds.width / 2,
++               y: doneButton.center.y - doneButton.bounds.height / 2,
++               width: doneButton.bounds.width, height: doneButton.bounds.height)
++    }
++    var modDoneAccent: Bool { doneButton.isPrimary }
+     private let doneSpinner = UIActivityIndicatorView(style: .medium)
+     private var currentPhase: DotScopePhase?
+     private var showsSpinner = false
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+index 158be20..6d7c7cb 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -76,6 +76,18 @@ final class KeyboardStripView: UIView {
+         didSet { if oldValue != pinyinCandidateRowHeight { setNeedsLayout() } }
+     }
+     #if targetEnvironment(simulator)
++    // hex-mod route2 baseline: 普查访问器——条带基线控件（建议槽/粘贴与
++    // 验证码芯片/下一键盘/撤销/候选展开钮），舞台经 window hitTest 点击。
++    var modCandidateScroll: PinyinCandidateScrollView { candidateScroll }
++    var modCandidatePanelToggle: UIControl { pinyinPanelToggle }
++    var modSlotButtons: [UIControl] { slotButtons }
++    var modPasteControl: UIControl { pasteControl }
++    var modNextKeyboardChip: UIButton { nextKeyboardChip }
++    var modUndoChip: UIButton { undoChip }
++    var modSuggestionTexts: [String] {
++        slotButtons.filter { !$0.isHidden }.compactMap { $0.accessibilityLabel }
++    }
++
+     var pinyinPillGeometry: (frame: CGRect, radius: CGFloat)? {
+         guard pinyinCandidates != nil else { return nil }
+         layoutIfNeeded()
+diff --git a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+index 675a8a3..3dd8abf 100644
+--- a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
++++ b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+@@ -233,6 +233,35 @@ final class PinyinCandidateScrollView: UIScrollView, UIScrollViewDelegate {
+     var totalCandidateControlCount: Int { visibleButtons.count + reusableButtons.count }
+     #endif
+ 
++    #if targetEnvironment(simulator)
++    // hex-mod route2 baseline: 普查访问器——可见候选按钮逐个（下标/按钮/
++    // 中文），舞台按真实点位做 window hitTest 后投递。
++    var modVisibleCandidateCount: Int { visibleButtons.count }
++
++    var modCandidateTexts: [String] {
++        state.map { s in (0..<s.itemCount).map { s.item(at: $0).text } } ?? []
++    }
++
++    var modVisibleCandidates: [(index: Int, button: UIButton, text: String)] {
++        layoutIfNeeded()
++        guard let state else { return [] }
++        return visibleButtons.keys.sorted().compactMap { index in
++            guard let button = visibleButtons[index], index < state.itemCount else { return nil }
++            return (index, button, state.item(at: index).text)
++        }
++    }
++
++    /// hex-mod route2 baseline: 中文候选点按，经 primaryActionTriggered
++    /// 真实触发候选选择（与按钮自身 action 同一路径）。
++    @discardableResult
++    func modTapCandidate(index: Int) -> Bool {
++        layoutIfNeeded()
++        guard let button = visibleButtons[index] else { return false }
++        button.sendActions(for: .primaryActionTriggered)
++        return true
++    }
++    #endif
++
+     @MainActor
+     final class CandidateButton: UIButton {
+         private(set) var binding: (action: PinyinCandidateAction, revision: UInt64)?
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index a35e917..27474df 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -62,6 +62,25 @@ final class FullKeyboardView: UIView {
+     private(set) var palette = FullKeyboardPalette(isDark: false)
+     private var didApplyPalette = false
+     private var subscriptions: Set<AnyCancellable> = []
++    // hex-mod route2 baseline: 普查探针——收起键盘请求计数（舞台无宿主
++    // UIInputViewController，以请求已发出为收起证据；真机由宿主执行
++    // dismissKeyboard）、风格菜单与当前可见面板名、建议文本转发。
++    private(set) var modHideKeyboardRequests = 0
++    #if targetEnvironment(simulator)
++    var modStyleMenu: HexStyleMenuView? { styleMenu }
++    var modVisiblePanelName: String {
++        if emojiPanel != nil { return "emoji" }
++        if showsRecording { return "recording" }
++        if styleMenu != nil { return "menu" }
++        return ""
++    }
++    var modSuggestionTexts: [String] { stripView.modSuggestionTexts }
++    func modRequestDismiss() {
++        modHideKeyboardRequests += 1
++        hostController?.dismissKeyboard()
++    }
++    #endif
++
+     var showsRecording = false { // hex-pinyin
+         didSet { if engine.isPinyinMode { syncSwipeTyping() } }
+     }
+@@ -331,7 +350,7 @@ final class FullKeyboardView: UIView {
+             self?.onReturnKey?()
+         }
+         engine.onEmojiKey = { [weak self] in self?.emojiKeyTapped() }
+-        engine.onDismissKey = { [weak self] in self?.hostController?.dismissKeyboard() }
++        engine.onDismissKey = { [weak self] in self?.modHideKeyboardRequests += 1; self?.hostController?.dismissKeyboard() } // hex-mod route2 baseline: 普查探针
+         engine.onLanguageSwipe = { [weak self] step in self?.switchLanguage(by: step) }
+         routedTarget.onSearchReturn = { [weak self] in self?.endEmojiSearch() }
+ 
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index b5e25a4..fb70114 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -136,13 +136,19 @@ package_variant() {
+   "$scripts/wait-for-xcodebuild.sh"
+   # Remove stale folder references and resource intermediates between variants.
+   rm -rf "$derived/Build"
+-  xcodebuild archive -project HEXMobile.xcodeproj -scheme HEXMobile -configuration Release \
++  # hex-mod route2 baseline: 构建失败时把编译错误以 ::error:: 注解形式输出（CI 日志不可公开下载时靠注解定位）。
++  if ! xcodebuild archive -project HEXMobile.xcodeproj -scheme HEXMobile -configuration Release \
+     -destination 'generic/platform=iOS' -archivePath "$archive" -derivedDataPath "$derived" \
+-    -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates -quiet \
++    -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates \
+     CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= \
+     DEVELOPMENT_TEAM= HEXPY_TEAM_ID= HEXPY_BUNDLE_PREFIX="$bundle_prefix" \
+     PROVISIONING_PROFILE= PROVISIONING_PROFILE_SPECIFIER= BELLHOP_REPORT_KEY= \
+-    HEXPY_SKIP_ZH_ASR="$skip_asr" COMPILER_INDEX_STORE_ENABLE=NO
++    HEXPY_SKIP_ZH_ASR="$skip_asr" COMPILER_INDEX_STORE_ENABLE=NO > "$stage/xcodebuild-$variant.log" 2>&1; then
++    grep -E "error:|BUILD FAILED|The following build commands failed" "$stage/xcodebuild-$variant.log" | head -60 |
++      while IFS= read -r line; do echo "::error::$line"; done
++    tail -n 80 "$stage/xcodebuild-$variant.log"
++    return 1
++  fi
+ 
+   local app="$archive/Products/Applications/HEX.app" keyboard="$archive/Products/Applications/HEX.app/PlugIns/HEXKeyboard.appex"
+   local version
+@@ -198,3 +204,284 @@ done
+ mv "$stage"/*.ipa "$stage"/*.sha256 "$stage/hex-pinyin-icon.png" "$dist/"
+ mv "$stage/altstore-source.json" "$dist/"
+ printf 'Packages and source: %s\n' "$dist"
++
++
++# hex-mod route2 baseline sim-verify (M0): Duo simulator gates on the clean
++# upstream tree. Builds the simulator app, drives the iPhone Duo simulator
++# (inner display --display=3, outer --display=1), captures baseline gate
++# screenshots + geometry JSON, samples CPU, pushes everything to
++# sim-shots-out-mod2. Never fails the IPA build; outcome recorded in
++# sim-shots/sim-status.txt. Baseline shots only: census surfaces, behavior,
++# settings census, return 10-state, upstream theme matrix, voice/dictation.
++(
++  set +e
++  sim_log="$repo/../sim-verify.log"
++  sim_status="FAIL"
++  (
++    set -x
++    export HEXPY_THIRD_PARTY="$third_party"
++    cd "$repo/ios" || exit 11
++    xcodegen generate || exit 12
++    test -d HEXMobile.xcodeproj || exit 13
++    resolved="HEXMobile.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
++    mkdir -p "$(dirname "$resolved")"
++    cp Package.resolved "$resolved"
++    xcodebuild -project HEXMobile.xcodeproj -scheme HEXMobile \
++      -destination 'generic/platform=iOS Simulator' \
++      -derivedDataPath "$repo/../sim-derived" \
++      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO ARCHS=arm64 \
++      build || exit 14
++    APP=$(find "$repo/../sim-derived" -name "HEX.app" -maxdepth 6 | head -n 1)
++    if [ -z "$APP" ]; then APP=$(find "$repo/../sim-derived" -name "*.app" -maxdepth 6 | head -n 1); fi
++    test -n "$APP" || exit 15
++    BUNDLE=$(/usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP/Info.plist")
++    SHOTS="$repo/../sim-shots"
++    mkdir -p "$SHOTS"
++    xcrun simctl list devices available | head -n 60
++    xcrun simctl list devicetypes | grep -i duo || true
++    xcrun simctl list runtimes | tail -n 10
++
++    # --- Duo device: reuse existing, else create from Duo device type ---
++    UDID=$(xcrun simctl list devices available | grep -i "duo" | head -n 1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
++    if [ -z "$UDID" ]; then
++      DTYPE=$(xcrun simctl list devicetypes | grep -i "duo" | head -n 1 | sed -E 's/.*\((com\.apple[^)]*)\).*/\1/')
++      RUNTIME=$(xcrun simctl list runtimes | grep -i "ios 27" | tail -n 1 | sed -E 's/.*\((com\.apple[^)]*)\).*/\1/')
++      if [ -n "$DTYPE" ] && [ -n "$RUNTIME" ]; then
++        UDID=$(xcrun simctl create "HexDuo" "$DTYPE" "$RUNTIME")
++      fi
++    fi
++    DUO=1
++    if [ -z "$UDID" ]; then
++      DUO=0
++      UDID=$(xcrun simctl list devices available | grep -E "iPhone" | head -n 1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
++      echo "WARNING: no Duo simulator; falling back to iPhone $UDID"
++    fi
++    test -n "$UDID" || exit 16
++    echo "UDID=$UDID DUO=$DUO"
++    xcrun simctl boot "$UDID" >/dev/null 2>&1 || true
++    xcrun simctl bootstatus "$UDID" -b
++    xcrun simctl install "$UDID" "$APP" || exit 20
++
++    # geometry capture: stage publishes fixture geometry to app container
++    geo() {
++      local out="$SHOTS/geo-$1.json"
++      local container
++      container=$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data 2>/dev/null)
++      local found=""
++      if [ -n "$container" ]; then
++        local snap="$container/Documents/pinyin-snapshot.json"
++        if [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ]; then found="$snap"; fi
++        if [ -z "$found" ]; then found=$(find "$container" -name "pinyin-snapshot.json" -newer "$SHOTS/.mark" 2>/dev/null | head -n 1); fi
++      fi
++      if [ -n "$found" ]; then cp "$found" "$out"; else echo '{}' > "$out"; fi
++      # hex-mod route2 baseline: 普查失败项 drawHierarchy 截图一并回收。
++      if [ -n "$container" ]; then
++        cp "$container"/Documents/census-*.png "$SHOTS/" 2>/dev/null || true
++      fi
++      echo "geo $1 <- ${found:-none}"
++    }
++
++    # Duo 模拟器默认折叠，内屏截图全黑。simctl 无折叠命令，
++    # 用开源 hinge CLI（brew）切换姿态；display=3 前展开、display=1 前折叠。
++    POSE="closed"
++    if [ "$DUO" = "1" ] && ! command -v hinge >/dev/null 2>&1; then
++      brew install artemnovichkov/tap/hinge >/dev/null 2>&1 || echo "hinge install failed"
++    fi
++    pose() {
++      [ "$DUO" = "1" ] || return 0
++      [ "$POSE" = "$1" ] && return 0
++      if command -v hinge >/dev/null 2>&1; then
++        hinge -d "$UDID" "$1" || echo "hinge $1 failed"
++        sleep 4
++        POSE="$1"
++      else
++        echo "WARNING: hinge unavailable; inner shots will be black"
++      fi
++    }
++
++    shot() {
++      local file="$1" display="$2"; shift 2
++      touch "$SHOTS/.mark"
++      if [ "$display" = "3" ]; then pose open; else pose close; fi
++      xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++      xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id "${file%.png}" "$@" || true
++      sleep 7
++      if [ "$DUO" = "1" ]; then
++        xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
++          xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++      else
++        xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++      fi
++      geo "${file%.png}"
++      echo "shot $file display=$display"
++    }
++
++    shot_long() {
++      local file="$1" display="$2" wait="$3"; shift 3
++      touch "$SHOTS/.mark"
++      if [ "$display" = "3" ]; then pose open; else pose close; fi
++      xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++      xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id "${file%.png}" "$@" || true
++      sleep "$wait"
++      if [ "$DUO" = "1" ]; then
++        xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
++          xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++      else
++        xcrun simctl io "$UDID" screenshot "$SHOTS/$file"
++      fi
++      geo "${file%.png}"
++      echo "shot_long $file display=$display wait=$wait"
++    }
++
++    S="--snap-state full-keyboard-pinyin-"
++    # Gate 1: main app inner full width (no snap state = home)
++    shot main-inner-home.png 3
++    # 设置行点击门——上游 4 行逐行无障碍激活，内屏/折叠各一遍。
++    for page in dictation keyboard privacy experiments; do
++      shot "settings-tap-$page-inner.png" 3 --mod-settings-tap "$page"
++      shot "settings-tap-$page-fold.png" 1 --mod-settings-tap "$page"
++    done
++    # 空格长按滑动移光标（无候选时原版触控板路径）。
++    shot kb-space-cursor-inner.png 3 ${S}mod-space-cursor --pinyin-inner-layout
++    shot kb-space-cursor-fold.png 1 ${S}mod-space-cursor
++    # 候选矩阵：删除重输后候选仍可见 + 英文建议。
++    shot kb-cand-retype.png 3 ${S}mod-cand-retype --pinyin-inner-layout
++    shot kb-cand-english.png 3 ${S}mod-english --pinyin-inner-layout
++    # 听写 replay 流式直达。
++    shot kb-dictation.png 3 ${S}mod-dictation --pinyin-inner-layout
++    # 原版语音两态：波形条+键盘可见+直达上屏 / 全屏聆听预览（占位+文字）/ 折叠双态。
++    shot kb-voice-bar.png 3 ${S}mod-voice-bar --pinyin-inner-layout
++    shot kb-voice-preview.png 3 ${S}mod-voice-preview --pinyin-inner-layout
++    shot kb-voice-preview-words.png 3 ${S}mod-voice-preview-words --pinyin-inner-layout
++    shot kb-voice-bar-fold.png 1 ${S}mod-voice-bar
++    shot kb-voice-preview-fold.png 1 ${S}mod-voice-preview
++    # 验证码芯片：剪贴板预置后触发采集截条带。
++    printf '您的验证码是 123456，请勿泄露' | xcrun simctl pbcopy "$UDID" || true
++    shot kb-code.png 3 ${S}mod-code --pinyin-inner-layout
++    # 回车基线：send 宿主符号态 / default / 组词回车上屏原文。
++    shot kb-return-send.png 3 ${S}mod-return-send --pinyin-inner-layout --mod-return-key send
++    shot kb-return-default.png 3 ${S}mod-return-send --pinyin-inner-layout
++    shot kb-return-commit.png 3 ${S}mod-return-commit --pinyin-inner-layout --mod-return-key send
++
++    # 全量普查 shots（长场景用 shot_long 等普查跑完）。
++    shot_long census-keys-inner.png 3 45 ${S}mod-census-keys --pinyin-inner-layout
++    shot_long census-keys-fold.png 1 45 ${S}mod-census-keys
++    shot_long census-strip-inner.png 3 35 ${S}mod-census-strip --pinyin-inner-layout
++    shot_long census-strip-fold.png 1 35 ${S}mod-census-strip
++    shot_long census-strip-code-inner.png 3 35 ${S}mod-census-strip-code --pinyin-inner-layout --mod-field-type code
++    shot_long census-candidates-inner.png 3 35 ${S}mod-census-candidates --pinyin-inner-layout
++    shot_long census-candidates-fold.png 1 35 ${S}mod-census-candidates
++    shot_long census-panels-inner.png 3 45 ${S}mod-census-panels --pinyin-inner-layout
++    shot_long census-panels-fold.png 1 45 ${S}mod-census-panels
++    shot_long census-timing-inner.png 3 35 ${S}mod-census-timing --pinyin-inner-layout
++    shot_long census-timing-fold.png 1 35 ${S}mod-census-timing
++    shot_long census-languages-inner.png 3 60 ${S}mod-census-languages --pinyin-inner-layout
++    shot_long census-languages-fold.png 1 60 ${S}mod-census-languages
++    shot_long behavior-typing-inner.png 3 25 ${S}mod-behavior-typing --pinyin-inner-layout
++    shot_long behavior-pinyin-inner.png 3 25 ${S}mod-behavior-pinyin --pinyin-inner-layout
++    shot_long behavior-korean-inner.png 3 25 ${S}mod-behavior-korean --pinyin-inner-layout
++    shot_long behavior-fields-number.png 3 20 ${S}mod-behavior-fields --pinyin-inner-layout --mod-field-type number
++    shot_long behavior-fields-password.png 3 20 ${S}mod-behavior-fields --pinyin-inner-layout --mod-field-type password
++    shot_long behavior-fields-url.png 3 20 ${S}mod-behavior-fields --pinyin-inner-layout --mod-field-type url
++    shot_long behavior-fields-email.png 3 20 ${S}mod-behavior-fields --pinyin-inner-layout --mod-field-type email
++    shot_long behavior-fields-code.png 3 20 ${S}mod-behavior-fields --pinyin-inner-layout --mod-field-type code
++    # B1 拼音全流程 / 收起键盘 / 回车行为。
++    shot_long kb-pinyin-flow-inner.png 3 20 ${S}mod-pinyin-flow --pinyin-inner-layout
++    shot_long kb-pinyin-flow-fold.png 1 20 ${S}mod-pinyin-flow
++    shot_long kb-hide-keyboard-inner.png 3 15 ${S}mod-hide-keyboard --pinyin-inner-layout
++    shot_long kb-hide-keyboard-fold.png 1 15 ${S}mod-hide-keyboard
++    shot_long kb-return-behavior-inner.png 3 15 ${S}mod-return-behavior --pinyin-inner-layout --mod-return-key send
++    shot_long kb-return-behavior-fold.png 1 15 ${S}mod-return-behavior --mod-return-key send
++    for rk in search go done join route emergency next continue; do
++      shot_long "kb-return-$rk-inner.png" 3 12 ${S}mod-return-send --pinyin-inner-layout --mod-return-key "$rk"
++    done
++    # 主 App 设置普查（上游 4 页 + home + onboarding，内屏/折叠）。
++    for page in dictation keyboard privacy experiments; do
++      shot_long "settings-census-$page-inner.png" 3 60 --mod-settings-census "$page"
++      shot_long "settings-census-$page-fold.png" 1 60 --mod-settings-census "$page"
++    done
++    shot_long settings-census-home-inner.png 3 40 --mod-settings-census home
++    shot_long settings-census-home-fold.png 1 40 --mod-settings-census home
++    shot_long settings-census-onboarding-inner.png 3 40 --mod-settings-census onboarding
++    # 原版主题矩阵 2d-2h：5 色 × 双态 × 深浅（静止）+ 回车帧 + held 帧。
++    # 主题经上游启动参数 --experiment-keyboard-themes/--keyboard-theme 选定；
++    # 放在最后，避免主题持久化污染前面普查的自动主题基线。
++    for color in black white navy forest ember; do
++      shot_long "keycolor-$color-inner.png" 3 10 ${S}mod-typing --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color"
++      shot_long "keycolor-$color-fold.png" 1 10 ${S}mod-typing --experiment-keyboard-themes --keyboard-theme "$color"
++      shot_long "keycolor-$color-inner-dark.png" 3 10 ${S}mod-typing-dark --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color"
++      shot_long "keycolor-$color-fold-dark.png" 1 10 ${S}mod-typing-dark --experiment-keyboard-themes --keyboard-theme "$color"
++      shot_long "keycolor-$color-return-inner.png" 3 10 ${S}mod-return-send --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color" --mod-return-key send
++      shot_long "keycolor-$color-held-inner.png" 3 10 ${S}mod-theme-held --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color"
++    done
++
++    # CPU sampling (host-side process cputime)
++    cpu_sample() {
++      local label="$1" secs="$2"
++      local pid
++      pid=$(pgrep -f "HEX.app/HEX" | head -n 1)
++      if [ -z "$pid" ]; then echo "cpu $label: no pid" >> "$SHOTS/cpu.txt"; return; fi
++      local t0 t1
++      t0=$(ps -o cputime= -p "$pid" | tr -d ' ')
++      sleep "$secs"
++      t1=$(ps -o cputime= -p "$pid" | tr -d ' ')
++      echo "cpu $label pid=$pid t0=$t0 t1=$t1 wall=${secs}s" >> "$SHOTS/cpu.txt"
++    }
++    : > "$SHOTS/cpu.txt"
++    # 三个 60s 场景——idle / 持续输入 / 听写回放循环。
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" ${S}mod-idle >/dev/null 2>&1 || true
++    sleep 5
++    cpu_sample idle 60
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" ${S}mod-typing-loop >/dev/null 2>&1 || true
++    sleep 5
++    cpu_sample typing 60
++    xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++    xcrun simctl launch "$UDID" "$BUNDLE" ${S}mod-dictation-loop >/dev/null 2>&1 || true
++    sleep 5
++    cpu_sample dictation 60
++    python3 - "$SHOTS/cpu.txt" <<'PYEOF'
++import sys, re
++def secs(t):
++    parts = [float(x) for x in t.split(":")]
++    return parts[0]*60+parts[1] if len(parts)==2 else parts[0]*3600+parts[1]*60+parts[2]
++out=[]
++for line in open(sys.argv[1]):
++    m = re.search(r"cpu (\w+) pid=\d+ t0=(\S+) t1=(\S+) wall=(\d+)s", line)
++    if m:
++        label,t0,t1,wall = m.group(1),m.group(2),m.group(3),int(m.group(4))
++        pct = (secs(t1)-secs(t0))/wall*100
++        out.append(f"cpu_pct {label} {pct:.2f}")
++open(sys.argv[1],"a").write("\n".join(out)+"\n")
++print("\n".join(out))
++PYEOF
++    ls -lh "$SHOTS/"
++  ) > "$sim_log" 2>&1
++  sim_rc=$?
++  if [ "$sim_rc" -eq 0 ]; then sim_status="OK"; fi
++  echo "sim-verify rc=$sim_rc status=$sim_status"
++  grep -E "error:|BUILD FAILED|The following build commands failed" "$sim_log" | head -60 |
++    while IFS= read -r line; do echo "::error::sim-verify $line"; done
++  tail -n 40 "$sim_log"
++  if [ -d "$repo/../mod/.git" ]; then
++    (
++      cd "$repo/../mod" || exit 1
++      git config user.email "sim-verify@github-actions"
++      git config user.name "sim-verify"
++      git checkout -B sim-shots-out-mod2
++      rm -rf sim-shots
++      mkdir -p sim-shots
++      cp -R "$repo/../sim-shots/." sim-shots/ 2>/dev/null
++      cp "$sim_log" sim-shots/sim-verify.log 2>/dev/null
++      printf 'status=%s rc=%s time=%s\n' "$sim_status" "$sim_rc" "$(date -u +%FT%TZ)" > sim-shots/sim-status.txt
++      ls -lh sim-shots/ >> sim-shots/sim-status.txt
++      git add sim-shots
++      git commit -m "sim-verify route2 baseline ($sim_status)" || true
++      git push -f origin sim-shots-out-mod2
++    ) || echo "sim-shots push failed"
++  else
++    echo "mod checkout not found; screenshots left on runner only"
++  fi
++  true
++)

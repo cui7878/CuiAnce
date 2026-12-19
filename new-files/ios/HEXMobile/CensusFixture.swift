@@ -1,0 +1,370 @@
+#if targetEnvironment(simulator)
+import UIKit
+
+// hex-mod v5 patch39a: 全量点击普查引擎（census-harness-design.md 落地）。
+// 坐标级注入：目标点换算到 window 坐标做 window.hitTest 全链证明，
+// 再按控件类型投递（UIControl sendActions / 引擎触摸 / AX activate）；
+// 每项连点 3 次统计成功率（<100% 即红），响应归属 miss/swallowed/wrong
+// 逐项记录；before/after 状态快照 diff 作 oracle；失败项 drawHierarchy
+// 截图落 Documents/census-<面>-<态>-<id>.png。仅模拟器构建包含。
+
+@MainActor
+final class CensusEngine {
+    let surface: String
+    let mode: String
+    /// 路线 2 基线标注：true = 只用上游已有入口（干净上游树可跑基线）；
+    /// false = mod 专属面（设置面板/剪贴板/翻译/计算器/跨屏/T9 等）。
+    var baseline = false
+    /// 失败截图渲染根（舞台键盘视图）。
+    var rootView: UIView?
+    /// 布局代次探针（engine rebuildLayout 计数），由舞台注入。
+    var layoutGeneration: (() -> Int)?
+
+    private(set) var items: [[String: Any]] = []
+    var recordedIdsList: [String] { Array(recordedIds) }
+    private var recordedIds: Set<String> = []
+    /// 源码清单期望 ID（防缩水）；finalize 时与运行时枚举对照。
+    var expectedIds: [String] = []
+    private(set) var unexpectedIds: [String] = []
+
+    init(surface: String, mode: String) {
+        self.surface = surface
+        self.mode = mode
+    }
+
+    // MARK: - settle（runloop 轮询，替代固定 sleep）
+
+    @discardableResult
+    func settle(timeout: TimeInterval = 2.0, until condition: () -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return true }
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        return condition()
+    }
+
+    func settleFixed(_ seconds: TimeInterval) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+    }
+
+    // MARK: - window hitTest 全链
+
+    func windowPoint(of view: UIView, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> CGPoint {
+        let local = CGPoint(x: view.bounds.width * fraction.x, y: view.bounds.height * fraction.y)
+        return view.convert(local, to: nil)
+    }
+
+    func windowFrame(of view: UIView) -> [Double] {
+        let r = view.convert(view.bounds, to: nil)
+        return [Double(r.minX), Double(r.minY), Double(r.width), Double(r.height)]
+    }
+
+    /// 自 window 起逐级 hitTest 的类名链 + 链末端视图。
+    func hitChain(at point: CGPoint, in window: UIWindow) -> (chain: [String], hit: UIView?) {
+        guard let hit = window.hitTest(point, with: nil) else { return (["UIWindow"], nil) }
+        var chain: [String] = []
+        var cursor: UIView? = hit
+        while let view = cursor {
+            chain.append(String(describing: type(of: view)))
+            cursor = view.superview
+        }
+        return (Array(chain.reversed()), hit)
+    }
+
+    func hitDesc(_ view: UIView?) -> String {
+        guard let view else { return "nil" }
+        if let id = view.accessibilityIdentifier, !id.isEmpty { return id }
+        if let label = view.accessibilityLabel, !label.isEmpty { return label }
+        return String(describing: type(of: view))
+    }
+
+    /// 命中须为 target 或其后代（面板错位/被遮挡时落到祖先或兄弟即 miss）。
+    func hitCheck(target: UIView, point: CGPoint) -> (ok: Bool, chain: [String], desc: String, hit: UIView?) {
+        guard let window = target.window else { return (false, [], "no-window", nil) }
+        let (chain, hit) = hitChain(at: point, in: window)
+        var ok = false
+        var cursor: UIView? = hit
+        while let view = cursor {
+            if view === target { ok = true; break }
+            cursor = view.superview
+        }
+        return (ok, chain, hitDesc(hit), hit)
+    }
+
+    /// UIControl 投递：window hitTest 落点证明后 sendActions。
+    /// UISwitch/UISegmentedControl/UISlider 的值翻转由调用方在 action 内完成
+    /// （sendActions 本身不翻转开关，detail 须注明）。
+    func tapControl(_ control: UIControl, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5),
+                    action: (UIControl) -> Void) -> (hit: Bool, chain: [String], desc: String) {
+        control.layoutIfNeeded()
+        let point = windowPoint(of: control, fraction: fraction)
+        let check = hitCheck(target: control, point: point)
+        guard check.ok else { return (false, check.chain, check.desc) }
+        action(control)
+        return (true, check.chain, check.desc)
+    }
+
+    func tapControl(_ control: UIControl, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5),
+                    event: UIControl.Event = .touchUpInside) -> (hit: Bool, chain: [String], desc: String) {
+        tapControl(control, fraction: fraction) {
+            $0.sendActions(for: event)
+            // hex-mod route2 baseline: UIButton primaryAction 接线只认
+            // primaryActionTriggered，默认点按双发两事件覆盖两种接线
+            // （单接线按钮只触发一次，幂等动作无副作用）。
+            if event == .touchUpInside { $0.sendActions(for: .primaryActionTriggered) }
+        }
+    }
+
+    /// 任意视图点按（自定义动作版）：hitTest 落点证明后执行调用方动作
+    /// （如集合视图 didSelect、表格行选择等真实路径）。
+    func tapView(_ view: UIView, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5),
+                 action: () -> Void) -> (hit: Bool, chain: [String], desc: String) {
+        view.layoutIfNeeded()
+        let point = windowPoint(of: view, fraction: fraction)
+        let check = hitCheck(target: view, point: point)
+        guard check.ok else { return (false, check.chain, check.desc) }
+        action()
+        return (true, check.chain, check.desc)
+    }
+
+    /// 任意视图点按：hitTest 落点证明后对命中 UIControl 投递 touchUpInside，
+    /// 非控件则走 accessibilityActivate。
+    func tapView(_ view: UIView, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> (hit: Bool, chain: [String], desc: String) {
+        view.layoutIfNeeded()
+        let point = windowPoint(of: view, fraction: fraction)
+        let check = hitCheck(target: view, point: point)
+        guard check.ok, let hit = check.hit else { return (false, check.chain, check.desc) }
+        if let control = hit as? UIControl {
+            control.sendActions(for: .touchUpInside)
+        } else if let control = view as? UIControl {
+            control.sendActions(for: .touchUpInside)
+        } else {
+            _ = hit.accessibilityActivate()
+        }
+        return (true, check.chain, check.desc)
+    }
+
+    // MARK: - 三连点 + 状态 oracle
+
+    /// 每项连点 3 次：tap 返回命中证明；probe 给 before/after 状态快照；
+    /// expect(before, after) 判响应；reset 在每次尝试后复位（清字段/关面板/
+    /// store 还原由调用方闭包负责）。成功率 <100% 即红。
+    func triple(id: String, method: String, frame: [Double], expectName: String,
+                tap: () -> (hit: Bool, chain: [String], desc: String),
+                probe: () -> [String: String],
+                expect: ([String: String], [String: String]) -> Bool,
+                reset: () -> Void,
+                expectedDead: Bool = false,
+                note: String = "") {
+        var successes = 0
+        var lastHit = false
+        var lastChain: [String] = []
+        var lastDesc = ""
+        var failKind: String?
+        var detailParts: [String] = []
+        let generationAtStart = layoutGeneration?() ?? -1
+        var generationStable = true
+        for attempt in 1...3 {
+            let generationBefore = layoutGeneration?() ?? -1
+            let before = probe()
+            let result = tap()
+            lastHit = result.hit
+            lastChain = result.chain
+            lastDesc = result.desc
+            _ = settle(timeout: 1.0) { expect(before, probe()) }
+            let after = probe()
+            let generationAfter = layoutGeneration?() ?? -1
+            if generationBefore != generationAfter { generationStable = false }
+            let responded = expect(before, after)
+            if result.hit && responded {
+                successes += 1
+            } else if !result.hit {
+                failKind = "miss"
+            } else if before == after {
+                failKind = "swallowed"
+            } else {
+                failKind = "wrong"
+            }
+            if attempt == 1 {
+                detailParts.append(Self.diff(before, after))
+            }
+            reset()
+            settleFixed(0.05)
+        }
+        let passed = successes == 3
+        if !passed { renderFailure(id: id) }
+        record(id: id, method: method, frame: frame, hit: lastHit, chain: lastChain,
+               desc: lastDesc, tapped: true, responded: passed, expectName: expectName,
+               detail: (detailParts + [note]).filter { !$0.isEmpty }.joined(separator: " "),
+               attempts: 3, successes: successes, failKind: passed ? nil : (failKind ?? "swallowed"),
+               generation: generationAtStart, generationStable: generationStable,
+               expectedDead: expectedDead)
+    }
+
+    /// 单次记录（结构性项/缺失项/时序项的单次判定也走此路，attempts 如实填）。
+    func record(id: String, method: String, frame: [Double], hit: Bool, chain: [String],
+                desc: String, tapped: Bool, responded: Bool, expectName: String,
+                detail: String, attempts: Int = 1, successes: Int = 0,
+                failKind: String? = nil, generation: Int = -1,
+                generationStable: Bool = true, expectedDead: Bool = false) {
+        let small = frame.count == 4 && min(frame[2], frame[3]) < 44
+        var item: [String: Any] = [
+            "id": id,
+            "feature": Self.feature(for: id, surface: surface),
+            "method": method,
+            "frame": frame,
+            "hit": hit,
+            "hitChain": chain,
+            "hitTarget": desc,
+            "tapped": tapped,
+            "responded": responded,
+            "expect": expectName,
+            "detail": detail,
+            "attempts": attempts,
+            "successes": successes,
+            "layoutGeneration": generation,
+            "generationStable": generationStable,
+            "smallTarget": small,
+            "expectedDead": expectedDead,
+        ]
+        if let failKind { item["failKind"] = failKind }
+        items.append(item)
+        recordedIds.insert(id)
+    }
+
+    func recordMissing(id: String, detail: String) {
+        record(id: id, method: "none", frame: [0, 0, 0, 0], hit: false, chain: [],
+               desc: "missing", tapped: false, responded: false, expectName: "present",
+               detail: detail, attempts: 0, successes: 0, failKind: "missing")
+        renderFailure(id: id)
+    }
+
+    /// 双路对照：运行时枚举 foundIds 与源码清单 expectedIds 对照，
+    /// 清单内缺失报 missing、清单外报 unexpected（防漏防缩水）。
+    func finalize(foundIds: [String]) -> [String: Any] {
+        let found = Set(foundIds)
+        let expected = Set(expectedIds)
+        var missing: [String] = []
+        for id in expectedIds where !found.contains(id) && !recordedIds.contains(id) {
+            missing.append(id)
+            recordMissing(id: id, detail: "in source census list but not enumerated at runtime")
+        }
+        unexpectedIds = foundIds.filter { !expected.isEmpty && !expected.contains($0) }.sorted()
+        for id in unexpectedIds where !recordedIds.contains(id) {
+            record(id: id, method: "none", frame: [0, 0, 0, 0], hit: false, chain: [],
+                   desc: "unexpected", tapped: false, responded: false, expectName: "enumerated",
+                   detail: "runtime element not in source census list", attempts: 0,
+                   successes: 0, failKind: "unexpected")
+        }
+        let failed = items.filter { ($0["responded"] as? Bool) != true }.map { $0["id"] as? String ?? "?" }
+        return [
+            "total": items.count,
+            "passed": items.count - failed.count,
+            "failedIds": failed,
+            "missingIds": missing,
+            "unexpectedIds": unexpectedIds,
+        ]
+    }
+
+    // MARK: - 失败截图
+
+    func renderFailure(id: String) {
+        guard let rootView, rootView.bounds.width > 0 else { return }
+        let renderer = UIGraphicsImageRenderer(bounds: rootView.bounds)
+        let image = renderer.image { _ in
+            rootView.drawHierarchy(in: rootView.bounds, afterScreenUpdates: true)
+        }
+        guard let data = image.pngData(),
+              let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+        else { return }
+        let safe = id.replacingOccurrences(of: "/", with: "_")
+        try? data.write(to: docs.appendingPathComponent("census-\(surface)-\(mode)-\(safe).png"))
+    }
+
+    static func diff(_ before: [String: String], _ after: [String: String]) -> String {
+        let keys = Set(before.keys).union(after.keys).sorted()
+        let parts = keys.compactMap { key -> String? in
+            let b = before[key] ?? "∅"
+            let a = after[key] ?? "∅"
+            return b == a ? nil : "\(key):'\(b)'->'\(a)'"
+        }
+        return parts.isEmpty ? "no-state-delta" : parts.joined(separator: " ")
+    }
+
+    /// 普查项 → 功能映射：A 清单 ID（upstream-feature-inventory.md）或
+    /// governing B 九项（B1 拼音/B2 离线翻译/B3 剪贴板/B4 收起/B5 双候选空格/
+    /// B6 跨设备/B7 折叠形态/B8 键盘调节/B9 回车发送）；计算器=extra（修不好删）；
+    /// 按键颜色归 A-THEME（用户定版）。A 清单末尾的 B 归属为其自归并，不采用。
+    static func feature(for id: String, surface: String) -> String {
+        let s = id.lowercased()
+        // B 九项优先。
+        if s.contains("hidekeyboard") { return "B4" }
+        if s.contains("kb.clip.") || s.contains("clipboard.") || s.contains("sendimage") { return "B3" }
+        if s.contains("sendtopc") || s.contains("sendpc") || s.contains("crossdevice") || s.hasPrefix("settings.transfer") { return "B6" }
+        if s.contains("kb.cand.translation") || s.contains("dualrow") || s.contains("kbsettings.translate.bilingual") { return "B5" }
+        if s.contains("kb.translate") || s.hasPrefix("translate.") { return "B2" }
+        if s.contains("kb.t9") || s.contains("folded-form") || s.contains("unfolded-form") || s.contains("fold-threshold") || s.contains("foldform") { return "B7" }
+        if s.contains("return-send") { return "B9" }
+        if s.contains("calc") { return "extra-calculator" }
+        if s.contains("kbsettings.translate.voice") || s.contains("voicetranslate") { return "A-DICT-10" }
+        if s.contains("kbsettings.translate.live") { return "A-DICT-09" }
+        if s.contains("kbsettings.keycolor") || surface == "keycolor" { return "A-THEME-01" }
+        if s.contains("kbsettings.haptics") { return "A-ENG-30" }
+        if s.contains("kbsettings.layout.joins") { return "A-PLAT-03" }
+        if s.contains("kbsettings.lab") { return "A-EXP" }
+        if s.contains("kbsettings.status") { return "A-STRIP-07" }
+        if s.contains("kbsettings.") || s.contains("kb.toolbar.") || s.contains("kb.more.") { return "B8" }
+        // A 清单映射。
+        if s.contains("kb.lang") { return "A-LANG" }
+        if s.contains("kb.cand.toggle") || s.contains("kb.cand.panelitem") { return "A-PIN-03" }
+        if s.contains("kb.cand") { return "A-PIN-02" }
+        if s.contains("kb.strip.slot") || s.contains("kb.strip.suggestion") { return "A-STRIP-01" }
+        if s.contains("kb.strip.pastedictation") { return "A-STRIP-06" }
+        if s.contains("kb.strip.paste") { return "A-STRIP-04" }
+        if s.contains("kb.strip.code") { return "A-STRIP-05" }
+        if s.contains("kb.strip.nextkeyboard") { return "A-ENG-28" }
+        if s.contains("kb.strip") { return "A-STRIP-08" }
+        if s.contains("kb.emoji") || s == "kb.key.emoji" { return "A-EMO-01" }
+        if s.contains("kb.voice") || s.contains("kb.hexkey") { return "A-HEX-09" }
+        if s.contains("kb.menu") { return "A-HEX-04" }
+        if s.contains("kb.bar") { return "A-BAR-01" }
+        if s.contains("kb.selection") { return "A-ENG-39" }
+        if s.contains("kb.key.shift") { return "A-ENG-04" }
+        if s.contains("kb.key.delete") { return "A-ENG-16" }
+        if s.contains("kb.key.space") { return "A-PIN-02" }
+        if s.contains("kb.key.return") { return "A-ENG-26" }
+        if s.contains("kb.key.layer") { return "A-ENG-21" }
+        if s.contains("kb.key.custom") { return "A-ENG-32" }
+        if s.contains("kb.key.globe") { return "A-ENG-28" }
+        if s.contains("kb.key.dismiss") { return "A-ENG-29" }
+        if s.contains("kb.key") { return "A-ENG-01" }
+        if s.hasPrefix("settings.dictation") { return "A-SETD" }
+        if s.hasPrefix("settings.keyboard") { return "A-SETK" }
+        if s.hasPrefix("settings.privacy") { return "A-SETP" }
+        if s.hasPrefix("settings.experiments") { return "A-EXP" }
+        if s.hasPrefix("settings.home") { return "A-APP-08" }
+        if s.hasPrefix("settings.") { return "A-APP" }
+        if s.hasPrefix("behavior.") { return "A-ENG" }
+        if s.hasPrefix("pinyin.") { return "A-PIN" }
+        if s.hasPrefix("timing.") { return "A-PIN-02" }
+        if s.hasPrefix("home.") { return "A-APP-01" }
+        if s.hasPrefix("onboarding.") { return "A-APP-04" }
+        return "A-\(surface.uppercased())"
+    }
+
+    /// slug 化（设置行标题 → settings.<page>.<slug> 标识段）。
+    static func slug(_ text: String) -> String {
+        var out = ""
+        for ch in text.lowercased() {
+            if ch.isLetter || ch.isNumber { out.append(ch) }
+            else if !out.hasSuffix("-") && !out.isEmpty { out.append("-") }
+        }
+        while out.hasSuffix("-") { out.removeLast() }
+        return out.isEmpty ? "row" : out
+    }
+}
+#endif
