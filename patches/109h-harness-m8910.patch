@@ -72,21 +72,21 @@ index ef5d80b..a93f973 100644
 +
 +    private func handle(_ connection: NWConnection) {
 +        connection.start(queue: .main)
-+        var buffer = Data()
-+        func receiveMore() {
++        func receiveMore(_ buffer: Data) {
 +            connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, isComplete, _ in
 +                guard let self else { connection.cancel(); return }
++                var buffer = buffer
 +                if let data { buffer.append(data) }
 +                if let request = Self.parse(buffer) {
 +                    self.respond(connection, request: request)
 +                } else if isComplete || buffer.count > 1_048_576 {
 +                    connection.cancel()
 +                } else {
-+                    receiveMore()
++                    receiveMore(buffer)
 +                }
 +            }
 +        }
-+        receiveMore()
++        receiveMore(Data())
 +    }
 +
 +    private struct Request {

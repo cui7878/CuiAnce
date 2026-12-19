@@ -1299,7 +1299,7 @@ index 4cd99fb..535d96f 100644
 +            guard let indexPath = table.indexPath(for: cell),
 +                  let config = table.delegate?.tableView?(table, trailingSwipeActionsConfigurationForRowAt: indexPath)
 +            else { return [] }
-+            return config.actions.map(\.title)
++            return config.actions.compactMap(\.title)
 +        }
 +        return []
 +    }
