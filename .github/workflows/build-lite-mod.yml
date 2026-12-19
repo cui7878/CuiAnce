@@ -5,7 +5,7 @@ name: Build HexPinyin Lite Mod (unsigned IPA)
 
 on:
   push:
-    branches: [hexpinyin-lite-mod]
+    branches: [hexpinyin-lite-mod2]
   workflow_dispatch:
 
 permissions:
@@ -36,11 +36,21 @@ jobs:
         working-directory: hex
         run: |
           set -euo pipefail
-          for p in ../mod/patches/*.patch; do
+          # route2: apply patches in explicit ORDER.txt sequence (snapshot
+          # pushes cannot delete old patch files, so glob apply is unsafe).
+          while IFS= read -r p; do
+            [ -n "$p" ] || continue
             echo "== $p"
-            git apply --whitespace=nowarn "$p"
-          done
-          cp -R ../mod/new-files/ios/. ios/
+            git apply --whitespace=nowarn "../mod/patches/$p"
+          done < ../mod/patches/ORDER.txt
+          # route2: copy new files by explicit manifest only. The mod2 branch
+          # inherits mod-line new-files that must not enter the clean baseline.
+          while IFS= read -r f; do
+            [ -n "$f" ] || continue
+            echo "== new-file $f"
+            mkdir -p "$(dirname "$f")"
+            cp "../mod/new-files/$f" "$f"
+          done < ../mod/new-files/ORDER.txt
           git status --short
 
       - name: Prepare third_party at locked commits
@@ -89,27 +99,27 @@ jobs:
       - name: Rename artifact
         run: |
           set -euo pipefail
-          cp dist/HexPinyin-*-lite.ipa HexPinyin-Lite-mod.ipa
-          shasum -a 256 HexPinyin-Lite-mod.ipa | tee HexPinyin-Lite-mod.ipa.sha256
-          ls -lh HexPinyin-Lite-mod.ipa
+          cp dist/HexPinyin-*-lite.ipa HexPinyin-Lite-mod2.ipa
+          shasum -a 256 HexPinyin-Lite-mod2.ipa | tee HexPinyin-Lite-mod2.ipa.sha256
+          ls -lh HexPinyin-Lite-mod2.ipa
 
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:
-          name: HexPinyin-Lite-mod
+          name: HexPinyin-Lite-mod2
           path: |
-            HexPinyin-Lite-mod.ipa
-            HexPinyin-Lite-mod.ipa.sha256
+            HexPinyin-Lite-mod2.ipa
+            HexPinyin-Lite-mod2.ipa.sha256
           retention-days: 30
 
       - name: Publish IPA to release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: cui7878/CuiAnce
-        run: |          
+        run: |
           set -euo pipefail
-          gh release delete hexpinyin-lite-mod-1 --yes --cleanup-tag 2>/dev/null || true
-          gh release create hexpinyin-lite-mod-1 \
-            HexPinyin-Lite-mod.ipa HexPinyin-Lite-mod.ipa.sha256 \
+          gh release delete hexpinyin-lite-mod2-1 --yes --cleanup-tag 2>/dev/null || true
+          gh release create hexpinyin-lite-mod2-1 \
+            HexPinyin-Lite-mod2.ipa HexPinyin-Lite-mod2.ipa.sha256 \
             --title "HexPinyin Lite Mod (unsigned)" \
-            --notes "Unsigned Lite IPA built from upstream v9.0.0-pinyin.20261204 + mod patches (pinyin default-on, clipboard history). Sign with QuanNengQian enterprise cert before install."
+            --notes "Unsigned Lite IPA built from upstream v9.0.0-pinyin.20261204 + route2 M0 baseline patch 100-harness-baseline (clean upstream + census harness only, zero product-behavior change). Sign with QuanNengQian enterprise cert before install."
