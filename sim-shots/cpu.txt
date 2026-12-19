@@ -1,0 +1,6 @@
+cpu idle pid=81952 t0=0:04.83 t1=0:04.83 wall=60s
+cpu typing pid=86164 t0=0:05.57 t1=0:08.49 wall=60s
+cpu dictation pid=90851 t0=0:03.15 t1=0:03.16 wall=60s
+cpu_pct idle 0.00
+cpu_pct typing 4.87
+cpu_pct dictation 0.02
