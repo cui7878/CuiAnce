@@ -207,12 +207,14 @@ final class CalculatorPanelView: UIView {
         super.layoutSubviews()
         let contentWidth = min(bounds.width - 24, 560)
         let x0 = (bounds.width - contentWidth) / 2
-        let top: CGFloat = 6
-        let headerHeight: CGFloat = 26
-        let displayHeight: CGFloat = 28
-        let resultHeight: CGFloat = 18
-        let bottomInset: CGFloat = 8
-        let gap: CGFloat = 6
+        // hex-mod v4 patch35: 矮面板（高度系数 70% 等）压缩固定区，保证 6 行全可见。
+        let compact = bounds.height < 240
+        let top: CGFloat = compact ? 2 : 6
+        let headerHeight: CGFloat = compact ? 20 : 26
+        let displayHeight: CGFloat = compact ? 20 : 28
+        let resultHeight: CGFloat = compact ? 14 : 18
+        let bottomInset: CGFloat = compact ? 4 : 8
+        let gap: CGFloat = compact ? 4 : 6
 
         titleLabel.frame = CGRect(x: x0 + 4, y: top, width: 120, height: headerHeight)
         doneButton.frame = CGRect(x: x0 + contentWidth - 64, y: top, width: 60, height: headerHeight)
@@ -224,7 +226,7 @@ final class CalculatorPanelView: UIView {
 
         let rowsArea = bounds.height - y - bottomInset
         let rowCount = CGFloat(keyRows.count)
-        let rowHeight = max(20, (rowsArea - gap * (rowCount - 1)) / rowCount)
+        let rowHeight = max(12, (rowsArea - gap * (rowCount - 1)) / rowCount)
         let fontSize = min(20, max(13, rowHeight * 0.5))
         for (r, row) in keyRows.enumerated() {
             let rowY = y + CGFloat(r) * (rowHeight + gap)
