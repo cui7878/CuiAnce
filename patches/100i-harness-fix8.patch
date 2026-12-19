@@ -1,0 +1,49 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index 6307d56..c324b1a 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -243,7 +243,7 @@ struct ContentView: View {
+         for _ in 0..<20 {
+             if let window = UIApplication.shared.connectedScenes
+                 .compactMap({ $0 as? UIWindowScene }).first?.windows.first,
+-               let hit = Self.findAccessibilityElement(id: "settings-row-\(page.rawValue)", in: window) {
++               let hit = Self.findAccessibilityElement(id: "settings-row-\(page.rawValue)", label: page.title, in: window) {
+                 element = hit
+                 break
+             }
+@@ -464,10 +464,16 @@ struct ContentView: View {
+     }
+ 
+     @MainActor
+-    private static func findAccessibilityElement(id: String, in root: UIView) -> NSObject? {
++    private static func findAccessibilityElement(id: String, label: String? = nil, in root: UIView) -> NSObject? {
++        func matches(_ object: NSObject) -> Bool {
++            if (object as? UIAccessibilityIdentification)?.accessibilityIdentifier == id { return true }
++            // 100i: NavigationLink 的标识不达按钮 AX 元素时以标题标签兜底。
++            if let label, object.accessibilityLabel == label { return true }
++            return false
++        }
+         func search(_ object: Any) -> NSObject? {
+             guard let object = object as? NSObject else { return nil }
+-            if (object as? UIAccessibilityIdentification)?.accessibilityIdentifier == id { return object }
++            if matches(object) { return object }
+             for child in object.accessibilityElements ?? [] {
+                 if let hit = search(child) { return hit }
+             }
+@@ -475,7 +481,7 @@ struct ContentView: View {
+         }
+         if let hit = search(root) { return hit }
+         for subview in root.subviews {
+-            if let hit = findAccessibilityElement(id: id, in: subview) { return hit }
++            if let hit = findAccessibilityElement(id: id, label: label, in: subview) { return hit }
+         }
+         return nil
+     }
+@@ -542,6 +548,7 @@ struct ContentView: View {
+                         }
+                         NavigationLink(value: page) {
+                             SettingsLinkLabel(title: page.title, icon: page.icon)
++                                .accessibilityIdentifier("settings-row-\(page.rawValue)") // hex-mod route2 100i: 标识落 label（NavigationLink 标识不达按钮元素）
+                         }
+                         .buttonStyle(.plain)
+                         .accessibilityIdentifier("settings-row-\(page.rawValue)") // hex-mod route2 baseline: 设置行点击门定位

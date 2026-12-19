@@ -1,0 +1,41 @@
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 290b057..2ccb802 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -281,7 +281,13 @@ printf 'Packages and source: %s\n' "$dist"
+       local found=""
+       if [ -n "$container" ]; then
+         local snap="$container/Documents/pinyin-snapshot.json"
+-        if [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ]; then found="$snap"; fi
++        # 100h: wait for THIS capture's snapshot (capture field match) so a
++        # previous launch's snapshot is never copied as this scene's geo.
++        for _ in $(seq 1 40); do
++          if [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ] && grep -q "\"capture\" *: *\"$1\"" "$snap" 2>/dev/null; then found="$snap"; break; fi
++          sleep 0.5
++        done
++        if [ -z "$found" ] && [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ]; then found="$snap"; fi
+         if [ -z "$found" ]; then found=$(find "$container" -name "pinyin-snapshot.json" -newer "$SHOTS/.mark" 2>/dev/null | head -n 1); fi
+       fi
+       if [ -n "$found" ]; then cp "$found" "$out"; else echo '{}' > "$out"; fi
+@@ -333,6 +339,10 @@ printf 'Packages and source: %s\n' "$dist"
+       touch "$SHOTS/.mark"
+       if [ "$display" = "3" ]; then pose open; else pose close; fi
+       xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++      # 100h: wait for the old process to die so launch starts a fresh
++      # process with this shot's arguments (stale-process launches kept
++      # the previous capture id and scene).
++      for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "HEX.app/HEX" >/dev/null 2>&1 || break; sleep 0.3; done
+       launch_app --pinyin-capture-id "${file%.png}" "$@"
+       sleep 7
+       if [ "$DUO" = "1" ]; then
+@@ -350,6 +360,10 @@ printf 'Packages and source: %s\n' "$dist"
+       touch "$SHOTS/.mark"
+       if [ "$display" = "3" ]; then pose open; else pose close; fi
+       xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++      # 100h: wait for the old process to die so launch starts a fresh
++      # process with this shot's arguments (stale-process launches kept
++      # the previous capture id and scene).
++      for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "HEX.app/HEX" >/dev/null 2>&1 || break; sleep 0.3; done
+       launch_app --pinyin-capture-id "${file%.png}" "$@"
+       sleep "$wait"
+       if [ "$DUO" = "1" ]; then
