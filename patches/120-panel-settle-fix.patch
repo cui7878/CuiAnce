@@ -1,0 +1,596 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 5ae0927..a646c75 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -832,6 +832,7 @@ final class PinyinSnapshotCanvas: UIView {
+             if let more = overlay.modToolButtons.first(where: { $0.id == "more" }) {
+                 _ = engine.tapControl(more.button)
+                 keyboard.layoutIfNeeded()
++                _ = settlePresentedPanel(census: engine)
+                 if let grid = keyboard.modPresentedPanel as? ModMoreGridView {
+                     for button in grid.modGridButtons {
+                         let toolId = button.accessibilityIdentifier ?? "?"
+@@ -842,6 +843,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                       tap: {
+                                           if self.keyboard.modPresentedPanel as? ModMoreGridView == nil {
+                                               _ = engine.tapControl(more.button); self.keyboard.layoutIfNeeded()
++                                              _ = self.settlePresentedPanel(census: engine)
+                                           }
+                                           guard let fresh = (self.keyboard.modPresentedPanel as? ModMoreGridView)?.modGridButtons
+                                               .first(where: { $0.accessibilityIdentifier == toolId }) else { return (false, [], "gone") }
+@@ -857,6 +859,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                   tap: {
+                                       if self.keyboard.modPresentedPanel as? ModMoreGridView == nil {
+                                           _ = engine.tapControl(more.button); self.keyboard.layoutIfNeeded()
++                                          _ = self.settlePresentedPanel(census: engine)
+                                       }
+                                       guard let fresh = self.keyboard.modPresentedPanel as? ModMoreGridView else { return (false, [], "gone") }
+                                       return engine.tapControl(fresh.modCollapseButton)
+@@ -1445,11 +1448,33 @@ final class PinyinSnapshotCanvas: UIView {
+ 
+     private func closeModPanels() {
+         keyboard.modPanels.dismiss()
++        window?.layoutIfNeeded()
+         keyboard.layoutIfNeeded()
+     }
+ 
++    /// 面板落定（120-panel-settle-fix）：宿主按 preferredHeight 增高键盘
++    /// 是异步的（appliedLift 被 bounds.height−keysHeight 钳住），呈现后
++    /// 立即量帧/点按必 miss。整窗 layout 轮询至面板高非零且稳定后再返回。
++    @discardableResult
++    private func settlePresentedPanel(census: CensusEngine) -> UIView? {
++        guard let panel = keyboard.modPresentedPanel else { return nil }
++        census.settleFixed(0.15)
++        _ = census.settle(timeout: 2.5) {
++            self.window?.layoutIfNeeded()
++            self.setNeedsLayout()
++            self.layoutIfNeeded()
++            self.keyboard.layoutIfNeeded()
++            panel.layoutIfNeeded()
++            return panel.bounds.height >= 100
++        }
++        _ = census.settleLayout(for: panel)
++        panel.layoutIfNeeded()
++        return panel
++    }
++
+     /// 工具打开面板：优先真实按钮点按（window hitTest 证明），工具行
+     /// 让位时经产品分发入口 handleModTool（同一守卫链），路径如实记录。
++    /// 面板呈现后落定再返回，后续量帧/点按不再读过渡帧。
+     @discardableResult
+     private func openTool(_ id: String, census: CensusEngine) -> Bool {
+         keyboard.layoutIfNeeded()
+@@ -1457,12 +1482,17 @@ final class PinyinSnapshotCanvas: UIView {
+             let hit = census.tapControl(button).hit
+             keyboard.layoutIfNeeded()
+             flowFields["openPath_\(id)"] = hit ? "button" : "button-miss"
+-            if hit { return true }
++            if hit {
++                _ = settlePresentedPanel(census: census)
++                return true
++            }
+         }
+         keyboard.handleModTool(id)
+         keyboard.layoutIfNeeded()
+         flowFields["openPath_\(id)"] = "dispatch"
+-        return keyboard.modPanels.presentedKind != nil
++        let presented = keyboard.modPanels.presentedKind != nil
++        if presented { _ = settlePresentedPanel(census: census) }
++        return presented
+     }
+ 
+     /// 译文落地等待（即时层同步 + 250ms 防抖异步层）。
+@@ -1544,10 +1574,14 @@ final class PinyinSnapshotCanvas: UIView {
+     }
+ 
+     /// 工具显隐/排序：隐藏 translate → 顺序变化；move dismiss → 顺序变化；复原。
++    /// 顺序口径同口径对照：before/afterMove/restored 均读工具行内联清单
++    /// （overlay prefix 5），store 全量顺序另记字段（120 修复：原 before
++    /// 读 store 全量 7 项而 restored 读内联 5 项，restored 恒 false）。
+     private func runToolbarTools() {
+         ensureToolbarVisible()
+         let store = ModToolStore.shared
+-        let before = store.visibleTools(hasFullAccess: keyboard.model.hasFullAccess).map(\.id)
++        let storeBefore = store.visibleTools(hasFullAccess: keyboard.model.hasFullAccess).map(\.id)
++        let before = keyboard.stripView.modToolbarOverlay.modToolButtons.map(\.id)
+         store.setHidden(true, for: "translate")
+         keyboard.stripView.modRefreshToolbar()
+         keyboard.layoutIfNeeded()
+@@ -1561,10 +1595,13 @@ final class PinyinSnapshotCanvas: UIView {
+         keyboard.stripView.modRefreshToolbar()
+         keyboard.layoutIfNeeded()
+         let restored = keyboard.stripView.modToolbarOverlay.modToolButtons.map(\.id)
++        let storeRestored = store.visibleTools(hasFullAccess: keyboard.model.hasFullAccess).map(\.id)
+         modFields["toolbar_orderBefore"] = before.joined(separator: ",")
+         modFields["toolbar_orderAfterMove"] = afterMove.joined(separator: ",")
+         modFields["toolbar_hiddenApplied"] = !afterHide.contains("translate") && before.contains("translate")
+-        modFields["toolbar_restored"] = restored == before
++        modFields["toolbar_restored"] = restored == before && storeRestored == storeBefore
++        modFields["toolbar_storeOrderBefore"] = storeBefore.joined(separator: ",")
++        modFields["toolbar_storeOrderRestored"] = storeRestored.joined(separator: ",")
+     }
+ 
+     /// 更多网格：打开 → 网格工具清单 → 点剪贴板网格钮进剪贴板面板 → 收起钮关闭。
+@@ -1590,6 +1627,7 @@ final class PinyinSnapshotCanvas: UIView {
+         var collapseClosed = false
+         if let grid2 = keyboard.modPresentedPanel as? ModMoreGridView {
+             _ = census.tapControl(grid2.modCollapseButton)
++            _ = census.settle(timeout: 1.5) { self.keyboard.modPanels.presentedKind == nil }
+             keyboard.layoutIfNeeded()
+             collapseClosed = keyboard.modPanels.presentedKind == nil
+         }
+@@ -1618,7 +1656,15 @@ final class PinyinSnapshotCanvas: UIView {
+         type("hell")
+         keyboard.refreshStrip()
+         keyboard.layoutIfNeeded()
+-        census.settleFixed(0.2)
++        // 落定后重找槽位（条带刷新后槽位 frame/实例仍可能变，折叠态
++        // 过期落点必 miss）：轮询至 hello 槽位出现且整窗布局稳定再慢点。
++        _ = census.settle(timeout: 1.5) {
++            self.window?.layoutIfNeeded()
++            self.keyboard.layoutIfNeeded()
++            return self.keyboard.stripView.modSlotButtons.contains {
++                !$0.isHidden && ($0.accessibilityLabel ?? "").contains("hello")
++            }
++        }
+         if let slot = keyboard.stripView.modSlotButtons.first(where: { ($0.accessibilityLabel ?? "").contains("hello") }) {
+             _ = census.slowTapControl(slot, hold: 0.6)
+             keyboard.layoutIfNeeded()
+@@ -1670,6 +1716,7 @@ final class PinyinSnapshotCanvas: UIView {
+             modFields["settings_rowCount"] = 0
+             return
+         }
++        _ = settlePresentedPanel(census: census)
+         panel.layoutIfNeeded()
+         let rows = panel.modRowCensus
+         var overlaps = 0
+@@ -1727,11 +1774,22 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["settings_moduleStates"] = moduleStates()
+         modFields["settings_restored"] = moduleStates() == statesBefore
+         // 滚到底末行完整可见（截图变体 --mod-settings-scroll 决定终态滚动）。
+-        panel.modScrollToLastRow()
+-        keyboard.layoutIfNeeded()
++        // 落定后滚动并复核：automaticDimension 估算高下单次 scrollToRow
++        // 落点会漂，轮询至末行 frame 落入面板窗口矩形（至多重滚 3 次）。
++        var lastVisible = false
++        for _ in 0..<3 {
++            panel.modScrollToLastRow()
++            window?.layoutIfNeeded()
++            keyboard.layoutIfNeeded()
++            panel.layoutIfNeeded()
++            let rowsNow = panel.modRowCensus
++            let panelRect = panel.convert(panel.bounds, to: nil)
++            lastVisible = rowsNow.last.map { panelRect.insetBy(dx: -0.5, dy: -0.5).contains($0.frame) } ?? false
++            if lastVisible { break }
++            census.settleFixed(0.15)
++        }
+         let afterRows = panel.modRowCensus
+-        let panelWindow = panel.convert(panel.bounds, to: nil)
+-        let lastVisible = afterRows.last.map { panelWindow.insetBy(dx: -0.5, dy: -0.5).contains($0.frame) } ?? false
++        _ = afterRows
+         modFields["settings_lastRowVisible"] = lastVisible
+         modFields["settingsCensus_lastRowVisible"] = lastVisible
+         let scrollArg = FullKeyboardSnapshotStage.argument(after: "--mod-settings-scroll") ?? "bottom"
+@@ -1757,13 +1815,16 @@ final class PinyinSnapshotCanvas: UIView {
+     }
+ 
+     /// 设置单元格开关点按：按行标题定位可见单元格的 UISwitch 并翻转。
++    /// 落定后滚动并轮询目标单元格可见；翻转在 tapControl 命中后才执行
++    /// （原先命中前先 toggle，miss 时开关视觉态与 ModSwitch 脱节）。
+     @discardableResult
+     private func tapSettingsSwitch(title: String, panel: ModSettingsPanelView, census: CensusEngine) -> Bool {
++        _ = settlePresentedPanel(census: census)
+         panel.layoutIfNeeded()
+         guard let table = panel.subviews.first(where: { $0 is UITableView }) as? UITableView else { return false }
+-        // 先滚到目标行（行序与 modRowCensus 一致）。
+-        let rows = panel.modRowCensus
+-        if let index = rows.firstIndex(where: { $0.title == title }) {
++        func scrollToTitleRow() {
++            let rows = panel.modRowCensus
++            guard let index = rows.firstIndex(where: { $0.title == title }) else { return }
+             var remaining = index
+             var section = 0
+             while section < table.numberOfSections {
+@@ -1775,17 +1836,29 @@ final class PinyinSnapshotCanvas: UIView {
+                 remaining -= count
+                 section += 1
+             }
+-            panel.layoutIfNeeded()
+         }
+-        for cell in table.visibleCells {
+-            let labels = allLabels(in: cell)
+-            guard labels.contains(title) else { continue }
+-            if let toggle = allSwitches(in: cell).first {
+-                toggle.isOn.toggle()
+-                return census.tapControl(toggle, action: { $0.sendActions(for: .valueChanged) }).hit
++        func targetSwitch() -> UISwitch? {
++            for cell in table.visibleCells where allLabels(in: cell).contains(title) {
++                if let toggle = allSwitches(in: cell).first { return toggle }
+             }
++            return nil
+         }
+-        return false
++        scrollToTitleRow()
++        var toggle: UISwitch?
++        _ = census.settle(timeout: 2.0) {
++            self.window?.layoutIfNeeded()
++            panel.layoutIfNeeded()
++            table.layoutIfNeeded()
++            toggle = targetSwitch()
++            if toggle == nil { scrollToTitleRow() }
++            return toggle != nil
++        }
++        guard let toggle else { return false }
++        return census.tapControl(toggle) { control in
++            guard let toggle = control as? UISwitch else { return }
++            toggle.isOn.toggle()
++            toggle.sendActions(for: .valueChanged)
++        }.hit
+     }
+ 
+     private func allLabels(in view: UIView) -> [String] {
+@@ -2068,6 +2141,12 @@ final class PinyinSnapshotCanvas: UIView {
+         let buttonAfter = keyboard.stripView.modCandidateScroll.modVisibleCandidates.first(where: { $0.text == "你好" })?.button
+         modFields["f2_pauseMs"] = 300
+         modFields["f2_buttonStable"] = buttonBefore != nil && buttonBefore === buttonAfter
++        // dual 在停顿点按前量（上屏后组字结束双行归零，终态 geo 会假红）；
++        // modFields 覆盖常驻实时值，记停顿瞬间双行数。
++        settleTranslations(census)
++        let dualAtPause = keyboard.stripView.modCandidateScroll.modDualRowVisibleCount
++        modFields["bilingual_dualRowCount"] = dualAtPause
++        modFields["dualRowVisibleCount"] = dualAtPause
+         _ = tapCandidate(text: "你好", census: census)
+         keyboard.layoutIfNeeded()
+         modFields["f2_field"] = target.text
+@@ -2082,8 +2161,18 @@ final class PinyinSnapshotCanvas: UIView {
+         settleTranslations(census)
+         census.settleFixed(0.3)
+         modFields["bilingual_noticeText"] = keyboard.bilingualNoticeText ?? ""
+-        // 点提示 ✕ 关闭（FullAccessHintView 的 Dismiss 钮）。
++        // 点提示 ✕ 关闭：条带组字态不显示提示（候选行优先），先结束组字
++        // 使提示可见再点 Dismiss（产品保留提示至用户关闭，见协调器）。
++        resetTyping()
++        keyboard.refreshStrip()
++        _ = census.settle(timeout: 1.5) {
++            self.window?.layoutIfNeeded()
++            self.keyboard.layoutIfNeeded()
++            return CensusEngine.axView(label: "Dismiss", in: self.keyboard.stripView) != nil
++                && (self.keyboard.bilingualNoticeText ?? "").isEmpty == false
++        }
+         _ = census.tapAxLabel(label: "Dismiss", in: keyboard.stripView)
++        _ = census.settle(timeout: 1.5) { (self.keyboard.bilingualNoticeText ?? "").isEmpty }
+         keyboard.refreshStrip()
+         keyboard.layoutIfNeeded()
+         resetTyping()
+@@ -2138,10 +2227,14 @@ final class PinyinSnapshotCanvas: UIView {
+ 
+     private func openTranslatePanel(_ census: CensusEngine) -> TranslatePanelView? {
+         ensureToolbarVisible()
+-        _ = openTool("translate", census: census)
++        // 幂等呈现：已呈现时不再点工具（present 同 kind 会 toggle 关闭）。
++        if keyboard.modVisiblePanelName != "mod-translate" {
++            _ = openTool("translate", census: census)
++        }
+         // 宿主字段清掉占位 x（面板 target override 后经 Stage target 直删）。
+         while !target.text.isEmpty { target.deleteBackward() }
+         keyboard.layoutIfNeeded()
++        _ = settlePresentedPanel(census: census)
+         return keyboard.modPresentedPanel as? TranslatePanelView
+     }
+ 
+@@ -2158,16 +2251,16 @@ final class PinyinSnapshotCanvas: UIView {
+             return
+         }
+         modFields["translate_panelVisible"] = keyboard.modVisiblePanelName == "mod-translate" ? "true" : "false"
+-        let pickerHit = census.hitCheck(target: panel.modPairButton, point: census.windowPoint(of: panel.modPairButton)).ok
++        let pickerHit = census.hitCheckSettled(target: panel.modPairButton).ok
+         modFields["translate_hasLanguagePicker"] = pickerHit ? "true" : "false"
+         modFields["translate_languageCount"] = SentenceTranslator.pairs.count
+-        modFields["translate_hasCollapse"] = census.hitCheck(target: panel.modCollapseButton, point: census.windowPoint(of: panel.modCollapseButton)).ok ? "true" : "false"
+-        modFields["translate_hasInputArea"] = census.hitCheck(target: panel.target.textView, point: census.windowPoint(of: panel.target.textView)).ok ? "true" : "false"
++        modFields["translate_hasCollapse"] = census.hitCheckSettled(target: panel.modCollapseButton).ok ? "true" : "false"
++        modFields["translate_hasInputArea"] = census.hitCheckSettled(target: panel.target.textView).ok ? "true" : "false"
+         panel.modSetInput("你好")
+         settlePanelResult(census, panel: panel)
+         let resultLabel = allLabels(in: panel).contains(panel.modResultText) && !panel.modResultText.isEmpty
+         modFields["translate_hasResultArea"] = resultLabel ? "true" : "false"
+-        modFields["translate_hasCommit"] = census.hitCheck(target: panel.modCommitButton, point: census.windowPoint(of: panel.modCommitButton)).ok ? "true" : "false"
++        modFields["translate_hasCommit"] = census.hitCheckSettled(target: panel.modCommitButton).ok ? "true" : "false"
+         modFields["translate_inputText"] = panel.modInputText
+         modFields["translate_resultText"] = panel.modResultText
+         modFields["translate_statusText"] = panel.modStatusText
+@@ -2260,7 +2353,7 @@ final class PinyinSnapshotCanvas: UIView {
+             modFields["translate_commitField"] = ""
+             return
+         }
+-        modFields["translate_hasCommit"] = census.hitCheck(target: panel.modCommitButton, point: census.windowPoint(of: panel.modCommitButton)).ok ? "true" : "false"
++        modFields["translate_hasCommit"] = census.hitCheckSettled(target: panel.modCommitButton).ok ? "true" : "false"
+         type("nihao")
+         keyboard.layoutIfNeeded()
+         _ = tapCandidate(text: "你好", census: census)
+@@ -2347,9 +2440,11 @@ final class PinyinSnapshotCanvas: UIView {
+         panel.modSetInput("你好")
+         settlePanelResult(census, panel: panel)
+         _ = census.tapControl(panel.modCollapseButton)
++        _ = census.settle(timeout: 1.5) { self.keyboard.modPanels.presentedKind == nil }
+         keyboard.layoutIfNeeded()
+         modFields["translate_panelClosedAfterCollapse"] = keyboard.modPanels.presentedKind == nil
+         _ = openTool("translate", census: census)
++        _ = settlePresentedPanel(census: census)
+         if let panel2 = keyboard.modPresentedPanel as? TranslatePanelView {
+             modFields["translate_inputAfterReopen"] = panel2.modInputText
+         } else {
+@@ -2384,41 +2479,69 @@ final class PinyinSnapshotCanvas: UIView {
+         target.insertText("x")
+         keyboard.refreshStrip()
+         keyboard.layoutIfNeeded()
++        // 幂等呈现：已呈现时只刷新落定（present 同 kind 会 toggle 关闭，
++        // 普查 reseed 重复打开曾把面板关掉后拿陈旧实例点按）。
++        if keyboard.modVisiblePanelName == "mod-clipboard",
++           let current = keyboard.modPresentedPanel as? ClipboardPanelView {
++            current.reload()
++            _ = settlePresentedPanel(census: census)
++            while !target.text.isEmpty { target.deleteBackward() }
++            keyboard.layoutIfNeeded()
++            return current
++        }
+         _ = openTool("clipboard", census: census)
+         while !target.text.isEmpty { target.deleteBackward() }
+         keyboard.layoutIfNeeded()
++        _ = settlePresentedPanel(census: census)
+         return keyboard.modPresentedPanel as? ClipboardPanelView
+     }
+ 
++    /// 当前剪贴板面板（普查闭包每次现取，工厂每次新建实例，捕获旧实例必 miss）。
++    private func currentClipboardPanel() -> ClipboardPanelView? {
++        keyboard.modPresentedPanel as? ClipboardPanelView
++    }
++
+     private func clipboardTable(_ panel: ClipboardPanelView) -> UITableView? {
+         panel.subviews.first(where: { $0 is UITableView }) as? UITableView
+     }
+ 
++    /// 落定后找剪贴板行：面板高未达时 table 高为 0、visibleCells 为空，
++    /// 轮询整窗布局至目标 cell 可见（120-panel-settle-fix）。
++    private func settledClipboardCell(text: String, panel: ClipboardPanelView, census: CensusEngine) -> (table: UITableView, cell: UITableViewCell, indexPath: IndexPath)? {
++        guard let table = clipboardTable(panel) else { return nil }
++        var found: (UITableView, UITableViewCell, IndexPath)?
++        _ = census.settle(timeout: 2.5) {
++            self.window?.layoutIfNeeded()
++            self.keyboard.layoutIfNeeded()
++            panel.layoutIfNeeded()
++            table.layoutIfNeeded()
++            for cell in table.visibleCells where self.allLabels(in: cell).contains(where: { $0.contains(text) }) {
++                if let indexPath = table.indexPath(for: cell), cell.frame.height > 0 {
++                    found = (table, cell, indexPath)
++                    return true
++                }
++            }
++            return false
++        }
++        return found
++    }
++
+     /// 点剪贴板行：cell window hitTest 后经表格 delegate didSelect 真实路径。
+     @discardableResult
+     private func tapClipboardEntry(text: String, panel: ClipboardPanelView, census: CensusEngine) -> Bool {
+-        guard let table = clipboardTable(panel) else { return false }
+-        table.layoutIfNeeded()
+-        for cell in table.visibleCells where allLabels(in: cell).contains(where: { $0.contains(text) }) {
+-            guard let indexPath = table.indexPath(for: cell) else { continue }
+-            return census.tapView(cell) {
+-                table.delegate?.tableView?(table, didSelectRowAt: indexPath)
+-            }.hit
+-        }
+-        return false
++        guard let (table, cell, indexPath) = settledClipboardCell(text: text, panel: panel, census: census) else { return false }
++        return census.tapView(cell) {
++            table.delegate?.tableView?(table, didSelectRowAt: indexPath)
++        }.hit
+     }
+ 
+     /// 左滑动作标题（delegate 配置存在性证明）。
+     private func clipboardSwipeTitles(panel: ClipboardPanelView, text: String) -> [String] {
+-        guard let table = clipboardTable(panel) else { return [] }
+-        table.layoutIfNeeded()
+-        for cell in table.visibleCells where allLabels(in: cell).contains(where: { $0.contains(text) }) {
+-            guard let indexPath = table.indexPath(for: cell),
+-                  let config = table.delegate?.tableView?(table, trailingSwipeActionsConfigurationForRowAt: indexPath)
+-            else { return [] }
+-            return config.actions.compactMap(\.title)
+-        }
+-        return []
++        let census = census ?? makeCensus(surface: "m4567-clip-swipe", baseline: false)
++        guard let (table, _, indexPath) = settledClipboardCell(text: text, panel: panel, census: census),
++              let config = table.delegate?.tableView?(table, trailingSwipeActionsConfigurationForRowAt: indexPath)
++        else { return [] }
++        return config.actions.compactMap(\.title)
+     }
+ 
+     private func runClipboardCollect() {
+@@ -2499,15 +2622,19 @@ final class PinyinSnapshotCanvas: UIView {
+         }
+         let clearButton = panel.modHeaderButtons[2]
+         _ = census.tapControl(clearButton)
++        _ = census.settle(timeout: 1.5) { clearButton.title(for: .normal) == "确认清空？" }
+         keyboard.layoutIfNeeded()
+         modFields["clipboard_clearArmedTitle"] = clearButton.title(for: .normal) ?? ""
+         if keepPin {
+             census.settleFixed(3.2)
++            _ = census.settle(timeout: 1.5) { clearButton.title(for: .normal) == "清空" }
+             modFields["clipboard_clearDisarmedTitle"] = clearButton.title(for: .normal) ?? ""
+             _ = census.tapControl(clearButton)
++            _ = census.settle(timeout: 1.5) { clearButton.title(for: .normal) == "确认清空？" }
+             keyboard.layoutIfNeeded()
+         }
+         _ = census.tapControl(clearButton)
++        _ = census.settle(timeout: 1.5) { panel.modTexts.isEmpty }
+         keyboard.layoutIfNeeded()
+         modFields["clipboard_entriesAfter"] = panel.modTexts.joined(separator: "|")
+         modFields["clipboard_emptyVisible"] = panel.modEmptyVisible ? "true" : "false"
+@@ -2530,12 +2657,16 @@ final class PinyinSnapshotCanvas: UIView {
+         collectClipboard("布局条一")
+         collectClipboard("布局条二")
+         guard let panel = openClipboardPanel(census) else { return }
++        _ = settlePresentedPanel(census: census)
+         panel.layoutIfNeeded()
+         let panelFrame = panel.convert(panel.bounds, to: nil)
+         let planeFrame = keyboard.plane.convert(keyboard.plane.bounds, to: nil)
+-        modFields["clipboard_planeVisible"] = (!keyboard.plane.isHidden && keyboard.plane.alpha > 0.99) ? "true" : "false"
++        // 键面可见：全键盘平面或九宫格平面（折叠态 T9 激活时全平面隐藏、
++        // T9 键面可见，只读 plane 会在折叠态假红）。
++        let keysVisible = (!keyboard.plane.isHidden && keyboard.plane.alpha > 0.99) || keyboard.modT9Active
++        modFields["clipboard_planeVisible"] = keysVisible ? "true" : "false"
+         modFields["clipboard_panelAboveKeys"] = panelFrame.maxY <= planeFrame.minY + 1 ? "true" : "false"
+-        modFields["clipboard_hasAddButton"] = census.hitCheck(target: panel.modHeaderButtons[0], point: census.windowPoint(of: panel.modHeaderButtons[0])).ok ? "true" : "false"
++        modFields["clipboard_hasAddButton"] = census.hitCheckSettled(target: panel.modHeaderButtons[0]).ok ? "true" : "false"
+         modFields["clipboard_rowHeights"] = panel.modRowHeights.map { "\(Int($0))" }.joined(separator: ",")
+         modFields["clipboard_panelHeight"] = Double(panelFrame.height)
+     }
+@@ -2545,7 +2676,7 @@ final class PinyinSnapshotCanvas: UIView {
+         resetTyping()
+         UIPasteboard.general.string = "新增置顶文本"
+         guard let panel = openClipboardPanel(census) else { return }
+-        modFields["clipboard_hasAddButton"] = census.hitCheck(target: panel.modHeaderButtons[0], point: census.windowPoint(of: panel.modHeaderButtons[0])).ok ? "true" : "false"
++        modFields["clipboard_hasAddButton"] = census.hitCheckSettled(target: panel.modHeaderButtons[0]).ok ? "true" : "false"
+         _ = census.tapControl(panel.modHeaderButtons[0])
+         keyboard.layoutIfNeeded()
+         modFields["clipboard_entriesAfter"] = panel.modTexts.joined(separator: "|")
+@@ -2557,6 +2688,7 @@ final class PinyinSnapshotCanvas: UIView {
+         collectClipboard("电脑条")
+         guard let panel = openClipboardPanel(census) else { return }
+         _ = census.tapControl(panel.modHeaderButtons[1])
++        _ = census.settle(timeout: 1.5) { !panel.modStatusText.isEmpty }
+         keyboard.layoutIfNeeded()
+     }
+ 
+@@ -2598,6 +2730,10 @@ final class PinyinSnapshotCanvas: UIView {
+     }
+ 
+     /// 剪贴板普查面（clipboard-census 双态，EXPECTED_MIN=7）。
++    /// 120-panel-settle-fix：reseed 幂等呈现（已呈现只刷新，present 同
++    /// kind 的 toggle 曾把面板关掉）；tap/probe 闭包每次现取当前面板
++    /// （工厂每次新建实例，捕获旧实例的按钮不在窗口必 miss）；cell
++    /// 搜索与点按经落定轮询。
+     private func runCensusClipboard() {
+         let engine = makeCensus(surface: "clipboard", baseline: false)
+         var found: [String] = []
+@@ -2609,7 +2745,7 @@ final class PinyinSnapshotCanvas: UIView {
+             _ = self.openClipboardPanel(engine)
+         }
+         reseed()
+-        guard let panel = keyboard.modPresentedPanel as? ClipboardPanelView else {
++        guard let panel = currentClipboardPanel() else {
+             engine.recordMissing(id: "kb.clip.panel", detail: "clipboard panel did not open")
+             engine.expectedIds = ["kb.clip.panel"]
+             censusSummaryFields = engine.finalize(foundIds: [])
+@@ -2618,7 +2754,10 @@ final class PinyinSnapshotCanvas: UIView {
+         found.append("kb.clip.entry-tap")
+         engine.triple(id: "kb.clip.entry-tap", method: "hittested-control", frame: engine.windowFrame(of: panel),
+                       expectName: "entryInserts",
+-                      tap: { self.tapClipboardEntry(text: "保留条", panel: panel, census: engine) ? (true, [], "cell") : (false, [], "no-cell") },
++                      tap: {
++                          guard let current = self.currentClipboardPanel() else { return (false, [], "no-panel") }
++                          return self.tapClipboardEntry(text: "保留条", panel: current, census: engine) ? (true, [], "cell") : (false, [], "no-cell")
++                      },
+                       probe: { self.censusProbe() },
+                       expect: { _, a in (a["field"] ?? "") == "保留条" },
+                       reset: { reseed() })
+@@ -2626,58 +2765,74 @@ final class PinyinSnapshotCanvas: UIView {
+         engine.triple(id: "kb.clip.entry-pin", method: "hittested-control", frame: engine.windowFrame(of: panel),
+                       expectName: "entryPins",
+                       tap: {
+-                          let titles = self.clipboardSwipeTitles(panel: panel, text: "保留条")
+-                          panel.modPinEntry(text: "保留条")
++                          guard let current = self.currentClipboardPanel() else { return (false, [], "no-panel") }
++                          let titles = self.clipboardSwipeTitles(panel: current, text: "保留条")
++                          current.modPinEntry(text: "保留条")
+                           return (titles.contains("置顶") || titles.contains("取消置顶"), [], "swipe-pin:\(titles.joined(separator: ","))")
+                       },
+-                      probe: { ["pinned": panel.modPinnedTexts.joined(separator: "|")] },
++                      probe: { ["pinned": ClipboardHistoryStore.shared.pinnedEntries.map(\.text).joined(separator: "|")] },
+                       expect: { _, a in (a["pinned"] ?? "").contains("保留条") },
+                       reset: { reseed() })
+         found.append("kb.clip.entry-delete")
+         engine.triple(id: "kb.clip.entry-delete", method: "hittested-control", frame: engine.windowFrame(of: panel),
+                       expectName: "entryDeletes",
+                       tap: {
+-                          let titles = self.clipboardSwipeTitles(panel: panel, text: "待删条")
+-                          panel.modDeleteEntry(text: "待删条")
++                          guard let current = self.currentClipboardPanel() else { return (false, [], "no-panel") }
++                          let titles = self.clipboardSwipeTitles(panel: current, text: "待删条")
++                          current.modDeleteEntry(text: "待删条")
+                           return (titles.contains("删除"), [], "swipe-delete:\(titles.joined(separator: ","))")
+                       },
+-                      probe: { ["texts": panel.modTexts.joined(separator: "|")] },
++                      probe: { ["texts": ClipboardHistoryStore.shared.historyEntries.map(\.text).joined(separator: "|")] },
+                       expect: { _, a in !(a["texts"] ?? "").contains("待删条") },
+                       reset: { reseed() })
+         found.append("kb.clip.code-tap")
+         engine.triple(id: "kb.clip.code-tap", method: "hittested-control", frame: engine.windowFrame(of: panel),
+                       expectName: "codeFills",
+-                      tap: { self.tapClipboardEntry(text: "验证码 123456", panel: panel, census: engine) ? (true, [], "cell") : (false, [], "no-cell") },
++                      tap: {
++                          guard let current = self.currentClipboardPanel() else { return (false, [], "no-panel") }
++                          return self.tapClipboardEntry(text: "验证码 123456", panel: current, census: engine) ? (true, [], "cell") : (false, [], "no-cell")
++                      },
+                       probe: { self.censusProbe() },
+                       expect: { _, a in (a["field"] ?? "") == "123456" },
+                       reset: { reseed() })
+         found.append("kb.clip.add")
+         engine.triple(id: "kb.clip.add", method: "hittested-control", frame: engine.windowFrame(of: panel.modHeaderButtons[0]),
+                       expectName: "addPinsPasteboard",
+-                      tap: { UIPasteboard.general.string = "普查新增条"; return engine.tapControl(panel.modHeaderButtons[0]) },
+-                      probe: { ["pinned": panel.modPinnedTexts.joined(separator: "|")] },
++                      tap: {
++                          guard let current = self.currentClipboardPanel() else { return (false, [], "no-panel") }
++                          UIPasteboard.general.string = "普查新增条"
++                          return engine.tapControl(current.modHeaderButtons[0])
++                      },
++                      probe: { ["pinned": ClipboardHistoryStore.shared.pinnedEntries.map(\.text).joined(separator: "|")] },
+                       expect: { _, a in (a["pinned"] ?? "").contains("普查新增条") },
+                       reset: { reseed() })
+         found.append("kb.clip.computer")
+         engine.triple(id: "kb.clip.computer", method: "hittested-control", frame: engine.windowFrame(of: panel.modHeaderButtons[1]),
+                       expectName: "computerPlaceholderStatus",
+-                      tap: { engine.tapControl(panel.modHeaderButtons[1]) },
+-                      probe: { ["status": panel.modStatusText] },
++                      tap: {
++                          guard let current = self.currentClipboardPanel() else { return (false, [], "no-panel") }
++                          return engine.tapControl(current.modHeaderButtons[1])
++                      },
++                      probe: { ["status": self.currentClipboardPanel()?.modStatusText ?? ""] },
+                       expect: { _, a in (a["status"] ?? "").contains("跨设备模块启用") },
+                       reset: {})
+         found.append("kb.clip.clear-arm")
+         engine.triple(id: "kb.clip.clear-arm", method: "hittested-control", frame: engine.windowFrame(of: panel.modHeaderButtons[2]),
+                       expectName: "clearArms",
+-                      tap: { engine.tapControl(panel.modHeaderButtons[2]) },
+-                      probe: { ["title": panel.modHeaderButtons[2].title(for: .normal) ?? ""] },
++                      tap: {
++                          guard let current = self.currentClipboardPanel() else { return (false, [], "no-panel") }
++                          return engine.tapControl(current.modHeaderButtons[2])
++                      },
++                      probe: { ["title": self.currentClipboardPanel()?.modHeaderButtons[2].title(for: .normal) ?? ""] },
+                       expect: { _, a in a["title"] == "确认清空？" },
+                       reset: { engine.settleFixed(3.2) })
+         found.append("kb.clip.collapse")
+         engine.triple(id: "kb.clip.collapse", method: "hittested-control", frame: engine.windowFrame(of: panel.modHeaderButtons[3]),
+                       expectName: "panelCollapses",
+                       tap: {
+-                          if self.keyboard.modPresentedPanel as? ClipboardPanelView == nil { reseed() }
+-                          return engine.tapControl(panel.modHeaderButtons[3])
++                          if self.currentClipboardPanel() == nil { reseed() }
++                          guard let current = self.currentClipboardPanel() else { return (false, [], "no-panel") }
++                          return engine.tapControl(current.modHeaderButtons[3])
+                       },
+                       probe: { self.censusProbe() },
+                       expect: { _, a in a["panel"] != "mod-clipboard" },
+@@ -2715,6 +2870,7 @@ final class PinyinSnapshotCanvas: UIView {
+         if let grid = keyboard.modPresentedPanel as? ModMoreGridView,
+            let button = grid.modGridButtons.first(where: { $0.accessibilityIdentifier == "mod-more-dismiss" }) {
+             hit = census.tapControl(button).hit
++            _ = census.settle(timeout: 1.5) { self.keyboard.modHideKeyboardRequests > before }
+             keyboard.layoutIfNeeded()
+         }
+         flowFields["hideRequestsBefore"] = "\(before)"

@@ -141,16 +141,18 @@ nonisolated enum CalculatorEngine {
 // MARK: - 候选子项接线
 
 extension FullKeyboardView {
-    /// refreshStrip 钩子：尾部算式成立时注入「10-2=8」候选（上屏结果）。
+    /// refreshStrip 钩子：尾部算式成立时注入「10-2=8」候选（点按上屏
+    /// 完整算式，用户裁定：候选上屏的是算式本身，不是只上屏结果）。
     /// 拼音模式不注入（拼音候选条归拼音，计算走面板）；隐藏建议实验
     /// 开时本注入在过滤之后执行——计算候选不属于词语建议，保留。
     func modInjectCalculatorSuggestion(_ suggestions: inout [KeyboardSuggestion]) {
         guard ModSwitch.calculator, ModSwitch.calcCandidate, !engine.isPinyinMode else { return }
         guard let trailing = CalculatorEngine.trailingExpression(
             in: engine.target.documentContextBeforeInput ?? "") else { return }
+        let fullEquation = "\(trailing.expression)=\(trailing.result)"
         let suggestion = KeyboardSuggestion(
-            displayText: "\(trailing.expression)=\(trailing.result)",
-            replacement: trailing.result,
+            displayText: fullEquation,
+            replacement: fullEquation,
             kind: .secondary)
         guard !suggestions.contains(suggestion) else { return }
         suggestions.append(suggestion)
@@ -159,13 +161,15 @@ extension FullKeyboardView {
 
 extension FullKeyboardEngine {
     /// acceptSuggestion 头部守卫：候选与当前尾部算式重算匹配时，
-    /// 删算式原文、只上屏结果（完整算式上屏走面板「上屏算式」）。
+    /// 删算式原文、上屏完整算式「10-2=8」（用户裁定；只上屏结果
+    /// 走面板「上屏结果」）。
     func modAcceptCalculatorSuggestion(_ suggestion: KeyboardSuggestion) -> Bool {
         guard ModSwitch.calculator, ModSwitch.calcCandidate, !isPinyinMode else { return false }
         guard let trailing = CalculatorEngine.trailingExpression(
             in: target.documentContextBeforeInput ?? "") else { return false }
-        guard suggestion.displayText == "\(trailing.expression)=\(trailing.result)",
-              suggestion.replacement == trailing.result else { return false }
+        let fullEquation = "\(trailing.expression)=\(trailing.result)"
+        guard suggestion.displayText == fullEquation,
+              suggestion.replacement == fullEquation else { return false }
         // 尾部算式在宿主文本中的实际长度（含空格/原始运算符字符）。
         let before = target.documentContextBeforeInput ?? ""
         var deleteCount = 0
@@ -190,7 +194,7 @@ extension FullKeyboardEngine {
         }
         guard matched == 0 else { return false }
         for _ in 0..<deleteCount { target.deleteBackward() }
-        insert(trailing.result, source: nil)
+        insert(fullEquation, source: nil)
         return true
     }
 }

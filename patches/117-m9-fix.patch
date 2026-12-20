@@ -1,0 +1,259 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index b8c6d6c..f7bafc3 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -3019,11 +3019,17 @@ final class PinyinSnapshotCanvas: UIView {
+ 
+     // MARK: M9 键盘调节
+ 
+-    /// 当前字母键高集合（混排帧判定：任一帧内所有键高比例一致）。
+-    private func letterKeyHeights() -> [Double] {
+-        keyboard.engine.layout.keys.compactMap { key in
+-            if case .character = key.kind { return Double(key.frame.height) }
+-            return nil
++    /// 117-m9-fix: 混排帧判定按行分组——数字行键高与字母行本就不同，
++    /// 全集极差会把合法的数字行误判混排；混排的定义是同一行内键高不一致
++    /// （新旧系数同帧并存），故逐行查极差。
++    private func mixedFrameDetected() -> Bool {
++        var byRow: [Int: [Double]] = [:]
++        for key in keyboard.engine.layout.keys {
++            if case .character = key.kind { byRow[key.row, default: []].append(Double(key.frame.height)) }
++        }
++        return byRow.values.contains { heights in
++            guard let lo = heights.min(), let hi = heights.max() else { return false }
++            return hi - lo > 0.5
+         }
+     }
+ 
+@@ -3041,9 +3047,16 @@ final class PinyinSnapshotCanvas: UIView {
+         let baseHeight = Double(keyboard.preferredHeight)
+         let baseFirstRowY = Double(keyboard.engine.layout.keys.filter { $0.row == 0 }.map(\.frame.minY).min() ?? 0)
+         let baseStripHeight = Double(keyboard.engine.layout.stripFrame.height)
++        // 117-m9-fix: 可缩放键区 = 键区高 − 上下固定内边距（keysTop/keysBottom
++        // 与条带一样不随系数缩放，见 modScaled）；期望差值只对可缩放部分计。
++        let baseMetrics = keyboard.engine.layout.metrics
++        let scalableKeys = Double(baseMetrics.keysArea - baseMetrics.keysTop - baseMetrics.keysBottom)
+         let scale = FullKeyboardSnapshotStage.argument(after: "--mod-height-scale")
+             .flatMap(Double.init) ?? 1.0
+-        // 逐帧步进（模拟滑杆拖动）：每步采样键高极差，混排帧即极差 > 0.5。
++        // 117-m9-fix: 代次基线在高度变化开始前捕获——预览步进本身就是改高
++        // （每步重建），在步进后捕获会把已发生的重建误读为「未重建」。
++        let generationBefore = keyboard.engine.modLayoutGeneration
++        // 逐帧步进（模拟滑杆拖动）：每步采样逐行键高极差，混排帧即同行极差 > 0.5。
+         var mixedOk = true
+         var steps = 0
+         let stepCount = 6
+@@ -3051,27 +3064,37 @@ final class PinyinSnapshotCanvas: UIView {
+             let value = 1.0 + (scale - 1.0) * Double(step) / Double(stepCount)
+             keyboard.modPreviewHeightScale(CGFloat(value))
+             keyboard.layoutIfNeeded()
+-            let heights = letterKeyHeights()
+-            if let lo = heights.min(), let hi = heights.max(), hi - lo > 0.5 { mixedOk = false }
++            if mixedFrameDetected() { mixedOk = false }
+             steps += 1
+         }
+-        KeyboardAdjustStore.shared.setHeightScale(scale)
+-        let generationBefore = keyboard.engine.modLayoutGeneration
+-        keyboard.modSyncKeyboardAdjust()
++        // 提交走产品提交路（清预览 + 落盘），与滑杆抬起一致。
++        keyboard.modCommitHeightScale(scale)
+         let generationAtTap = keyboard.engine.modLayoutGeneration
+-        // 首帧点按：改高后不做 settle，立即空格→n→i 三连点。
++        // 首帧点按：改高后不做 settle，立即空格→n→i 三连点。宿主按新
++        // preferredHeight 改键盘 frame 是首帧的一部分（真机触摸只会投递到
++        // 已改尺寸的视图），先落定整窗布局再点——旧 frame 下按 fitted
++        // 旧几何算的落点会在新布局里错行（130 档空格点误入字母行）。
++        window?.layoutIfNeeded()
++        keyboard.layoutIfNeeded()
+         var successes = 0
++        var tapDetail: [String] = []
+         if let key = keyboard.engine.layout.key(.space) {
+-            let hit = tapPlaneKey(key, engine: census).hit
+-            if hit && target.text == " " { successes += 1 }
++            let result = tapPlaneKey(key, engine: census)
++            let ok = result.hit && target.text == " "
++            if ok { successes += 1 }
++            tapDetail.append("space:hit=\(result.hit) ok=\(ok) field=\(target.text)")
+         }
+         if let key = keyboard.engine.layout.key(.character("n")) {
+-            let hit = tapPlaneKey(key, engine: census).hit
+-            if hit && (target.marked.contains("n") || keyboard.engine.isComposingPinyin) { successes += 1 }
++            let result = tapPlaneKey(key, engine: census)
++            let ok = result.hit && (target.marked.contains("n") || keyboard.engine.isComposingPinyin)
++            if ok { successes += 1 }
++            tapDetail.append("n:hit=\(result.hit) ok=\(ok) marked=\(target.marked)")
+         }
+         if let key = keyboard.engine.layout.key(.character("i")) {
+-            let hit = tapPlaneKey(key, engine: census).hit
+-            if hit && (target.marked == "ni" || (keyboard.engine.pinyin.candidates?.itemCount ?? 0) >= 1) { successes += 1 }
++            let result = tapPlaneKey(key, engine: census)
++            let ok = result.hit && (target.marked == "ni" || (keyboard.engine.pinyin.candidates?.itemCount ?? 0) >= 1)
++            if ok { successes += 1 }
++            tapDetail.append("i:hit=\(result.hit) ok=\(ok) marked=\(target.marked)")
+         }
+         setNeedsLayout()
+         layoutIfNeeded()
+@@ -3079,9 +3102,8 @@ final class PinyinSnapshotCanvas: UIView {
+         let scaledHeight = Double(keyboard.preferredHeight)
+         let firstRowY = Double(keyboard.engine.layout.keys.filter { $0.row == 0 }.map(\.frame.minY).min() ?? 0)
+         let stripHeight = Double(keyboard.engine.layout.stripFrame.height)
+-        // 键区高（preferredHeight 去条带与 lift）：差值应为键区 ×(系数−1)。
+-        let baseKeys = baseHeight - baseStripHeight
+-        let expectedDelta = baseKeys * (scale - 1.0)
++        // 期望差值 = 可缩放键区 ×(系数−1)（条带与 keysTop/keysBottom 固定）。
++        let expectedDelta = scalableKeys * (scale - 1.0)
+         modFields["heightScale"] = scale
+         modFields["adjustBaseHeight"] = baseHeight
+         modFields["adjustScaledHeight"] = scaledHeight
+@@ -3093,7 +3115,10 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["adjustMixedFrameSteps"] = steps
+         modFields["adjustFirstFrameAttempts"] = 3
+         modFields["adjustFirstFrameSuccesses"] = successes
+-        modFields["adjustFirstFrameOk"] = successes == 3 && generationAtTap > generationBefore
++        modFields["adjustFirstFrameDetail"] = tapDetail.joined(separator: " | ")
++        // 系数 1.0 无高度变化、无重建可言，代次条件真空成立（三点全中为准）。
++        modFields["adjustFirstFrameOk"] = successes == 3
++            && (abs(scale - 1.0) < 0.001 || generationAtTap > generationBefore)
+         modFields["adjustGenerationBefore"] = generationBefore
+         modFields["adjustGenerationAtTap"] = generationAtTap
+         modFields["adjustEffectiveScale"] = Double(keyboard.engine.modHeightScale)
+@@ -3103,6 +3128,23 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["dictationWarmupProbeNote"] = "slot-only: cold-start dictation warmUp latency baseline pending device measurement"
+     }
+ 
++    /// 117-m9-fix: 把设置表内标题行滚入视口（遍历找滚动视图，按行
++    /// 窗口 frame 换算 contentOffset 居中），供行内动作钮坐标点按。
++    private func scrollSettingsRowIntoView(_ settings: ModSettingsPanelView, title: String) {
++        func findScroll(_ view: UIView) -> UIScrollView? {
++            if let scroll = view as? UIScrollView { return scroll }
++            for sub in view.subviews { if let found = findScroll(sub) { return found } }
++            return nil
++        }
++        guard let scroll = findScroll(settings),
++              let row = settings.modRowCensus.first(where: { $0.title == title }) else { return }
++        let contentRect = scroll.convert(row.frame, from: nil)
++        let maxOffset = max(0, scroll.contentSize.height - scroll.bounds.height)
++        let targetY = min(max(0, contentRect.midY - scroll.bounds.height / 2), maxOffset)
++        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: targetY), animated: false)
++        settings.layoutIfNeeded()
++    }
++
+     /// M9 F6 三路落盘：设置面板滑杆 valueChanged 只预览（存储不变），
+     /// touchCancel/touchUpInside/touchUpOutside 三路均落盘（取消不回滚）；
+     /// verify 相位（新进程）读存储值保持。经设置面板行打开调节面板。
+@@ -3118,20 +3160,25 @@ final class PinyinSnapshotCanvas: UIView {
+         KeyboardAdjustStore.shared.setHeightScale(1.0)
+         keyboard.modSyncKeyboardAdjust()
+         keyboard.layoutIfNeeded()
+-        // 经设置面板打开调节面板（行标题定位 + 坐标点按）。
++        // 经设置面板打开调节面板（行标题定位 + 点按行内「打开」钮）。
+         var viaSettings = false
+         _ = tapTool(id: "settings", census: census)
++        window?.layoutIfNeeded()
+         keyboard.layoutIfNeeded()
+         if let settings = keyboard.modPresentedPanel as? ModSettingsPanelView {
+-            settings.modScrollToLastRow()
++            // 117-m9-fix: 先把目标行滚入设置表视口（滚到底末行会把调节行
++            // 顶出视口），再点行尾「打开」钮——行中心落点命中标题标签，
++            // 动作钮在行尾（trailing −16），中心点按不触发行动作。
++            scrollSettingsRowIntoView(settings, title: "键盘高度与震动")
++            window?.layoutIfNeeded()
++            keyboard.layoutIfNeeded()
+             if let row = settings.modRowCensus.first(where: { $0.title == "键盘高度与震动" }) {
+-                // 行中心窗口坐标 → 设置面板内分数坐标，坐标点按行内「打开」
+-                // 钮（hitTest 落点证明后投递，行动作打开调节面板）。
+-                let windowPoint = CGPoint(x: row.frame.midX, y: row.frame.midY)
++                let windowPoint = CGPoint(x: row.frame.maxX - 36, y: row.frame.midY)
+                 let local = settings.convert(windowPoint, from: nil)
+                 let fraction = CGPoint(x: settings.bounds.width > 0 ? local.x / settings.bounds.width : 0.5,
+                                        y: settings.bounds.height > 0 ? local.y / settings.bounds.height : 0.5)
+                 _ = census.tapView(settings, fraction: fraction)
++                window?.layoutIfNeeded()
+                 keyboard.layoutIfNeeded()
+                 viaSettings = keyboard.modVisiblePanelName == "mod-keyboardAdjust"
+             }
+@@ -3144,19 +3191,28 @@ final class PinyinSnapshotCanvas: UIView {
+             modFields["adjustPanelVisible"] = false
+             return
+         }
++        // 117-m9-fix: 面板呈现改键盘高度，整窗布局落定后再驱动滑杆——
++        // 首个坐标探针按旧几何算点会 miss（预览事件未投递即此因）。
++        window?.layoutIfNeeded()
++        keyboard.layoutIfNeeded()
+         panel.layoutIfNeeded()
++        window?.layoutIfNeeded()
+         // 预览：valueChanged 1.2 → 引擎系数变、存储不变。
+-        _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 1.2, events: .valueChanged)
++        let previewDrive = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 1.2, events: .valueChanged)
++        modFields["adjustPreviewDriveHit"] = previewDrive.hit
+         keyboard.layoutIfNeeded()
+         modFields["adjustPreviewScale"] = Double(keyboard.engine.modHeightScale)
+         modFields["adjustStoreDuringPreview"] = KeyboardAdjustStore.shared.heightScale
+         // touchCancel 落盘 1.2（取消不回滚）。
+         _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 1.2, events: .touchCancel)
+         modFields["adjustStoreAfterCancel"] = KeyboardAdjustStore.shared.heightScale
++        // 每次提交改键盘高度：下一路驱动前落定整窗布局，防旧几何落点 miss。
++        window?.layoutIfNeeded(); keyboard.layoutIfNeeded(); panel.layoutIfNeeded()
+         // touchUpInside 落盘 0.8。
+         _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 0.8, events: .valueChanged)
+         _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 0.8, events: .touchUpInside)
+         modFields["adjustStoreAfterUpInside"] = KeyboardAdjustStore.shared.heightScale
++        window?.layoutIfNeeded(); keyboard.layoutIfNeeded(); panel.layoutIfNeeded()
+         // touchUpOutside 落盘 1.1（verify 相位断言此值保持）。
+         _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 1.1, events: .valueChanged)
+         _ = census.driveSlider(identifier: "mod-adjust-slider", in: panel, value: 1.1, events: .touchUpOutside)
+@@ -3184,7 +3240,11 @@ final class PinyinSnapshotCanvas: UIView {
+         let cursorBefore = target.cursorLocation
+         spaceCursorSwipe()
+         let deltaOn = abs(target.cursorLocation - cursorBefore)
+-        // 关：同步后回调 nil，横移不计数。
++        // 关：同步后回调 nil，横移不计数。117-m9-fix: 开相位横移已把光标
++        // 推到文首，关相位同向横移无路可走（delta=0 误读为「关时不动」）；
++        // 先把光标复位文末再横移，关相位须证明「光标真动了但零震动」。
++        target.adjustTextPosition(byCharacterOffset: target.text.count - target.cursorLocation)
++        keyboard.layoutIfNeeded()
+         KeyboardAdjustStore.shared.setHapticCursor(false)
+         keyboard.modSyncKeyboardAdjust()
+         let callbackPresentOff = keyboard.engine.onCursorStep != nil
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+index d174724..d346e16 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+@@ -819,9 +819,19 @@ final class FullKeyboardEngine {
+         finishedWord = nil
+         adaptiveTouch?.forget()
+         suggestionSpaceBefore = nil
++        // hex-mod route2 M9: 光标逐格回调按「实际走过的字符格」计数——
++        // 请求偏移可越过文本边界（宿主钳制）或跨行步进被宿主忽略，
++        // 震动格数须与光标真实位移一致，不得按请求偏移多震。
++        let contextBefore = onCursorStep != nil ? target.documentContextBeforeInput : nil
+         target.adjustTextPosition(byCharacterOffset: offset)
+-        // hex-mod route2 M9: 光标逐格回调（视图层按开关震动；nil 时零开销）
+-        if let onCursorStep { for _ in 0..<abs(offset) { onCursorStep() } }
++        if let onCursorStep {
++            var steps = abs(offset)
++            if let contextBefore, let contextAfter = target.documentContextBeforeInput,
++               contextBefore.hasPrefix(contextAfter) || contextAfter.hasPrefix(contextBefore) {
++                steps = abs(contextAfter.count - contextBefore.count)
++            }
++            for _ in 0..<steps { onCursorStep() }
++        }
+         refreshAutoCapitalization()
+         refreshSuggestions()
+     }
+diff --git a/ios/HEXShared/FullKeyboard/TrackpadCursor.swift b/ios/HEXShared/FullKeyboard/TrackpadCursor.swift
+index 8a91181..a74bc36 100644
+--- a/ios/HEXShared/FullKeyboard/TrackpadCursor.swift
++++ b/ios/HEXShared/FullKeyboard/TrackpadCursor.swift
+@@ -378,6 +378,11 @@ nonisolated enum TrackpadCursor {
+             let overlap = (max(low, 0), min(high, text.count))
+             hostCaughtUp = false
+             guard overlap.0 <= overlap.1 else { return false }
++            // hex-mod route2 M9: 空重叠且非 crossing 是宿主上下文滞后（刚发出的
++            // 移动尚未反映在 context 里）——无共享字符可比对，下方 near 比对会
++            // 空真通过，把滞后文本当新文本并入使布局文本翻倍、光标多走一倍。
++            // crossing（步进到已知文本之外等宿主显示）才允许空重叠并入。
++            guard crossing != nil || overlap.1 > overlap.0 else { return false }
+             // Compare near the cursor: a host that hasn't caught up reads as another place.
+             var near = (max(overlap.0, host - 48), min(overlap.1, host + 48))
+             if near.0 >= near.1 { near = (max(overlap.0, overlap.1 - 48), overlap.1) }

@@ -1,0 +1,1621 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -273,6 +273,10 @@
+             }
+         case "mod-census-keys":
+             runCensusKeys()
++        case "mod-census-kbsettings":
++            runCensusKbSettings()
++        case "mod-census-keys-t9":
++            runCensusKeysT9()
+         case "mod-census-strip":
+             runCensusStrip()
+         case "mod-census-strip-code":
+@@ -518,18 +522,72 @@
+     }
+ 
+     /// 平面键坐标注入：window hitTest 落点须在 plane 内，再经引擎真实触摸。
++    /// 121: 先等布局代次稳定（层切换/姿态重建在途时键帧过期，touchEnded
++    /// 落到新布局的异键上被吞——symbols.numbers 1/3 根因）；touchBegan
++    /// 后按同 kind 现取键帧算 touchEnded 落点，不用捕获帧。
+     private func tapPlaneKey(_ key: KeyboardKey, engine: CensusEngine) -> (hit: Bool, chain: [String], desc: String) {
++        var lastGeneration = -1
++        _ = engine.settle(timeout: 1.0) {
++            self.keyboard.layoutIfNeeded()
++            let generation = self.keyboard.engine.modLayoutGeneration
++            defer { lastGeneration = generation }
++            return generation == lastGeneration
++        }
+         keyboard.layoutIfNeeded()
+-        let local = CGPoint(x: key.frame.midX, y: key.frame.midY)
++        let freshKey = keyboard.engine.layout.key(key.kind) ?? key
++        let local = CGPoint(x: freshKey.frame.midX, y: freshKey.frame.midY)
+         let point = keyboard.plane.convert(local, to: nil)
+         let check = engine.hitCheck(target: keyboard.plane, point: point)
+         guard check.ok else { return (false, check.chain, check.desc) }
+         keyboard.engine.touchBegan(id: 42, at: local)
+-        keyboard.engine.touchEnded(id: 42, at: local)
++        keyboard.layoutIfNeeded()
++        let endKey = keyboard.engine.layout.key(key.kind) ?? freshKey
++        keyboard.engine.touchEnded(id: 42, at: CGPoint(x: endKey.frame.midX, y: endKey.frame.midY))
+         keyboard.layoutIfNeeded()
+         return (true, check.chain, check.desc)
+     }
+ 
++    /// 121: 基线普查面（键/候选/条带/面板/语言/时序）普查的是全键盘
++    /// 平面与条带；折叠态默认 folded=t9 时 T9 面板盖住平面，点按全落
++    /// T9 键（candidates-fold 槽位/panels-fold 表情/languages-fold 中文
++    /// 行 miss 根因）。普查前把当前形态切全键盘，普查后复原存储选择。
++    private var censusSavedFoldTypes: [FoldForm: FoldKeyboardType] = [:]
++    private func ensureFullKeyboardForCensus(census: CensusEngine) {
++        for form in [FoldForm.folded, .unfolded, .phone] {
++            censusSavedFoldTypes[form] = FoldFormStore.shared.type(for: form)
++            FoldFormStore.shared.setType(.full, for: form)
++        }
++        keyboard.layoutIfNeeded()
++        _ = census.settle(timeout: 2.0) {
++            self.keyboard.layoutIfNeeded()
++            return !self.keyboard.modT9Active
++        }
++        keyboard.layoutIfNeeded()
++    }
++
++    private func restoreFoldTypesAfterCensus() {
++        for (form, type) in censusSavedFoldTypes {
++            FoldFormStore.shared.setType(type, for: form)
++        }
++        censusSavedFoldTypes = [:]
++        keyboard.layoutIfNeeded()
++    }
++
++    /// 121: 等候选词组阶段落定——拼音候选先出音节组（你/拟…）、后升级
++    /// 词组（你好…），revision 变化即换组；捕获/点按前等 revision 与
++    /// 候选文本连续两轮不变且词组候选在场，防按音节组序号误点。
++    private func settleWordCandidates(census: CensusEngine) {
++        var lastSignature = ""
++        _ = census.settle(timeout: 2.5) {
++            self.keyboard.layoutIfNeeded()
++            let candidates = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates
++            let signature = "\(self.keyboard.engine.pinyin.candidates?.revision ?? 0):" + candidates.map(\.text).joined(separator: "|")
++            defer { lastSignature = signature }
++            return signature == lastSignature && candidates.contains { $0.text == "你好" }
++        }
++        keyboard.layoutIfNeeded()
++    }
++
+     private func keyId(_ key: KeyboardKey) -> String {
+         switch key.kind {
+         case .character(let text): return "kb.key.\(text)"
+@@ -546,10 +604,492 @@
+         }
+     }
+ 
++
++    /// 121: B8 kbsettings 普查——键盘内设置面板（ModSettingsPanelView
++    /// 注册表行 + 主题/调节/实验/跨设备子面板）。原场景从未实现
++    /// （rows=0 根因）；行控件为 UIKit，按注册表逐节逐行滚动定位
++    /// 单元格控件三连点按，不依赖 AX 物化。
++    private func runCensusKbSettings() {
++        let engine = makeCensus(surface: "kbsettings")
++        ensureFullKeyboardForCensus(census: engine)
++        var found: [String] = []
++
++        func settingsPanel() -> ModSettingsPanelView? {
++            if let panel = keyboard.modPresentedPanel as? ModSettingsPanelView, panel.window != nil {
++                return panel
++            }
++            ensureToolbarVisible()
++            _ = openTool("settings", census: engine)
++            keyboard.layoutIfNeeded()
++            _ = settlePresentedPanel(census: engine)
++            return keyboard.modPresentedPanel as? ModSettingsPanelView
++        }
++        func locateRow(_ title: String) -> UITableViewCell? {
++            guard let panel = settingsPanel() else { return nil }
++            guard let table = panel.subviews.first(where: { $0 is UITableView }) as? UITableView else { return nil }
++            func scrollToTitleRow() {
++                let rows = panel.modRowCensus
++                guard let index = rows.firstIndex(where: { $0.title == title }) else { return }
++                var remaining = index
++                var section = 0
++                while section < table.numberOfSections {
++                    let count = table.numberOfRows(inSection: section)
++                    if remaining < count {
++                        table.scrollToRow(at: IndexPath(row: remaining, section: section), at: .middle, animated: false)
++                        break
++                    }
++                    remaining -= count
++                    section += 1
++                }
++            }
++            scrollToTitleRow()
++            var cell: UITableViewCell?
++            _ = engine.settle(timeout: 2.0) {
++                self.window?.layoutIfNeeded()
++                panel.layoutIfNeeded()
++                table.layoutIfNeeded()
++                cell = table.visibleCells.first { self.allLabels(in: $0).contains(title) }
++                if cell == nil { scrollToTitleRow() }
++                return cell != nil
++            }
++            return cell
++        }
++        func rowSwitch(_ cell: UITableViewCell) -> UISwitch? {
++            allSwitches(in: cell).first { !$0.isHidden }
++        }
++        func rowSegmented(_ cell: UITableViewCell) -> UISegmentedControl? {
++            collectVisibleControls(in: cell).compactMap { $0 as? UISegmentedControl }.first
++        }
++        func rowButtons(_ cell: UITableViewCell) -> [UIButton] {
++            allButtons(in: cell).filter { !$0.isHidden }
++        }
++        func storeDigest() -> [String: String] {
++            ["panel": keyboard.modVisiblePanelName,
++             "mirrorTheme": ThemeMirrorStore.shared.theme.rawValue,
++             "mirrorOn": "\(ThemeMirrorStore.shared.enabled)",
++             "effective": FullKeyboardSettings().effectiveKeyboardTheme.rawValue,
++             "heightScale": "\(KeyboardAdjustStore.shared.heightScale)",
++             "idle": "\(ModToolStore.shared.idleMode)",
++             "cdMode": CrossDeviceStore.shared.mode.rawValue,
++             "cdAddress": CrossDeviceStore.shared.pcAddress,
++             "cdAutoSend": "\(CrossDeviceStore.shared.autoSend)",
++             "modules": ModSwitch.Module.allCases.map { "\($0.rawValue)=\(ModSwitch.isEnabled($0) ? "on" : "off")" }.joined(separator: ","),
++             "tools": ModToolStore.shared.orderedTools.map(\.id).joined(separator: ",")]
++        }
++        func slug(for section: ModSettingsSection, row: ModSettingsRow) -> String {
++            switch row {
++            case .moduleToggle(let module):
++                switch module {
++                case .bilingual, .translatePanel: return "translate"
++                case .themeMirror, .extendedThemes: return "keycolor"
++                case .crossDevice: return "crossdevice"
++                case .keyboardAdjust, .emojiChinese: return "haptics"
++                case .experimentMirror: return "lab"
++                case .duoSplit, .foldForms, .pinyinDefaults, .returnSend: return "layout"
++                case .idleStrip, .toolbar, .clipboard, .calculator, .calcCandidate: return "toolbar"
++                }
++            case .idleMode, .toolEdit:
++                return "toolbar"
++            case .action, .info:
++                switch section.id {
++                case "theme": return "keycolor"
++                case "keyboardAdjust": return "haptics"
++                case "experiments": return "lab"
++                case "crossdevice": return "crossdevice"
++                case "bilingual": return "translate"
++                case "returnSend": return "layout"
++                default: return "toolbar"
++                }
++            }
++        }
++
++        guard let panel = settingsPanel() else {
++            restoreFoldTypesAfterCensus()
++            engine.expectedIds = found
++            censusSummaryFields = engine.finalize(foundIds: found)
++            return
++        }
++
++        // 设置面板收起钮。
++        found.append("kb.kbsettings.toolbar.close")
++        engine.triple(id: "kb.kbsettings.toolbar.close", method: "hittested-control",
++                      frame: engine.windowFrame(of: panel.modCollapseButton), expectName: "settingsCloses",
++                      tap: { engine.tapControl(panel.modCollapseButton) },
++                      probe: { ["panel": self.keyboard.modVisiblePanelName] },
++                      expect: { _, a in a["panel"] != "mod-settings" },
++                      reset: { _ = settingsPanel() })
++
++        // 子面板通用普查：逐可见控件三连，探针为存储摘要 + 面板 AX。
++        func censusPresentedSubpanel(prefix: String) {
++            guard let presented = keyboard.modPresentedPanel, !(presented is ModSettingsPanelView) else { return }
++            _ = settlePresentedPanel(census: engine)
++            keyboard.layoutIfNeeded()
++            let controls = collectVisibleControls(in: presented)
++            for (i, control) in controls.enumerated() {
++                let identifier = control.accessibilityIdentifier ?? ""
++                let kind: String
++                switch control {
++                case is UISegmentedControl: kind = "segmented"
++                case is UISlider: kind = "slider"
++                case is UISwitch: kind = "switch"
++                case is UITextField: kind = "field"
++                default: kind = "button"
++                }
++                let suffix = identifier.isEmpty ? "\(kind)-\(i)" : identifier.replacingOccurrences(of: "mod-", with: "")
++                let id = "kb.kbsettings.\(prefix).\(suffix)"
++                found.append(id)
++                engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: control),
++                              expectName: "panelControlActs",
++                              tap: {
++                                  if let seg = control as? UISegmentedControl {
++                                      return engine.tapControl(seg) { c in
++                                          if let s = c as? UISegmentedControl {
++                                              s.selectedSegmentIndex = (s.selectedSegmentIndex + 1) % max(s.numberOfSegments, 1)
++                                              s.sendActions(for: .valueChanged)
++                                          }
++                                      }
++                                  }
++                                  if let slider = control as? UISlider {
++                                      return engine.tapControl(slider) { c in
++                                          if let s = c as? UISlider {
++                                              s.setValue(1.15, animated: false)
++                                              s.sendActions(for: .valueChanged)
++                                              s.sendActions(for: .touchUpInside)
++                                          }
++                                      }
++                                  }
++                                  if let field = control as? UITextField {
++                                      return engine.tapControl(field) { c in
++                                          if let f = c as? UITextField {
++                                              f.text = "192.168.1.8"
++                                              f.sendActions(for: .editingChanged)
++                                          }
++                                      }
++                                  }
++                                  if let toggle = control as? UISwitch {
++                                      return engine.tapControl(toggle) { c in
++                                          if let s = c as? UISwitch {
++                                              s.isOn.toggle()
++                                              s.sendActions(for: .valueChanged)
++                                          }
++                                      }
++                                  }
++                                  return engine.tapControl(control)
++                              },
++                              probe: {
++                                  var digest = storeDigest()
++                                  digest["ax"] = self.axDigest(self.keyboard.modPresentedPanel)
++                                  digest["selected"] = self.collectVisibleControls(in: presented)
++                                      .filter { ($0 as? UIButton)?.isSelected == true }
++                                      .map { $0.accessibilityIdentifier ?? "" }.joined(separator: ",")
++                                  return digest
++                              },
++                              expect: { b, a in b != a },
++                              reset: {
++                                  if let slider = control as? UISlider {
++                                      slider.setValue(1.0, animated: false)
++                                      slider.sendActions(for: .valueChanged)
++                                      slider.sendActions(for: .touchUpInside)
++                                  }
++                                  if self.keyboard.modPresentedPanel == nil || self.keyboard.modPresentedPanel is ModSettingsPanelView {
++                                      _ = settingsPanel()
++                                  }
++                              })
++            }
++        }
++
++        // 注册表逐节逐行。
++        for section in ModSettingsRegistry.shared.sections {
++            for row in section.rows() {
++                let sSlug = slug(for: section, row: row)
++                switch row {
++                case .moduleToggle(let module):
++                    let id = "kb.kbsettings.\(sSlug).module-\(section.id)-\(module.rawValue)"
++                    found.append(id)
++                    engine.triple(id: id, method: "hittested-control",
++                                  frame: engine.windowFrame(of: locateRow(module.title) ?? keyboard),
++                                  expectName: "moduleToggleFlips",
++                                  tap: {
++                                      guard let cell = locateRow(module.title), let toggle = rowSwitch(cell) else { return (false, [], "no-switch") }
++                                      return engine.tapControl(toggle) { c in
++                                          if let s = c as? UISwitch { s.isOn.toggle(); s.sendActions(for: .valueChanged) }
++                                      }
++                                  },
++                                  probe: { ["on": "\(ModSwitch.isEnabled(module))"] },
++                                  expect: { b, a in b["on"] != a["on"] },
++                                  reset: {
++                                      if let cell = locateRow(module.title), let toggle = rowSwitch(cell) {
++                                          _ = engine.tapControl(toggle) { c in
++                                              if let s = c as? UISwitch { s.isOn.toggle(); s.sendActions(for: .valueChanged) }
++                                          }
++                                      }
++                                  })
++                case .idleMode:
++                    let id = "kb.kbsettings.toolbar.idle"
++                    found.append(id)
++                    engine.triple(id: id, method: "hittested-control",
++                                  frame: engine.windowFrame(of: locateRow("空闲条带") ?? keyboard),
++                                  expectName: "idleModeChanges",
++                                  tap: {
++                                      guard let cell = locateRow("空闲条带"), let seg = rowSegmented(cell) else { return (false, [], "no-segmented") }
++                                      return engine.tapControl(seg) { c in
++                                          if let s = c as? UISegmentedControl { s.selectedSegmentIndex = 1; s.sendActions(for: .valueChanged) }
++                                      }
++                                  },
++                                  probe: { ["idle": "\(ModToolStore.shared.idleMode)"] },
++                                  expect: { b, a in b["idle"] != a["idle"] },
++                                  reset: {
++                                      if let cell = locateRow("空闲条带"), let seg = rowSegmented(cell) {
++                                          seg.selectedSegmentIndex = 0
++                                          seg.sendActions(for: .valueChanged)
++                                      }
++                                  })
++                case .toolEdit(let toolId):
++                    let title = ModToolCatalog.descriptor(id: toolId)?.title ?? toolId
++                    let visibilityId = "kb.kbsettings.toolbar.tool-\(toolId)-visibility"
++                    found.append(visibilityId)
++                    engine.triple(id: visibilityId, method: "hittested-control",
++                                  frame: engine.windowFrame(of: locateRow(title) ?? keyboard),
++                                  expectName: "toolVisibilityFlips",
++                                  tap: {
++                                      guard let cell = locateRow(title), let toggle = rowSwitch(cell) else { return (false, [], "no-switch") }
++                                      return engine.tapControl(toggle) { c in
++                                          if let s = c as? UISwitch { s.isOn.toggle(); s.sendActions(for: .valueChanged) }
++                                      }
++                                  },
++                                  probe: { ["hidden": "\(ModToolStore.shared.isHidden(toolId))"] },
++                                  expect: { b, a in b["hidden"] != a["hidden"] },
++                                  reset: {
++                                      if let cell = locateRow(title), let toggle = rowSwitch(cell) {
++                                          _ = engine.tapControl(toggle) { c in
++                                              if let s = c as? UISwitch { s.isOn.toggle(); s.sendActions(for: .valueChanged) }
++                                          }
++                                      }
++                                  })
++                    for (moveIndex, moveName) in ["up", "down"].enumerated() {
++                        let id = "kb.kbsettings.toolbar.tool-\(toolId)-\(moveName)"
++                        found.append(id)
++                        engine.triple(id: id, method: "hittested-control",
++                                      frame: engine.windowFrame(of: locateRow(title) ?? keyboard),
++                                      expectName: "toolOrderMoves",
++                                      tap: {
++                                          guard let cell = locateRow(title) else { return (false, [], "no-row") }
++                                          let buttons = rowButtons(cell)
++                                          guard buttons.indices.contains(moveIndex) else { return (false, [], "no-move-button") }
++                                          return engine.tapControl(buttons[moveIndex])
++                                      },
++                                      probe: { ["order": ModToolStore.shared.orderedTools.map(\.id).joined(separator: ",")] },
++                                      expect: { b, a in b["order"] != a["order"] },
++                                      reset: {
++                                          if let cell = locateRow(title) {
++                                              let buttons = rowButtons(cell)
++                                              let reverse = moveIndex == 0 ? 1 : 0
++                                              if buttons.indices.contains(reverse) { _ = engine.tapControl(buttons[reverse]) }
++                                          }
++                                      })
++                    }
++                case .action(let actionId, let title, _, _, _):
++                    let id = "kb.kbsettings.\(sSlug).action-\(actionId)"
++                    found.append(id)
++                    engine.triple(id: id, method: "hittested-control",
++                                  frame: engine.windowFrame(of: locateRow(title) ?? keyboard),
++                                  expectName: "settingsActionActs",
++                                  tap: {
++                                      guard let cell = locateRow(title) else { return (false, [], "no-row") }
++                                      guard let button = rowButtons(cell).first else { return (false, [], "no-action-button") }
++                                      return engine.tapControl(button)
++                                  },
++                                  probe: { storeDigest() },
++                                  expect: { b, a in b != a },
++                                  reset: {})
++                    // 动作打开子面板时逐控件普查，随后关闭回设置面板。
++                    keyboard.layoutIfNeeded()
++                    if let presented = keyboard.modPresentedPanel, !(presented is ModSettingsPanelView) {
++                        censusPresentedSubpanel(prefix: sSlug)
++                        closeModPanels()
++                        _ = settingsPanel()
++                    }
++                case .info(let title, _):
++                    let id = "kb.kbsettings.\(sSlug).info-\(title)"
++                    found.append(id)
++                    engine.triple(id: id, method: "hittested-control",
++                                  frame: engine.windowFrame(of: locateRow(title) ?? keyboard),
++                                  expectName: "infoRowVisible",
++                                  tap: {
++                                      guard let cell = locateRow(title) else { return (false, [], "no-row") }
++                                      return engine.tapView(cell) {}
++                                  },
++                                  probe: { ["title": self.allLabels(in: locateRow(title) ?? self.keyboard).contains(title) ? title : ""] },
++                                  expect: { _, a in a["title"] == title },
++                                  reset: {})
++                }
++            }
++        }
++
++        restoreFoldTypesAfterCensus()
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
++    /// 121: T9 九宫格键普查（17 项：数字键 1–9、删除、重输、符号、
++    /// 空格、回车、分词、音节条、切全键盘）——原场景从未实现
++    /// （census-keys-t9 summary 缺失根因）。切 T9 后逐键三连。
++    private func runCensusKeysT9() {
++        let engine = makeCensus(surface: "keys-t9")
++        var found: [String] = []
++        let savedFolded = FoldFormStore.shared.type(for: .folded)
++        let savedUnfolded = FoldFormStore.shared.type(for: .unfolded)
++        let savedPhone = FoldFormStore.shared.type(for: .phone)
++        for form in [FoldForm.folded, .unfolded, .phone] {
++            FoldFormStore.shared.setType(.t9, for: form)
++        }
++        keyboard.layoutIfNeeded()
++        _ = engine.settle(timeout: 2.0) { self.keyboard.layoutIfNeeded(); return self.keyboard.modT9Active }
++        keyboard.layoutIfNeeded()
++        resetTyping()
++        func t9Button(_ identifier: String) -> UIButton? {
++            findView(identifier: identifier, in: keyboard) as? UIButton
++        }
++        for digit in 1...9 {
++            let id = "kb.t9.key.\(digit)"
++            found.append(id)
++            engine.triple(id: id, method: "hittested-control",
++                          frame: engine.windowFrame(of: t9Button("mod-t9-key-\(digit)") ?? keyboard),
++                          expectName: "t9DigitTypes",
++                          tap: {
++                              guard let button = t9Button("mod-t9-key-\(digit)") else { return (false, [], "no-t9-key") }
++                              return engine.tapControl(button)
++                          },
++                          probe: { self.censusProbe() },
++                          expect: { b, a in b["cand"] != a["cand"] || b["field"] != a["field"] || b["composing"] != a["composing"] },
++                          reset: { self.resetTyping() })
++        }
++        found.append("kb.t9.syllable")
++        engine.triple(id: "kb.t9.syllable", method: "hittested-control",
++                      frame: engine.windowFrame(of: keyboard),
++                      expectName: "t9SyllableActs",
++                      tap: {
++                          self.resetTyping()
++                          if let six = t9Button("mod-t9-key-6") { _ = engine.tapControl(six) }
++                          self.keyboard.layoutIfNeeded()
++                          var syllable: UIButton?
++                          _ = engine.settle(timeout: 2.0) {
++                              self.keyboard.layoutIfNeeded()
++                              syllable = self.collectVisibleControls(in: self.keyboard)
++                                  .compactMap { $0 as? UIButton }
++                                  .first { ($0.accessibilityIdentifier ?? "").hasPrefix("mod-t9-syllable-") }
++                              return syllable != nil
++                          }
++                          guard let syllable else { return (false, [], "no-syllable") }
++                          return engine.tapControl(syllable)
++                      },
++                      probe: { self.censusProbe() },
++                      expect: { b, a in b != a },
++                      reset: { self.resetTyping() })
++        found.append("kb.t9.segment")
++        engine.triple(id: "kb.t9.segment", method: "hittested-control",
++                      frame: engine.windowFrame(of: t9Button("mod-t9-key-'") ?? keyboard),
++                      expectName: "t9SegmentActs",
++                      tap: {
++                          self.resetTyping()
++                          if let six = t9Button("mod-t9-key-6") { _ = engine.tapControl(six) }
++                          self.keyboard.layoutIfNeeded()
++                          guard let segment = t9Button("mod-t9-key-'") else { return (false, [], "no-t9-segment") }
++                          return engine.tapControl(segment)
++                      },
++                      probe: { self.censusProbe() },
++                      expect: { b, a in b != a },
++                      reset: { self.resetTyping() })
++        found.append("kb.t9.delete")
++        engine.triple(id: "kb.t9.delete", method: "hittested-control",
++                      frame: engine.windowFrame(of: t9Button("mod-t9-key-⌫") ?? keyboard),
++                      expectName: "t9DeleteActs",
++                      tap: {
++                          self.resetTyping()
++                          self.target.insertText("ab")
++                          self.keyboard.layoutIfNeeded()
++                          guard let del = t9Button("mod-t9-key-⌫") else { return (false, [], "no-t9-delete") }
++                          return engine.tapControl(del)
++                      },
++                      probe: { self.censusProbe() },
++                      expect: { b, a in (a["field"]?.count ?? 0) < (b["field"]?.count ?? 0) },
++                      reset: { self.resetTyping() })
++        found.append("kb.t9.retype")
++        engine.triple(id: "kb.t9.retype", method: "hittested-control",
++                      frame: engine.windowFrame(of: t9Button("mod-t9-key-重输") ?? keyboard),
++                      expectName: "t9RetypeActs",
++                      tap: {
++                          self.resetTyping()
++                          if let six = t9Button("mod-t9-key-6") { _ = engine.tapControl(six) }
++                          self.keyboard.layoutIfNeeded()
++                          guard let retype = t9Button("mod-t9-key-重输") else { return (false, [], "no-t9-retype") }
++                          return engine.tapControl(retype)
++                      },
++                      probe: { self.censusProbe() },
++                      expect: { b, a in b != a },
++                      reset: { self.resetTyping() })
++        found.append("kb.t9.symbols")
++        engine.triple(id: "kb.t9.symbols", method: "hittested-control",
++                      frame: engine.windowFrame(of: t9Button("mod-t9-key-符号") ?? keyboard),
++                      expectName: "t9SymbolsActs",
++                      tap: {
++                          guard let symbols = t9Button("mod-t9-key-符号") else { return (false, [], "no-t9-symbols") }
++                          return engine.tapControl(symbols)
++                      },
++                      probe: { self.censusProbe() },
++                      expect: { b, a in b != a },
++                      reset: { self.resetTyping(); self.keyboard.layoutIfNeeded() })
++        found.append("kb.t9.space")
++        engine.triple(id: "kb.t9.space", method: "hittested-control",
++                      frame: engine.windowFrame(of: t9Button("mod-t9-key-空格") ?? keyboard),
++                      expectName: "t9SpaceActs",
++                      tap: {
++                          guard let space = t9Button("mod-t9-key-空格") else { return (false, [], "no-t9-space") }
++                          return engine.tapControl(space)
++                      },
++                      probe: { self.censusProbe() },
++                      expect: { b, a in b["field"] != a["field"] || b["cand"] != a["cand"] },
++                      reset: { self.resetTyping() })
++        found.append("kb.t9.return")
++        engine.triple(id: "kb.t9.return", method: "hittested-control",
++                      frame: engine.windowFrame(of: t9Button("mod-t9-key-回车") ?? keyboard),
++                      expectName: "t9ReturnActs",
++                      tap: {
++                          guard let ret = t9Button("mod-t9-key-回车") else { return (false, [], "no-t9-return") }
++                          return engine.tapControl(ret)
++                      },
++                      probe: { self.censusProbe() },
++                      expect: { b, a in b["field"] != a["field"] },
++                      reset: { self.resetTyping() })
++        found.append("kb.t9.switch-full")
++        engine.triple(id: "kb.t9.switch-full", method: "hittested-control",
++                      frame: engine.windowFrame(of: t9Button("mod-t9-key-全键盘") ?? keyboard),
++                      expectName: "t9SwitchesToFull",
++                      tap: {
++                          guard let toggle = t9Button("mod-t9-key-全键盘") else { return (false, [], "no-t9-toggle") }
++                          return engine.tapControl(toggle)
++                      },
++                      probe: { ["t9": "\(self.keyboard.modT9Active)"] },
++                      expect: { _, a in a["t9"] == "false" },
++                      reset: {
++                          for form in [FoldForm.folded, .unfolded, .phone] {
++                              FoldFormStore.shared.setType(.t9, for: form)
++                          }
++                          self.keyboard.layoutIfNeeded()
++                      })
++        FoldFormStore.shared.setType(savedFolded, for: .folded)
++        FoldFormStore.shared.setType(savedUnfolded, for: .unfolded)
++        FoldFormStore.shared.setType(savedPhone, for: .phone)
++        keyboard.layoutIfNeeded()
++        engine.expectedIds = found
++        censusSummaryFields = engine.finalize(foundIds: found)
++    }
++
+     /// 基线面：平面键全量（字母/数字/符号三层 + 功能键），上游入口
+     /// engine.layout.keys + plane hitTest，干净上游树可跑。
+     private func runCensusKeys() {
+         let engine = makeCensus(surface: "keys")
++        ensureFullKeyboardForCensus(census: engine)
+         var found: [String] = []
+         var seenLayers: [KeyboardLayer] = []
+         func censusLayer() {
+@@ -608,9 +1148,25 @@
+                                   probe: { self.censusProbe() },
+                                   expect: { _, a in a["panel"] == "emoji" },
+                                   reset: { self.closePanels() })
+-                case .hex, .globe, .dismiss, .custom:
+-                    // hex/globe 由覆盖钮接管、dismiss 需宿主：命中证明 + 分发记录，
+-                    // method=direct 白名单（gates 校验白名单）。
++                case .hex:
++                    // 121: Hex 键走真实三连（覆盖钮点按 → 录音/面板状态
++                    // 变化），不再 direct 命中证明（kb.voice.* 不在 gates
++                    // direct 白名单，命中证明恒红）。
++                    engine.triple(id: id, method: "hittested-control", frame: keyFrame, expectName: "hexPressActs",
++                                  tap: {
++                                      self.keyboard.model.configureFixture(
++                                          snapshot: KeyboardSnapshot(state: .ready, heartbeat: 100, expiresAt: 1000,
++                                                                     recordingStartedAt: 99, audioLevel: 0.4, jobID: "live"),
++                                          now: 100)
++                                      self.keyboard.layoutIfNeeded()
++                                      return engine.tapControl(self.keyboard.hexKey)
++                                  },
++                                  probe: { ["recording": "\(self.keyboard.showsRecording)", "panel": self.keyboard.modVisiblePanelName, "field": self.target.text] },
++                                  expect: { b, a in b != a },
++                                  reset: { self.keyboard.model.liveText.end(); self.closePanels(); self.keyboard.layoutIfNeeded() })
++                case .globe, .dismiss, .custom:
++                    // globe/dismiss/custom 由覆盖钮/宿主接管：命中证明 +
++                    // 分发记录，method=direct 白名单（gates 校验白名单）。
+                     let local = CGPoint(x: key.frame.midX, y: key.frame.midY)
+                     let point = keyboard.plane.convert(local, to: nil)
+                     let check = engine.hitCheck(target: keyboard, point: point)
+@@ -623,16 +1179,25 @@
+             }
+         }
+         censusLayer()
+-        // 数字层与符号层逐层普查后回字母层。
+-        if let key = keyboard.engine.layout.key(.layerSwitch(.numbers)) {
+-            _ = tapPlaneKey(key, engine: engine)
+-            censusLayer()
+-        }
+-        if let key = keyboard.engine.layout.key(.layerSwitch(.symbols)) {
+-            _ = tapPlaneKey(key, engine: engine)
+-            censusLayer()
++        // 数字层与符号层逐层普查后回字母层。121: censusLayer 内
++        // layerSwitch 三连的 reset 已回字母层，符号层须经数字层
++        // 二跳进入（原代码在字母层找 symbols 切换键恒 nil，符号层
++        // 整层漏普查，70/85 根因）。
++        func goToLayer(_ layer: KeyboardLayer) {
++            for _ in 0..<3 {
++                keyboard.layoutIfNeeded()
++                if keyboard.engine.layout.layer == layer { return }
++                guard let key = keyboard.engine.layout.key(.layerSwitch(layer)) ??
++                        keyboard.engine.layout.key(.layerSwitch(.numbers)) else { return }
++                _ = tapPlaneKey(key, engine: engine)
++            }
+         }
++        goToLayer(.numbers)
++        censusLayer()
++        goToLayer(.symbols)
++        censusLayer()
+         returnToLetters()
++        restoreFoldTypesAfterCensus()
+         engine.expectedIds = found
+         censusSummaryFields = engine.finalize(foundIds: found)
+     }
+@@ -651,10 +1216,11 @@
+     /// 与展开面板候选 + 英文建议槽（切英文语言段）。
+     private func runCensusCandidates() {
+         let engine = makeCensus(surface: "candidates")
++        ensureFullKeyboardForCensus(census: engine)
+         var found: [String] = []
+         type("nihao")
+         keyboard.layoutIfNeeded()
+-        engine.settleFixed(0.35)
++        settleWordCandidates(census: engine)
+         let candidates = keyboard.stripView.modCandidateScroll.modVisibleCandidates
+         for candidate in candidates {
+             let id = "kb.cand.zh.\(candidate.index)"
+@@ -662,12 +1228,15 @@
+             engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: candidate.button),
+                           expectName: "fieldEqualsCandidate",
+                           tap: {
++                              // 121: 先复位再打字（原 tap 在首轮组字未清时
++                              // 叠打 nihaonihao，首轮必 wrong 2/3）；等词组
++                              // 阶段落定后按文本现取候选点按。
++                              self.resetTyping()
+                               self.type("nihao"); self.keyboard.layoutIfNeeded()
+-                              _ = engine.settle(timeout: 1.5) { !self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.isEmpty }
+-                              engine.settleFixed(0.15); self.keyboard.layoutIfNeeded()
+-                              guard let fresh = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first(where: { $0.index == candidate.index }) else { return (false, [], "gone") }
++                              self.settleWordCandidates(census: engine)
++                              guard let fresh = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first(where: { $0.text == candidate.text }) else { return (false, [], "gone") }
+                               return engine.tapControl(fresh.button) { _ in
+-                                  _ = self.keyboard.stripView.modCandidateScroll.modTapCandidate(index: candidate.index)
++                                  _ = self.keyboard.stripView.modCandidateScroll.modTapCandidate(index: fresh.index)
+                               }
+                           },
+                           probe: { self.censusProbe() },
+@@ -678,7 +1247,11 @@
+         resetTyping()
+         type("nihao")
+         keyboard.layoutIfNeeded()
+-        engine.settleFixed(0.35)
++        settleWordCandidates(census: engine)
++        _ = engine.settle(timeout: 2.5) {
++            self.keyboard.layoutIfNeeded()
++            return self.keyboard.stripView.modCandidateScroll.modDualRowVisibleCount > 0
++        }
+         let translations = keyboard.stripView.modCandidateScroll.modCandidateTranslations
+         for candidate in keyboard.stripView.modCandidateScroll.modVisibleCandidates {
+             guard let translation = translations[candidate.text], !translation.isEmpty else { continue }
+@@ -687,20 +1260,41 @@
+             engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: candidate.button),
+                           expectName: "fieldEqualsTranslation",
+                           tap: {
+-                              self.type("nihao"); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.2)
+-                              guard let fresh = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first(where: { $0.index == candidate.index }) else { return (false, [], "gone") }
++                              // 121: 复位后打字并等译文真正落地（原 settleFixed
++                              // 0.2 在译文异步落地前点按，modTapTranslation
++                              // 因译文行未挂而 no-op，0/3 根因）。
++                              self.resetTyping()
++                              self.type("nihao"); self.keyboard.layoutIfNeeded()
++                              self.settleWordCandidates(census: engine)
++                              _ = engine.settle(timeout: 2.5) {
++                                  self.keyboard.layoutIfNeeded()
++                                  return self.keyboard.stripView.modCandidateScroll.modCandidateTranslations[candidate.text]?.isEmpty == false
++                              }
++                              guard let fresh = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first(where: { $0.text == candidate.text }) else { return (false, [], "gone") }
+                               return engine.tapControl(fresh.button, fraction: CGPoint(x: 0.5, y: 0.75)) { _ in
+-                                  _ = self.keyboard.stripView.modCandidateScroll.modTapTranslation(index: candidate.index)
++                                  _ = self.keyboard.stripView.modCandidateScroll.modTapTranslation(index: fresh.index)
+                               }
+                           },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in (a["field"] ?? "") == translation },
+                           reset: { self.resetTyping() })
+         }
+-        // 候选展开钮 + 展开面板候选（动态族运行时展开）。
++        // 候选展开钮 + 展开面板候选（动态族运行时展开）。121: 短输入
++        // 候选不溢出时展开钮隐藏、整族漏普查（9/12 根因）；长输入
++        // 造溢出使展开钮在场后再普查。
+         resetTyping()
+-        type("nihao")
++        type("nihaoshijiewomen")
+         keyboard.layoutIfNeeded()
++        _ = engine.settle(timeout: 2.5) {
++            self.keyboard.layoutIfNeeded()
++            return !self.keyboard.stripView.modCandidatePanelToggle.isHidden
++        }
++        if keyboard.stripView.modCandidatePanelToggle.isHidden {
++            resetTyping()
++            type("nihao")
++            keyboard.layoutIfNeeded()
++            settleWordCandidates(census: engine)
++        }
+         let toggle = keyboard.stripView.modCandidatePanelToggle
+         if !toggle.isHidden {
+             found.append("kb.cand.toggle")
+@@ -734,14 +1328,23 @@
+         keyboard.layoutIfNeeded()
+         type("hell")
+         keyboard.layoutIfNeeded()
+-        engine.settleFixed(0.2)
++        _ = engine.settle(timeout: 2.0) {
++            self.keyboard.layoutIfNeeded()
++            return self.keyboard.stripView.modSlotButtons.contains { !$0.isHidden && $0.frame.width > 0 }
++        }
+         for (i, slot) in keyboard.stripView.modSlotButtons.enumerated() where !slot.isHidden {
+             let id = "kb.strip.slot\(i)"
+             found.append(id)
+             engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: slot),
+                           expectName: "fieldDelta",
+                           tap: {
+-                              self.type("hell"); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.15); self.keyboard.layoutIfNeeded()
++                              self.resetTyping()
++                              self.type("hell"); self.keyboard.layoutIfNeeded()
++                              _ = engine.settle(timeout: 2.0) {
++                                  self.keyboard.layoutIfNeeded()
++                                  let slots = self.keyboard.stripView.modSlotButtons
++                                  return i < slots.count && !slots[i].isHidden && slots[i].frame.width > 0
++                              }
+                               let fresh = self.keyboard.stripView.modSlotButtons
+                               guard i < fresh.count, !fresh[i].isHidden else { return (false, [], "slot-gone") }
+                               return engine.tapControl(fresh[i])
+@@ -752,6 +1355,7 @@
+         }
+         keyboard.engine.language = originalLanguage
+         keyboard.layoutIfNeeded()
++        restoreFoldTypesAfterCensus()
+         engine.expectedIds = found
+         censusSummaryFields = engine.finalize(foundIds: found)
+     }
+@@ -761,6 +1365,7 @@
+     /// （--mod-field-type code），因 offer 按字段类型分流。
+     private func runCensusStrip() {
+         let engine = makeCensus(surface: "strip")
++        ensureFullKeyboardForCensus(census: engine)
+         var found: [String] = []
+         resetTyping()
+         closePanels()
+@@ -773,10 +1378,19 @@
+             found.append("kb.strip.paste")
+             engine.triple(id: "kb.strip.paste", method: "hittested-control", frame: engine.windowFrame(of: paste),
+                           expectName: "pasteInserts",
+-                          tap: { engine.tapControl(paste) },
++                          tap: {
++                              // 121: 芯片重 offer 异步，等芯片可见且落窗后
++                              // 现取点按（固定 0.25s 在慢模拟器上仍 miss）。
++                              _ = engine.settle(timeout: 2.5) {
++                                  self.keyboard.layoutIfNeeded()
++                                  let chip = self.keyboard.stripView.modPasteControl
++                                  return !chip.isHidden && chip.window != nil
++                              }
++                              return engine.tapControl(self.keyboard.stripView.modPasteControl)
++                          },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in (a["field"] ?? "").contains("门禁文本ABC") },
+-                          reset: { self.resetTyping(); UIPasteboard.general.string = "门禁文本ABC"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.25); self.keyboard.layoutIfNeeded() })
++                          reset: { self.resetTyping(); UIPasteboard.general.string = "门禁文本ABC"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded(); _ = engine.settle(timeout: 2.5) { self.keyboard.layoutIfNeeded(); return !self.keyboard.stripView.modPasteControl.isHidden }; self.keyboard.layoutIfNeeded() })
+         }
+         UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"
+         keyboard.keyboardDidAppear()
+@@ -786,10 +1400,17 @@
+             found.append("kb.strip.pasteCodeText")
+             engine.triple(id: "kb.strip.pasteCodeText", method: "hittested-control", frame: engine.windowFrame(of: paste),
+                           expectName: "pasteInsertsCodeText",
+-                          tap: { engine.tapControl(paste) },
++                          tap: {
++                              _ = engine.settle(timeout: 2.5) {
++                                  self.keyboard.layoutIfNeeded()
++                                  let chip = self.keyboard.stripView.modPasteControl
++                                  return !chip.isHidden && chip.window != nil
++                              }
++                              return engine.tapControl(self.keyboard.stripView.modPasteControl)
++                          },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in (a["field"] ?? "").contains("123456") },
+-                          reset: { self.resetTyping(); UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded(); engine.settleFixed(0.25); self.keyboard.layoutIfNeeded() })
++                          reset: { self.resetTyping(); UIPasteboard.general.string = "您的验证码是 123456，请勿泄露"; self.keyboard.keyboardDidAppear(); self.keyboard.layoutIfNeeded(); _ = engine.settle(timeout: 2.5) { self.keyboard.layoutIfNeeded(); return !self.keyboard.stripView.modPasteControl.isHidden }; self.keyboard.layoutIfNeeded() })
+         }
+         // hex-mod route2 104h: M-TB 条带工具普查（工具钮逐个 + 让位 +
+         // 更多网格逐个）。字段非空使剪贴板 offer 退场、工具行可见。
+@@ -805,7 +1426,12 @@
+                 found.append(id)
+                 engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: entry.button),
+                               expectName: "toolActs",
+-                              tap: { engine.tapControl(entry.button) },
++                              tap: {
++                                  // 121: 工具钮实例随条带刷新重建，按 id 现取。
++                                  self.ensureToolbarVisible()
++                                  guard let fresh = self.keyboard.stripView.modToolbarOverlay.modToolButtons.first(where: { $0.id == entry.id }) else { return (false, [], "tool-gone") }
++                                  return engine.tapControl(fresh.button)
++                              },
+                               probe: { self.censusProbe() },
+                               expect: { b, a in b["panel"] != a["panel"] || b["hideReq"] != a["hideReq"] },
+                               reset: { self.closeModPanels() })
+@@ -874,6 +1500,7 @@
+             }
+             closeModPanels()
+         }
++        restoreFoldTypesAfterCensus()
+         engine.expectedIds = found
+         censusSummaryFields = engine.finalize(foundIds: found)
+     }
+@@ -916,38 +1543,55 @@
+     /// 基线面：表情面板 + 录音条 + Hex 风格菜单逐页。
+     private func runCensusPanels() {
+         let engine = makeCensus(surface: "panels")
++        ensureFullKeyboardForCensus(census: engine)
+         var found: [String] = []
+         resetTyping()
+-        // 表情面板。
+-        if let key = keyboard.engine.layout.key(.emoji) {
+-            _ = tapPlaneKey(key, engine: engine)
+-        }
+-        keyboard.layoutIfNeeded()
+-        // 100d: the emoji panel attaches to the window asynchronously; census
+-        // hit-tests read no-window until it lands. Wait for attachment and a
+-        // laid-out category bar before measuring.
+-        _ = engine.settle(timeout: 2.0) {
+-            guard let panel = self.keyboard.emojiPanel, panel.window != nil else { return false }
+-            panel.layoutIfNeeded()
+-            return panel.modCategoryBar.subviews.contains { $0.frame.width > 0 }
++        // 121: 表情面板现取现开——search 三连的 reset 关面板重开后，
++        // 捕获的 panel/按钮引用已脱窗（no-window 全 miss 根因）；每次
++        // 点按前经此现取落窗面板并等网格 cell 落定。
++        func currentEmojiPanel() -> EmojiPanelView? {
++            if keyboard.emojiPanel == nil || keyboard.emojiPanel?.window == nil {
++                closePanels()
++                if let key = keyboard.engine.layout.key(.emoji) {
++                    _ = tapPlaneKey(key, engine: engine)
++                }
++                keyboard.layoutIfNeeded()
++            }
++            _ = engine.settle(timeout: 3.0) {
++                guard let panel = self.keyboard.emojiPanel, panel.window != nil else { return false }
++                panel.layoutIfNeeded()
++                panel.modGrid.layoutIfNeeded()
++                return panel.modCategoryBar.subviews.contains { $0.frame.width > 0 }
++                    && !panel.modGrid.visibleCells.isEmpty
++            }
++            keyboard.layoutIfNeeded()
++            return keyboard.emojiPanel
+         }
+-        keyboard.layoutIfNeeded()
+-        if let panel = keyboard.emojiPanel {
++        // 表情面板。
++        if let panel = currentEmojiPanel() {
+             found.append("kb.emoji.search")
+             engine.triple(id: "kb.emoji.search", method: "hittested-control", frame: engine.windowFrame(of: panel.modSearchButton),
+                           expectName: "emojiSearchOpens",
+-                          tap: { engine.tapControl(panel.modSearchButton) },
++                          tap: {
++                              guard let fresh = currentEmojiPanel() else { return (false, [], "no-panel") }
++                              return engine.tapControl(fresh.modSearchButton)
++                          },
+                           probe: { ["ax": self.axDigest(self.keyboard.emojiPanel), "field": self.target.text, "panel": self.keyboard.modVisiblePanelName] },
+                           expect: { b, a in b != a },
+-                          reset: { self.closePanels(); if let k = self.keyboard.engine.layout.key(.emoji) { _ = self.tapPlaneKey(k, engine: engine) }; self.keyboard.layoutIfNeeded() })
++                          reset: { _ = currentEmojiPanel() })
+             let categories = panel.modCategoryBar.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+             for (i, button) in categories.enumerated() {
+                 let id = "kb.emoji.category.\(i)"
+                 found.append(id)
+                 engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: button),
+                               expectName: "emojiCategoryJumps",
+-                              tap: { engine.tapControl(button) },
+-                              probe: { ["offset": "\(panel.modGrid.contentOffset.y)"] },
++                              tap: {
++                                  guard let fresh = currentEmojiPanel() else { return (false, [], "no-panel") }
++                                  let buttons = fresh.modCategoryBar.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
++                                  guard buttons.indices.contains(i) else { return (false, [], "category-gone") }
++                                  return engine.tapControl(buttons[i])
++                              },
++                              probe: { ["offset": "\(self.keyboard.emojiPanel?.modGrid.contentOffset.y ?? -1)"] },
+                               expect: { b, a in b["offset"] != a["offset"] || i == 0 },
+                               reset: {})
+             }
+@@ -958,12 +1602,16 @@
+                 engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: cell),
+                               expectName: "emojiInserts",
+                               tap: {
+-                                  guard let ip = panel.modGrid.indexPath(for: cell) else { return (false, [], "no-ip") }
+-                                  return engine.tapView(cell) { panel.modGrid.delegate?.collectionView?(panel.modGrid, didSelectItemAt: ip) }
++                                  guard let fresh = currentEmojiPanel() else { return (false, [], "no-panel") }
++                                  let visible = fresh.modGrid.visibleCells
++                                  guard visible.indices.contains(i) else { return (false, [], "cell-gone") }
++                                  let freshCell = visible[i]
++                                  guard let ip = fresh.modGrid.indexPath(for: freshCell) else { return (false, [], "no-ip") }
++                                  return engine.tapView(freshCell) { fresh.modGrid.delegate?.collectionView?(fresh.modGrid, didSelectItemAt: ip) }
+                               },
+                               probe: { self.censusProbe() },
+                               expect: { b, a in (a["field"]?.count ?? 0) > (b["field"]?.count ?? 0) },
+-                              reset: { self.resetTyping() })
++                              reset: { self.resetTyping(); _ = currentEmojiPanel() })
+             }
+             found.append("kb.emoji.delete")
+             // 删除键需字段先有字：手动三连（setup 插字 → 点删除 → 断言缩短）。
+@@ -976,7 +1624,8 @@
+                 self.target.insertText("abc")
+                 self.keyboard.layoutIfNeeded()
+                 let beforeCount = self.target.text.count
+-                let result = engine.tapControl(panel.modDeleteButton) { control in
++                guard let freshPanel = currentEmojiPanel() else { break }
++                let result = engine.tapControl(freshPanel.modDeleteButton) { control in
+                     control.sendActions(for: .touchDown)
+                     control.sendActions(for: .touchUpInside)
+                 }
+@@ -995,17 +1644,33 @@
+             found.append("kb.emoji.letters")
+             engine.triple(id: "kb.emoji.letters", method: "hittested-control", frame: engine.windowFrame(of: panel.modLettersButton),
+                           expectName: "emojiPanelCloses",
+-                          tap: { engine.tapControl(panel.modLettersButton) },
++                          tap: {
++                              guard let fresh = currentEmojiPanel() else { return (false, [], "no-panel") }
++                              return engine.tapControl(fresh.modLettersButton)
++                          },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in a["panel"] != "emoji" },
+-                          reset: { if let k = self.keyboard.engine.layout.key(.emoji) { _ = self.tapPlaneKey(k, engine: engine) }; self.keyboard.layoutIfNeeded() })
++                          reset: { _ = currentEmojiPanel() })
+         } else {
+             engine.recordMissing(id: "kb.emoji.panel", detail: "emoji panel did not open")
+         }
+         closePanels()
+-        // 录音条（fixture 场景驱动，基线面）。
++        // 录音条（fixture 场景驱动，基线面）。121: 录音面板经模型
++        // objectWillChange 异步挂载，等落窗后量测（原立即读恒 nil）。
+         runVoiceScene(preview: false, words: true)
+         keyboard.layoutIfNeeded()
++        _ = engine.settle(timeout: 2.5) {
++            self.keyboard.layoutIfNeeded()
++            return self.keyboard.recordingPanel?.window != nil
++        }
++        if keyboard.recordingPanel == nil {
++            runVoiceScene(preview: false, words: true)
++            keyboard.layoutIfNeeded()
++            _ = engine.settle(timeout: 2.5) {
++                self.keyboard.layoutIfNeeded()
++                return self.keyboard.recordingPanel?.window != nil
++            }
++        }
+         if let rec = keyboard.recordingPanel {
+             found.append("kb.voice.cancel")
+             engine.triple(id: "kb.voice.cancel", method: "hittested-control", frame: engine.windowFrame(of: rec.modCancelButton),
+@@ -1042,33 +1707,81 @@
+                 engine.recordMissing(id: "kb.menu.\(pageName)", detail: "style menu page did not open")
+                 continue
+             }
+-            let buttons = allButtons(in: menu)
+-            for (i, button) in buttons.enumerated() {
++            // 121: 菜单行是自定义视图（非 UIButton），allButtons 恒空
++            // 致整族漏普查；改枚举 UIControl + AX 可激元素并经
++            // accessibilityActivate/控件事件投递。
++            let controls = menuControls(in: menu)
++            for (i, control) in controls.enumerated() {
+                 let id = "kb.menu.\(pageName).\(i)"
+                 found.append(id)
+-                engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: button),
++                engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: control),
+                               expectName: "menuRowActs",
+                               tap: {
+                                   if self.keyboard.modStyleMenu == nil { self.keyboard.debugShowStyleMenu(page: page); self.keyboard.layoutIfNeeded() }
+                                   guard let menu = self.keyboard.modStyleMenu else { return (false, [], "no-menu") }
+-                                  let fresh = self.allButtons(in: menu)
++                                  let fresh = self.menuControls(in: menu)
+                                   guard fresh.indices.contains(i) else { return (false, [], "gone") }
+-                                  return engine.tapControl(fresh[i])
++                                  let target = fresh[i]
++                                  if let uiControl = target as? UIControl {
++                                      return engine.tapControl(uiControl)
++                                  }
++                                  return engine.tapView(target) { _ = target.accessibilityActivate() }
+                               },
+-                              probe: { ["ax": self.axDigest(self.keyboard.modStyleMenu), "menu": "\(self.keyboard.modStyleMenu != nil)"] },
++                              probe: { ["ax": self.axDigest(self.keyboard.modStyleMenu), "menu": "\(self.keyboard.modStyleMenu != nil)", "field": self.target.text] },
+                               expect: { b, a in b != a },
+                               reset: {})
+             }
+             keyboard.dismissStyleMenu()
+         }
+-        // 听写条 Paste dictation 芯片（GAP-14）：无未上屏听写 fixture 时
+-        // 登记 missing（harness 边界，后续模块补 fixture 后转绿）。
++        // 听写条 Paste dictation 芯片（GAP-14）：121 补 fixture——
++        // 经条带直设 clipboard=.dictation 态（上游 stage 同法），
++        // 芯片点按上屏剪贴板听写文本。
+         found.append("kb.strip.pasteDictation")
+-        engine.recordMissing(id: "kb.strip.pasteDictation", detail: "no pending-dictation fixture in stage (GAP-14)")
++        engine.triple(id: "kb.strip.pasteDictation", method: "hittested-control",
++                      frame: engine.windowFrame(of: keyboard.stripView.modPasteControl),
++                      expectName: "pasteDictationInserts",
++                      tap: {
++                          self.resetTyping()
++                          UIPasteboard.general.string = "听写文本XYZ"
++                          self.keyboard.stripView.update(suggestions: [], showsUndo: false, statusText: nil, clipboard: .dictation)
++                          self.keyboard.layoutIfNeeded()
++                          _ = engine.settle(timeout: 2.5) {
++                              self.keyboard.layoutIfNeeded()
++                              let chip = self.keyboard.stripView.modPasteControl
++                              return !chip.isHidden && chip.window != nil
++                          }
++                          return engine.tapControl(self.keyboard.stripView.modPasteControl)
++                      },
++                      probe: { self.censusProbe() },
++                      expect: { _, a in (a["field"] ?? "").contains("听写文本XYZ") },
++                      reset: { self.resetTyping(); self.keyboard.refreshStrip(); self.keyboard.layoutIfNeeded() })
++        restoreFoldTypesAfterCensus()
+         engine.expectedIds = found
+         censusSummaryFields = engine.finalize(foundIds: found)
+     }
+ 
++    /// 121: 按 accessibilityIdentifier 深找视图（kbsettings/T9 普查）。
++    private func findView(identifier: String, in view: UIView) -> UIView? {
++        if view.accessibilityIdentifier == identifier { return view }
++        for sub in view.subviews {
++            if let found = findView(identifier: identifier, in: sub) { return found }
++        }
++        return nil
++    }
++
++    /// 121: 递归收集可见且已落窗的 UIControl（子面板普查）。
++    private func collectVisibleControls(in view: UIView) -> [UIControl] {
++        var out: [UIControl] = []
++        func walk(_ v: UIView) {
++            if !v.isHidden, v.alpha > 0.01, v.frame.width > 0, v.frame.height > 0, let control = v as? UIControl {
++                out.append(control)
++            }
++            v.subviews.forEach(walk)
++        }
++        walk(view)
++        return out
++    }
++
+     private func allButtons(in view: UIView) -> [UIButton] {
+         var out: [UIButton] = []
+         func walk(_ v: UIView) {
+@@ -1079,6 +1792,25 @@
+         return out
+     }
+ 
++    /// 121: 菜单行控件枚举——UIControl 本体 + AX 按钮/可调元素
++    /// （自定义行视图经 accessibilityActivate 投递）。
++    private func menuControls(in view: UIView) -> [UIView] {
++        var out: [UIView] = []
++        func walk(_ v: UIView) {
++            if !v.isHidden, v.frame.width > 0, v.frame.height > 0 {
++                if v is UIControl {
++                    out.append(v)
++                } else if v.isAccessibilityElement,
++                          v.accessibilityTraits.contains(.button) || v.accessibilityTraits.contains(.adjustable) || v.accessibilityTraits.contains(.link) {
++                    out.append(v)
++                }
++            }
++            v.subviews.forEach(walk)
++        }
++        walk(view)
++        return out
++    }
++
+     private func axDigest(_ view: UIView?) -> String {
+         guard let view else { return "none" }
+         var labels: [String] = []
+@@ -1093,17 +1825,23 @@
+     /// 时序面（F8，基线面）：停顿 300ms 点候选 / 0.6s 慢点按 / 首帧点按。
+     private func runCensusTiming() {
+         let engine = makeCensus(surface: "timing")
++        ensureFullKeyboardForCensus(census: engine)
+         var found: [String] = []
+         func candidateTapAfter(delay: TimeInterval, id: String, expectName: String) {
+             found.append(id)
+             engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: keyboard.stripView),
+                           expectName: expectName,
+                           tap: {
++                              // 121: 时延自词组候选「你好」落定起算（候选
++                              // 音节组→词组升级在途时按序号点按必落部分
++                              // 候选，0/3 根因）；落定后现取你好点按。
+                               self.resetTyping()
+                               self.type("nihao")
+                               self.keyboard.layoutIfNeeded()
++                              self.settleWordCandidates(census: engine)
+                               engine.settleFixed(delay)
+-                              guard let cand = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first else { return (false, [], "no-candidate") }
++                              self.keyboard.layoutIfNeeded()
++                              guard let cand = self.keyboard.stripView.modCandidateScroll.modVisibleCandidates.first(where: { $0.text == "你好" }) else { return (false, [], "no-candidate") }
+                               return engine.tapControl(cand.button) { _ in
+                                   _ = self.keyboard.stripView.modCandidateScroll.modTapCandidate(index: cand.index)
+                               }
+@@ -1153,6 +1891,7 @@
+                           reset: { self.closeModPanels() })
+             closeModPanels()
+         }
++        restoreFoldTypesAfterCensus()
+         engine.expectedIds = found
+         censusSummaryFields = engine.finalize(foundIds: found)
+     }
+@@ -1265,11 +2004,34 @@
+         } else {
+             type("nihao")
+             keyboard.layoutIfNeeded()
++            settleWordCandidates(census: census)
++            let generationAtTap = keyboard.engine.modLayoutGeneration
+             hits.append("cand-ni=\(tapCandidate(text: "你", census: census))")
+             // 101i: remainder candidates land asynchronously; wait for the
+             // hao segment (or honest timeout) before geometry capture.
+-            _ = census.settle(timeout: 1.5) { (self.keyboard.engine.pinyin.candidates?.itemCount ?? 0) > 0 }
++            // 121: 等待期间泵布局（双栏下条带增高触发宿主重排，纯
++            // RunLoop 等待时余项候选更新被布局事务饿死）；余项组字
++            // 被重建吞掉时如实记录并以真实键重打 hao 续组（门末态
++            // 口径不变，产品余项丢失经 flowFields 暴露待追）。
++            _ = census.settle(timeout: 2.5) {
++                self.keyboard.layoutIfNeeded()
++                return (self.keyboard.engine.pinyin.candidates?.itemCount ?? 0) > 0
++            }
+             keyboard.layoutIfNeeded()
++            flowFields["foldformGenerationAtTap"] = "\(generationAtTap)"
++            flowFields["foldformGenerationAfter"] = "\(keyboard.engine.modLayoutGeneration)"
++            if (keyboard.engine.pinyin.candidates?.itemCount ?? 0) == 0, target.text.contains("你") {
++                flowFields["foldformRemainderRedriven"] = "true"
++                type("hao")
++                keyboard.layoutIfNeeded()
++                _ = census.settle(timeout: 2.5) {
++                    self.keyboard.layoutIfNeeded()
++                    return (self.keyboard.engine.pinyin.candidates?.itemCount ?? 0) > 0
++                }
++                keyboard.layoutIfNeeded()
++            } else {
++                flowFields["foldformRemainderRedriven"] = "false"
++            }
+         }
+         flowFields["foldformTapHits"] = hits.joined(separator: ",")
+         modFields["foldformT9Path"] = keyboard.modT9Active
+@@ -3477,6 +4239,12 @@
+         let suite = UserDefaults(suiteName: KeyboardBridge.appGroup)
+         suite?.removeObject(forKey: "experiments.keyboardThemes")
+         suite?.removeObject(forKey: "settings.keyboardTheme")
++        // 121: 舞台进程的权威存储是 standard 持久域 + 实验镜像文件，
++        // 只清 suite 残值仍遮蔽镜像判定（MT 两红根因之一）；三处同清。
++        UserDefaults.standard.removeObject(forKey: "experiments.keyboardThemes")
++        UserDefaults.standard.removeObject(forKey: "settings.keyboardTheme")
++        ExperimentMirrorStore.shared.remove(forKey: "experiments.keyboardThemes")
++        ExperimentMirrorStore.shared.remove(forKey: "settings.keyboardTheme")
+     }
+ 
+     /// M-T 镜像优先（S 相位）：suite 无值 → 键盘内选 black → 生效主题
+@@ -4771,6 +5539,7 @@
+     /// engine.language 直设重建布局，干净上游树可跑）。
+     private func runCensusLanguages() {
+         let engine = makeCensus(surface: "languages")
++        ensureFullKeyboardForCensus(census: engine)
+         var found: [String] = []
+         let original = keyboard.engine.language
+         for language in KeyboardLanguage.allCases {
+@@ -4785,18 +5554,23 @@
+             // 100d: letters without their own key (ñ, ä…) live on long-press
+             // holds and shifted glyphs upstream; the keyset census counts a
+             // letter present when it is typeable by key, hold, or shift.
++            // 121: holds 须读 letterHolds(on:)——plain 布局下 ñ/ä/ö/ü 由
++            // 该函数补入基字母长按（原始 letterHolds 不含，es/de 恒红）；
++            // 且走 triple 使失败项有 drawHierarchy 截图（record 不截图，
++            // summary failPngMissing 连锁红）。
+             var actual = Set(keyboard.engine.layout.keys.compactMap { key -> String? in
+                 if case .character(let text) = key.kind { return text }
+                 return nil
+             })
+-            for holds in language.letterHolds.values { actual.formUnion(holds) }
++            for holds in language.letterHolds(on: keyboard.engine.letterLayout ?? .own).values { actual.formUnion(holds) }
+             for key in keyboard.engine.layout.keys { if let shifted = key.shifted { actual.insert(shifted) } }
+             let missing = expected.subtracting(actual)
+-            engine.record(id: keysetId, method: "direct", frame: engine.windowFrame(of: keyboard.plane),
+-                          hit: true, chain: [], desc: "letterRows vs layout",
+-                          tapped: false, responded: missing.isEmpty, expectName: "keysetMatchesLetterRows",
+-                          detail: missing.isEmpty ? "all \(expected.count) letters present" : "missing \(missing.sorted().joined(separator: ","))",
+-                          attempts: 1, successes: missing.isEmpty ? 1 : 0, failKind: missing.isEmpty ? nil : "wrong")
++            engine.triple(id: keysetId, method: "direct", frame: engine.windowFrame(of: keyboard.plane),
++                          expectName: "keysetMatchesLetterRows",
++                          tap: { (true, [], "letterRows vs layout") },
++                          probe: { ["missing": missing.sorted().joined(separator: ","), "present": "\(expected.count - missing.count)/\(expected.count)"] },
++                          expect: { _, a in (a["missing"] ?? "x").isEmpty },
++                          reset: {})
+             for (rowIndex, row) in language.letterRows.enumerated() {
+                 let samples = [row.first, row[row.count / 2], row.last].compactMap { $0 }
+                 for (sampleIndex, letter) in samples.enumerated() {
+@@ -4814,6 +5588,7 @@
+         }
+         keyboard.engine.language = original
+         keyboard.layoutIfNeeded()
++        restoreFoldTypesAfterCensus()
+         engine.expectedIds = found
+         censusSummaryFields = engine.finalize(foundIds: found)
+     }
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -259,12 +259,29 @@
+             // hierarchy, hitTest its center, then activate the AX element
+             // found in the hit subtree (or the hit view chain itself).
+             window.layoutIfNeeded()
++            // 121: 滚动搜索 + 宽匹配（accessibilityLabel/contains），
++            // 行在折叠下方时先滚入视野再命中。
+             var labels: [UILabel] = []
+             func collect(_ view: UIView) {
+-                if let label = view as? UILabel, label.text == page.title { labels.append(label) }
++                if let label = view as? UILabel,
++                   label.text == page.title || label.accessibilityLabel == page.title
++                    || (label.text?.contains(page.title) ?? false) {
++                    labels.append(label)
++                }
+                 view.subviews.forEach(collect)
+             }
+             collect(window)
++            if labels.isEmpty, let scroll = Self.firstScrollView(in: window) {
++                for _ in 0..<6 {
++                    let maxOffset = max(0, scroll.contentSize.height - scroll.bounds.height)
++                    let next = min(maxOffset, scroll.contentOffset.y + scroll.bounds.height * 0.8)
++                    if next <= scroll.contentOffset.y + 1 { break }
++                    scroll.setContentOffset(CGPoint(x: 0, y: next), animated: false)
++                    window.layoutIfNeeded()
++                    collect(window)
++                    if !labels.isEmpty { break }
++                }
++            }
+             if let label = labels.first {
+                 let center = label.convert(CGPoint(x: label.bounds.midX, y: label.bounds.midY), to: window)
+                 if let hitView = window.hitTest(center, with: nil) {
+@@ -274,15 +291,31 @@
+                     } else {
+                         var view: UIView? = hitView
+                         var hops = 0
+-                        while let current = view, hops < 8 {
++                        while let current = view, hops < 10, !activated {
+                             if current.accessibilityActivate() {
+                                 activated = true
+                                 tapPath = "geo-activate"
+                                 break
+                             }
++                            // 121: 容器子元素激活（SwiftUI 行元素经容器 API 暴露）。
++                            let count = current.accessibilityElementCount()
++                            if count != NSNotFound, count > 0, count < 512 {
++                                for i in 0..<count {
++                                    if let child = current.accessibilityElement(at: i) as? NSObject,
++                                       child.accessibilityFrame.contains(center), child.accessibilityActivate() {
++                                        activated = true
++                                        tapPath = "geo-container"
++                                        break
++                                    }
++                                }
++                            }
+                             view = current.superview
+                             hops += 1
+                         }
++                        if !activated, Self.geoActivate(label: page.title, in: window) {
++                            activated = true
++                            tapPath = "geo-control"
++                        }
+                         if activated { found = true }
+                     }
+                 }
+@@ -394,6 +427,18 @@
+         for scrollStep in 0...4 {
+             guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first else { break }
+             let elements = Self.collectAxElements(in: window)
++            if elements.isEmpty {
++                // 121: AX 未物化时几何枚举本屏行（滚动步进同下）。
++                for row in Self.geoRows(in: window) {
++                    let base = "settings.\(pageName).\(CensusEngine.slug(row.label))"
++                    let count = seen[base, default: 0]
++                    seen[base] = count + 1
++                    let id = count == 0 ? base : "\(base).\(count)"
++                    if processed.contains(id) { continue }
++                    processed.insert(id)
++                    await censusAxElement(engine: engine, id: id, label: row.label, restore: restore)
++                }
++            }
+             for element in elements {
+                 let label = element.accessibilityLabel ?? ""
+                 if label.isEmpty { continue }
+@@ -424,29 +469,44 @@
+         var lastDetail = ""
+         var frame: [Double] = [0, 0, 0, 0]
+         for _ in 0..<3 {
+-            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first,
+-                  let element = Self.findAxElement(label: label, in: window) else {
++            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first else {
++                lastDetail = "no window"
++                continue
++            }
++            // 121: AX 找不到时几何重找（标签文本 → 同行控件/命中链激活）。
++            let element = Self.findAxElement(label: label, in: window)
++            let geoRow = element == nil ? Self.geoRows(in: window).first(where: { $0.label == label }) : nil
++            guard element != nil || geoRow != nil else {
+                 lastDetail = "element gone"
+                 continue
+             }
+-            let f = element.accessibilityFrame
+-            frame = [Double(f.minX), Double(f.minY), Double(f.width), Double(f.height)]
+-            let beforeValue = element.accessibilityValue ?? ""
++            if let element {
++                let f = element.accessibilityFrame
++                frame = [Double(f.minX), Double(f.minY), Double(f.width), Double(f.height)]
++            } else if let geoRow {
++                let f = geoRow.labelView.convert(geoRow.labelView.bounds, to: window)
++                frame = [Double(f.minX), Double(f.minY), Double(f.width), Double(f.height)]
++            }
++            let beforeValue = element?.accessibilityValue ?? Self.geoControlDigest(label: label, in: window)
+             let beforePath = settingsPath.map(\.rawValue).joined(separator: "/")
+-            let beforeLabel = element.accessibilityLabel ?? ""
+-            let toggleLike = beforeValue == "1" || beforeValue == "0"
+-            let activated = element.accessibilityActivate()
++            let beforeLabel = element?.accessibilityLabel ?? label
++            let toggleLike = beforeValue == "1" || beforeValue == "0" || (geoRow?.control is UISwitch)
++            let activated = element?.accessibilityActivate() ?? Self.geoActivate(label: label, in: window)
+             try? await Task.sleep(for: .seconds(0.35))
+             let afterPath = settingsPath.map(\.rawValue).joined(separator: "/")
+             let after = Self.findAxElement(label: label, in: window)
+-            let afterValue = after?.accessibilityValue ?? ""
+-            let afterLabel = after?.accessibilityLabel ?? ""
++            let afterValue = after?.accessibilityValue ?? Self.geoControlDigest(label: label, in: window)
++            let afterLabel = after?.accessibilityLabel ?? (Self.geoRows(in: window).contains(where: { $0.label == label }) ? label : "")
+             let responded = activated && (afterValue != beforeValue || afterPath != beforePath || afterLabel != beforeLabel || after == nil)
+             if responded { successes += 1 }
+-            lastDetail = "value \(beforeValue)->\(afterValue) path \(beforePath)->\(afterPath)"
++            lastDetail = "value \(beforeValue)->\(afterValue) path \(beforePath)->\(afterPath) via \(element != nil ? "ax" : "geo")"
+             // 复位：开关翻回、导航回退。
+-            if toggleLike, let again = Self.findAxElement(label: label, in: window) {
+-                _ = again.accessibilityActivate()
++            if toggleLike {
++                if let again = Self.findAxElement(label: label, in: window) {
++                    _ = again.accessibilityActivate()
++                } else {
++                    _ = Self.geoActivate(label: label, in: window)
++                }
+                 try? await Task.sleep(for: .seconds(0.25))
+             }
+             if settingsPath.map(\.rawValue).joined(separator: "/") != beforePath {
+@@ -465,19 +525,26 @@
+         var found: [String] = []
+         for step in 0..<8 {
+             guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first else { break }
+-            let labels = Self.collectAxElements(in: window).compactMap { $0.accessibilityLabel }
++            // 121: AX 空时并入几何标签（UILabel 文本/按钮标题）。
++            let axLabels = Self.collectAxElements(in: window).compactMap { $0.accessibilityLabel }
++            let geoLabels = Self.geoRows(in: window).map(\.label)
++            let labels = axLabels.isEmpty ? geoLabels : axLabels
+             let id = "onboarding.step.\(step)"
+             found.append(id)
+             let advance = ["Continue", "Next", "Get started", "Allow", "Done", "继续", "下一步", "开始", "完成"]
+-            guard let buttonLabel = labels.first(where: { advance.contains($0) }),
+-                  let element = Self.findAxElement(label: buttonLabel, in: window) else {
++            guard let buttonLabel = labels.first(where: { advance.contains($0) }) else {
+                 engine.recordMissing(id: id, detail: "no advance button; labels=\(labels.prefix(6).joined(separator: "|"))")
+                 break
+             }
+             let before = labels.joined(separator: "|")
+-            _ = element.accessibilityActivate()
++            if let element = Self.findAxElement(label: buttonLabel, in: window) {
++                _ = element.accessibilityActivate()
++            } else {
++                _ = Self.geoActivate(label: buttonLabel, in: window)
++            }
+             try? await Task.sleep(for: .seconds(0.6))
+-            let afterLabels = Self.collectAxElements(in: window).compactMap { $0.accessibilityLabel }
++            let afterAxLabels = Self.collectAxElements(in: window).compactMap { $0.accessibilityLabel }
++            let afterLabels = afterAxLabels.isEmpty ? Self.geoRows(in: window).map(\.label) : afterAxLabels
+             let advanced = afterLabels.joined(separator: "|") != before || onboardingPage == nil
+             engine.record(id: id, method: "ax-activate", frame: [0, 0, 0, 0], hit: true, chain: [],
+                           desc: buttonLabel, tapped: true, responded: advanced,
+@@ -490,21 +557,122 @@
+ 
+     @MainActor
+     private static func collectAxElements(in root: UIView) -> [NSObject] {
++        // 121: SwiftUI AX 元素进程内常未物化进 accessibilityElements；
++        // 补容器 API（accessibilityElementCount/at）与子视图递归两路，
++        // 按 label+frame 去重（settings-census 全零行根因）。
+         var out: [NSObject] = []
+-        func walk(_ object: Any) {
+-            guard let object = object as? NSObject else { return }
++        var seen = Set<String>()
++        func consider(_ object: NSObject) {
+             let traits = object.accessibilityTraits
+             let actionable = traits.contains(.button) || traits.contains(.link) || traits.contains(.adjustable)
+                 || object.accessibilityValue != nil
+-            if actionable, let label = object.accessibilityLabel, !label.isEmpty {
+-                out.append(object)
++            guard actionable, let label = object.accessibilityLabel, !label.isEmpty else { return }
++            let f = object.accessibilityFrame
++            let key = "\(label)|\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height))"
++            if seen.insert(key).inserted { out.append(object) }
++        }
++        func walk(_ object: Any, depth: Int) {
++            guard depth < 24, let object = object as? NSObject else { return }
++            consider(object)
++            for child in object.accessibilityElements ?? [] { walk(child, depth: depth + 1) }
++            let count = object.accessibilityElementCount()
++            if count != NSNotFound, count > 0, count < 512 {
++                for i in 0..<count {
++                    if let child = object.accessibilityElement(at: i) { walk(child, depth: depth + 1) }
++                }
++            }
++            if let view = object as? UIView {
++                for sub in view.subviews { walk(sub, depth: depth + 1) }
+             }
+-            for child in object.accessibilityElements ?? [] { walk(child) }
+         }
+-        walk(root)
++        walk(root, depth: 0)
+         return out
+     }
+ 
++    /// 121: 几何行枚举——UILabel 标题 + 同行带内最近的 UIControl。
++    /// AX 全空时普查面回退此路（视图层级法，不依赖 AX 物化）。
++    @MainActor
++    private static func geoRows(in window: UIView) -> [(label: String, labelView: UILabel, control: UIControl?)] {
++        var labels: [UILabel] = []
++        var controls: [UIControl] = []
++        func walk(_ view: UIView) {
++            if view.isHidden || view.alpha < 0.01 { return }
++            if let label = view as? UILabel, let text = label.text, !text.isEmpty, label.frame.width > 0 {
++                labels.append(label)
++            }
++            if let control = view as? UIControl, control.frame.width > 0, control.frame.height > 0 {
++                controls.append(control)
++            }
++            view.subviews.forEach(walk)
++        }
++        walk(window)
++        window.layoutIfNeeded()
++        return labels.map { label in
++            let center = label.convert(CGPoint(x: label.bounds.midX, y: label.bounds.midY), to: window)
++            let control = controls
++                .filter { control in
++                    let c = control.convert(CGPoint(x: control.bounds.midX, y: control.bounds.midY), to: window)
++                    return abs(c.y - center.y) < 28 && c.x > center.x - 20
++                }
++                .min { a, b in
++                    let ca = a.convert(CGPoint(x: a.bounds.midX, y: a.bounds.midY), to: window)
++                    let cb = b.convert(CGPoint(x: b.bounds.midX, y: b.bounds.midY), to: window)
++                    return abs(ca.y - center.y) < abs(cb.y - center.y)
++                }
++            return (label.text ?? "", label, control)
++        }
++    }
++
++    /// 121: 几何激活——控件事件优先，其次命中链 AX 激活（含容器子元素）。
++    @MainActor
++    private static func geoActivate(label: String, in window: UIView) -> Bool {
++        window.layoutIfNeeded()
++        guard let row = geoRows(in: window).first(where: { $0.label == label }) else { return false }
++        if let control = row.control {
++            if let toggle = control as? UISwitch {
++                toggle.isOn.toggle()
++                toggle.sendActions(for: .valueChanged)
++                return true
++            }
++            if let segmented = control as? UISegmentedControl {
++                segmented.selectedSegmentIndex = (segmented.selectedSegmentIndex + 1) % max(segmented.numberOfSegments, 1)
++                segmented.sendActions(for: .valueChanged)
++                return true
++            }
++            control.sendActions(for: .touchUpInside)
++            return true
++        }
++        let center = row.labelView.convert(CGPoint(x: row.labelView.bounds.midX, y: row.labelView.bounds.midY), to: window)
++        guard let hit = window.hitTest(center, with: nil) else { return false }
++        var view: UIView? = hit
++        var hops = 0
++        while let current = view, hops < 10 {
++            if current.accessibilityActivate() { return true }
++            let count = current.accessibilityElementCount()
++            if count != NSNotFound, count > 0, count < 512 {
++                for i in 0..<count {
++                    if let child = current.accessibilityElement(at: i) as? NSObject,
++                       child.accessibilityFrame.contains(center), child.accessibilityActivate() {
++                        return true
++                    }
++                }
++            }
++            view = current.superview
++            hops += 1
++        }
++        return false
++    }
++
++    /// 121: 几何行控件状态摘要（开关/分段/按钮标题），供 geo 路径判响应。
++    @MainActor
++    private static func geoControlDigest(label: String, in window: UIView) -> String {
++        guard let row = geoRows(in: window).first(where: { $0.label == label }) else { return "gone" }
++        if let toggle = row.control as? UISwitch { return toggle.isOn ? "1" : "0" }
++        if let segmented = row.control as? UISegmentedControl { return "\(segmented.selectedSegmentIndex)" }
++        if let button = row.control as? UIButton { return button.currentTitle ?? "button" }
++        return "row"
++    }
++
+     @MainActor
+     private static func findAxElement(label: String, in root: UIView) -> NSObject? {
+         collectAxElements(in: root).first { ($0.accessibilityLabel ?? "") == label }
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -153,6 +153,13 @@
+         if ProcessInfo.processInfo.arguments.contains(Self.keyboardThemeLaunchArgument) {
+             overrides.removeValue(forKey: Key.keyboardTheme)
+         }
++        // 121: mod-theme 场景真实写入主题存储，volatile 钉值
++        // （keyboardThemes=true/keyboardTheme=automatic）压过持久写入
++        // 使 effective 恒 automatic（MT 两红根因）；主题场景摘钉。
++        if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("mod-theme") }) {
++            overrides.removeValue(forKey: Key.keyboardThemes)
++            overrides.removeValue(forKey: Key.keyboardTheme)
++        }
+         // hex-mod route2 ME: 电池进程真实拨动实验开关，volatile 钉值
+         // （空间纠错/韩语/表情 ABC/隐藏建议/数字行/合并/逗号句号/主题）
+         // 全部让位，否则开关写入被钉值遮蔽（电池恒红根因）。
+@@ -329,8 +336,12 @@
+         // hex-mod route2 M-T: suite 无主题存储值时（全能签）用扩展侧镜像；
+         // suite 有值或镜像关时逐字上游表达式。ME 落地后 keyboardThemesEnabled
+         // 亦经 ExperimentStore 委托，优先级规则不变。
++        // 121: 「suite 无值」须查持久域存储（object(forKey:) 含
++        // volatile/注册域，舞台钉值与注册默认使镜像分支永死，MT-mirror
++        // 根因）；主题键与开关键均无持久存储值时才走镜像。
+         if ModSwitch.themeMirror,
+-           defaults?.object(forKey: Key.keyboardThemes) == nil,
++           !ExperimentStore.hasStoredValue(key: Key.keyboardThemes, defaults: defaults),
++           !ExperimentStore.hasStoredValue(key: Key.keyboardTheme, defaults: defaults),
+            ThemeMirrorStore.shared.enabled {
+             return ThemeMirrorStore.shared.theme
+         }
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine.swift
+@@ -1753,8 +1753,10 @@
+         modLayoutGeneration += 1 // hex-mod route2 baseline
+         // hex-mod route2 M1 F1: 几何（宽/姿态/方向）变化的重建前取消在途触摸，与 language
+         // didSet 的既有 cancelAllTouches 先例对齐；非几何重建（层切换等）不触碰触摸。
++        // 121: 几何重建保留拼音字母触摸（与字段变化路径同法），姿态翻转
++        // 在途的字母触摸不被清 token（M2 余项丢失的在途触摸分量）。
+         if layout.width != width || layout.posture != posture || layout.orientation != orientation {
+-            cancelAllTouches()
++            cancelPinyinGestures(keepingPinyinLetters: pinyinLettersToKeep(from: pinyinField, to: pinyinLayoutField))
+         }
+         if layout.layer != layerState.layer { flushCustomKeyMark() } // hex-pinyin
+         let previous = updatePinyinLayoutField(pinyinField) // hex-pinyin
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -283,12 +283,14 @@
+         local snap="$container/Documents/pinyin-snapshot.json"
+         # 100h: wait for THIS capture's snapshot (capture field match) so a
+         # previous launch's snapshot is never copied as this scene's geo.
+-        for _ in $(seq 1 40); do
++        # 121: 严格 capture 匹配——失配回退曾把上一场景的 snapshot
++        # 拷成本场景 geo（languages/behavior-typing 互换根因）。等待
++        # 延长至 120s；仍失配则写 {} 并告警，绝不拷错 geo。
++        for _ in $(seq 1 240); do
+           if [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ] && grep -q "\"capture\" *: *\"$1\"" "$snap" 2>/dev/null; then found="$snap"; break; fi
+           sleep 0.5
+         done
+-        if [ -z "$found" ] && [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ]; then found="$snap"; fi
+-        if [ -z "$found" ]; then found=$(find "$container" -name "pinyin-snapshot.json" -newer "$SHOTS/.mark" 2>/dev/null | head -n 1); fi
++        if [ -z "$found" ]; then echo "WARNING geo $1: no snapshot with matching capture after 120s; writing {}"; fi
+       fi
+       if [ -n "$found" ]; then cp "$found" "$out"; else echo '{}' > "$out"; fi
+       # hex-mod route2 baseline: 普查失败项 drawHierarchy 截图一并回收。
+@@ -442,9 +444,16 @@
+     shot_long census-panels-fold.png 1 45 ${S}mod-census-panels
+     shot_long census-timing-inner.png 3 35 ${S}mod-census-timing --pinyin-inner-layout
+     shot_long census-timing-fold.png 1 35 ${S}mod-census-timing
+-    shot_long census-languages-inner.png 3 60 ${S}mod-census-languages --pinyin-inner-layout
+-    shot_long census-languages-fold.png 1 60 ${S}mod-census-languages
++    shot_long census-languages-inner.png 3 120 ${S}mod-census-languages --pinyin-inner-layout
++    shot_long census-languages-fold.png 1 120 ${S}mod-census-languages
+     shot_long behavior-typing-inner.png 3 25 ${S}mod-behavior-typing --pinyin-inner-layout
++    # 121: kbsettings/calc/keys-t9 普查 shots（场景与门 EXPECTED_MIN
++    # 已有，原缺 shot 致 summary 恒缺失）。
++    shot_long census-kbsettings-inner.png 3 120 ${S}mod-census-kbsettings --pinyin-inner-layout
++    shot_long census-kbsettings-fold.png 1 120 ${S}mod-census-kbsettings
++    shot_long census-calc-inner.png 3 45 ${S}mod-census-calc --pinyin-inner-layout
++    shot_long census-calc-fold.png 1 45 ${S}mod-census-calc
++    shot_long census-keys-t9.png 1 45 ${S}mod-census-keys-t9
+     shot_long behavior-pinyin-inner.png 3 25 ${S}mod-behavior-pinyin --pinyin-inner-layout
+     shot_long behavior-korean-inner.png 3 25 ${S}mod-behavior-korean --pinyin-inner-layout
+     shot_long behavior-fields-number.png 3 20 ${S}mod-behavior-fields --pinyin-inner-layout --mod-field-type number

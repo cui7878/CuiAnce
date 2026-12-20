@@ -25,3 +25,11 @@
 100g-harness-fix6.patch
 100h-harness-fix7.patch
 100i-harness-fix8.patch
+115-m11-fix.patch
+116-m8-fix.patch
+117-m9-fix.patch
+118-me-fix.patch
+119-harness-fix9.patch
+120-panel-settle-fix.patch
+121-census-fix.patch
+122-t9-theme.patch

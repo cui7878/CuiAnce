@@ -26,9 +26,17 @@ final class LanguageLocalMirror: @unchecked Sendable {
             .appendingPathComponent("LanguageMirror.json")
     }
 
-    /// 镜像是否参与：仅键盘进程 + 严格模式 + ME 开关开。
+    /// 镜像是否参与：仅键盘进程 + 严格模式 + ME 开关开。模拟器 ME 电池
+    /// 进程以主 App 进程宿主键盘视图，视同键盘进程参与镜像（舞台以删
+    /// suite 语言键证明镜像读回；真机主 App 永不参与）。
     private var active: Bool {
-        ExperimentStore.isStrictMode && ExperimentStore.isExtensionProcess
+        guard ExperimentStore.isStrictMode else { return false }
+        if ExperimentStore.isExtensionProcess { return true }
+        #if targetEnvironment(simulator)
+        return PinyinKeyboardExperiment.isExperimentBatteryProcess
+        #else
+        return false
+        #endif
     }
 
     func keyboardLanguages() -> [String]? {

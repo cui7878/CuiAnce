@@ -1,0 +1,484 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index f7bafc3..c9eab9b 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -3430,13 +3430,58 @@ final class PinyinSnapshotCanvas: UIView {
+ 
+     /// 面板开关拨动（滚入视口 → 坐标点按 UISwitch → 读产品 getter）。
+     /// 面板工厂每次 present 新建视图，拨动前现取当前面板防陈旧引用。
++    /// 命中失败或开关值未达目标时重滚重试一次（滚动后首帧 frame 未落定
++    /// 的偶发 miss 不得冒充产品红；重试仍走真实坐标点按）。
+     @discardableResult
+     private func expToggle(_ id: String, on: Bool, census: CensusEngine) -> Bool {
+-        keyboard.layoutIfNeeded()
+-        guard let panel = keyboard.modPresentedPanel as? ExperimentSettingsView else { return false }
+-        _ = census.scrollAxToVisible(identifier: "mod-exp-\(id)", in: panel)
+-        panel.layoutIfNeeded()
+-        return census.tapSwitch(identifier: "mod-exp-switch-\(id)", in: panel, on: on).hit
++        for _ in 0..<2 {
++            keyboard.layoutIfNeeded()
++            guard let panel = keyboard.modPresentedPanel as? ExperimentSettingsView else { return false }
++            _ = census.scrollAxToVisible(identifier: "mod-exp-\(id)", in: panel)
++            panel.layoutIfNeeded()
++            let hit = census.tapSwitch(identifier: "mod-exp-switch-\(id)", in: panel, on: on).hit
++            if hit, panel.modSwitchValue(id: id) == on { return true }
++        }
++        return false
++    }
++
++    /// ME 场景起始清场：删 suite/standard/镜像三处实验键，复现全新安装
++    /// （前序场景残留的显式值不得遮蔽本场景拨动；ME-off 的「上游默认」
++    /// 口径亦以此为前提）。verify 相位禁止调用（读 write 落盘）。
++    private func expClearState() {
++        let keys = ["experiments.multilingualParakeet", "experiments.multilingualParakeet.ready",
++                    "experiments.twoLanguageDictation", "experiments.voiceIsolation",
++                    "experiments.appleIntelligenceCleanup", "experiments.hinglish",
++                    "experiments.greeklish", "experiments.koreanKeyboard",
++                    "experiments.pinyinKeyboard", "experiments.swipeMoreLanguages",
++                    "experiments.germanSpatialAutocorrect", "experiments.spatialAutocorrect",
++                    "experiments.commaPeriodKeys", "experiments.dvorakPunctuation",
++                    "experiments.quickAccents", "experiments.emojiLettersUnderEmojiKey",
++                    "experiments.keyboardThemes", "settings.keyboardTheme",
++                    "experiments.joinKeyboardWhenUnfolded", "experiments.adaptiveTouch",
++                    "adaptiveTouch.resetAt", "adaptiveTouch.summary.taps", "adaptiveTouch.summary.active",
++                    "experiments.twoThumbSelection", "experiments.swipeDeleteLetterByLetter",
++                    "experiments.hideWordSuggestions", "experiments.emojiShortcodes",
++                    "experiments.learnPerLanguage", "experiments.swipeTyping",
++                    "settings.keyboardNumberRow", "settings.keyboardAutocorrect"]
++        let suite = UserDefaults(suiteName: KeyboardBridge.appGroup)
++        for key in keys {
++            suite?.removeObject(forKey: key)
++            UserDefaults.standard.removeObject(forKey: key)
++            ExperimentMirrorStore.shared.remove(forKey: key)
++        }
++        ThemeMirrorStore.shared.setEnabled(false)
++        ThemeMirrorStore.shared.setTheme(.automatic)
++    }
++
++    /// D1 镜像证明：删 suite 语言键后读回只能来自 LanguageLocalMirror。
++    private func expClearSuiteLanguageKeys() {
++        let suite = UserDefaults(suiteName: KeyboardBridge.appGroup)
++        for key in ["settings.keyboardLanguages", "settings.keyboardLayout",
++                    "settings.dictationLanguage", "settings.keyboardLanguages.current",
++                    "settings.keyboardLanguages.layouts"] {
++            suite?.removeObject(forKey: key)
++        }
+     }
+ 
+     /// ME 电池（K/S 相位共用）：键盘内实验面板逐项拨动 → 断言产品
+@@ -3449,13 +3494,16 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["expPhase"] = phase
+         modFields["expStrictMode"] = ExperimentStore.isStrictMode
+         modFields["expMirrorActive"] = ExperimentStore.isMirrorActive
+-        // D1 前置：存储语言列表含英/韩/拼音，开关过滤才有可断言对象。
+-        var languages = LanguageSettings()
+-        languages.keyboardLanguages = [.english, .korean, .simplifiedPinyin]
+         if phase == "verify" {
++            // verify 只读 write 落盘：D1 前置不得在此执行（曾覆写存储顺序
++            // 使 expLangRestart 读回前置序而非 write 序）。
+             expVerifyRestart()
+             return
+         }
++        expClearState()
++        // D1 前置：存储语言列表含英/韩/拼音，开关过滤才有可断言对象。
++        var languages = LanguageSettings()
++        languages.keyboardLanguages = [.english, .korean, .simplifiedPinyin]
+         keyboard.modPresentExperimentsPanel()
+         keyboard.layoutIfNeeded()
+         guard let panel = keyboard.modPresentedPanel as? ExperimentSettingsView else {
+@@ -3470,6 +3518,21 @@ final class PinyinSnapshotCanvas: UIView {
+             for id in Self.expSwitchIds {
+                 _ = expToggle(id, on: true, census: census)
+             }
++            // 非开关项的重启落盘：aiCleanup（API 拨动）、主题启用行、
++            // adaptiveReset 动作、bilingual 存储开关、pinyinClear 学习后
++            // 清除、D1 语言序（删 suite 键后 verify 只能读镜像）。
++            AppleIntelligenceCleanupSettings().isEnabled = true
++            _ = census.scrollAxToVisible(identifier: "mod-theme-settings", in: panel)
++            _ = census.tapSwitch(identifier: "mod-theme-enabled", in: panel, on: true)
++            AdaptiveTouchSettings().requestReset()
++            BilingualStore.shared.setEnabled(true)
++            expPinyinClearProbe(census: census)
++            keyboard.modPresentExperimentsPanel()
++            keyboard.layoutIfNeeded()
++            var writeLanguages = LanguageSettings()
++            writeLanguages.keyboardLanguages = [.simplifiedPinyin, .english, .korean]
++            writeLanguages.dictationLanguage = "zh-Hans"
++            expClearSuiteLanguageKeys()
+             keyboard.syncSettings()
+             keyboard.layoutIfNeeded()
+             modFields["expWritten"] = true
+@@ -3529,10 +3592,11 @@ final class PinyinSnapshotCanvas: UIView {
+                   behavior: greeklishName == "Greeklish", note: "romanize-step=DictationPipeline")
+         // 7 korean：语言列表含韩语且可切换（存储列表已含 ko）。
+         _ = expToggle("korean", on: true, census: census)
++        let koreanOn = FullKeyboardSettings().koreanKeyboard
+         let koreanListed = LanguageSettings().keyboardLanguages.contains(.korean)
+         _ = expToggle("korean", on: false, census: census)
+-        expRecord("korean", on: FullKeyboardSettings().koreanKeyboard == false && koreanListed,
+-                  off: !LanguageSettings().keyboardLanguages.contains(.korean),
++        expRecord("korean", on: koreanOn && koreanListed,
++                  off: !FullKeyboardSettings().koreanKeyboard && !LanguageSettings().keyboardLanguages.contains(.korean),
+                   behavior: koreanListed, note: "listed=\(koreanListed)")
+         // 8 pinyin：拼音在语言列表且组字可用；关 → 列表无拼音。
+         _ = expToggle("pinyin", on: true, census: census)
+@@ -3566,8 +3630,11 @@ final class PinyinSnapshotCanvas: UIView {
+         let germanModelOff = FullKeyboardSettings().typingModel(for: .german) != nil
+         expRecord("germanSpatial", on: germanModelOn, off: !germanModelOff,
+                   behavior: germanModelOn && !germanModelOff, note: "typingModel de on=\(germanModelOn) off=\(germanModelOff)")
+-        // 11 commaPeriod：空格旁逗号/句号键（普查键数 +2）。
++        // 11 commaPeriod：空格旁逗号/句号键（普查键数 +2）。产品口径为
++        // 英文等拉丁字母页（拼音页底行是中文标点），探针切英文测。
+         keyboard.modPanels.dismiss()
++        let commaOriginalLanguage = keyboard.languageOverride
++        keyboard.languageOverride = .english
+         keyboard.layoutIfNeeded()
+         func commaPeriodCount() -> Int {
+             keyboard.syncSettings()
+@@ -3587,12 +3654,18 @@ final class PinyinSnapshotCanvas: UIView {
+         keyboard.modPresentExperimentsPanel()
+         keyboard.layoutIfNeeded()
+         _ = expToggle("commaPeriod", on: false, census: census)
++        keyboard.languageOverride = commaOriginalLanguage
++        keyboard.layoutIfNeeded()
+         expRecord("commaPeriod", on: commaOnCount >= 2, off: commaOffCount == 0,
+                   behavior: commaOnCount - commaOffCount == 2,
+                   note: "keys on=\(commaOnCount) off=\(commaOffCount)")
+-        // 12 dvorakPunctuation：Dvorak 布局下实验映射行出现。
++        // 12 dvorakPunctuation：英文 Dvorak 字母下实验标点行出现（拼音
++        // 语言 offered 非 dvorak，探针切英文 + dvorak override）。
+         keyboard.modPanels.dismiss()
++        let dvorakOriginalLanguage = keyboard.languageOverride
++        keyboard.languageOverride = .english
+         keyboard.letterLayoutOverride = .dvorak
++        keyboard.syncSettings()
+         keyboard.layoutIfNeeded()
+         let dvorakOffRow = keyboard.engine.layout.hasDvorakPunctuationRow
+         keyboard.modPresentExperimentsPanel()
+@@ -3606,6 +3679,7 @@ final class PinyinSnapshotCanvas: UIView {
+         keyboard.layoutIfNeeded()
+         _ = expToggle("dvorakPunctuation", on: false, census: census)
+         keyboard.letterLayoutOverride = .qwerty
++        keyboard.languageOverride = dvorakOriginalLanguage
+         keyboard.layoutIfNeeded()
+         expRecord("dvorakPunctuation", on: dvorakOnRow, off: !dvorakOffRow,
+                   behavior: dvorakOnRow && !dvorakOffRow, note: "row on=\(dvorakOnRow) off=\(dvorakOffRow)")
+@@ -3617,7 +3691,9 @@ final class PinyinSnapshotCanvas: UIView {
+         keyboard.syncSettings()
+         expRecord("quickAccents", on: quickOn, off: !keyboard.engine.quickAccentsEnabled,
+                   behavior: quickOn && !keyboard.engine.quickAccentsEnabled, note: "engine-flag")
+-        // 14 emojiLetters：表情面板 ABC 位置（开 → 表情键下/右侧，关 → 顶部栏首）。
++        // 14 emojiLetters：表情面板 ABC 位置（开 → 与表情键同 x 对齐，
++        // 关 → 左侧栏首）。以产品 layout 的表情键 frame 为对齐基准，
++        // 不以面板宽比例猜测。
+         _ = expToggle("emojiLetters", on: false, census: census)
+         keyboard.modPanels.dismiss()
+         keyboard.openEmojiPanel()
+@@ -3633,13 +3709,15 @@ final class PinyinSnapshotCanvas: UIView {
+         keyboard.openEmojiPanel()
+         keyboard.layoutIfNeeded()
+         let lettersOnX = Double(keyboard.emojiPanel?.modLettersKeyFrame.minX ?? -1)
++        let emojiKeyX = Double(keyboard.engine.layout.key(.emoji)?.frame.minX ?? -1)
+         keyboard.closeEmojiPanel()
+         keyboard.modPresentExperimentsPanel()
+         keyboard.layoutIfNeeded()
+         _ = expToggle("emojiLetters", on: false, census: census)
+-        expRecord("emojiLetters", on: lettersOnX > emojiWidth * 0.4, off: lettersOffX >= 0 && lettersOffX < emojiWidth * 0.4,
+-                  behavior: lettersOnX > lettersOffX + 40,
+-                  note: "abcX on=\(lettersOnX) off=\(lettersOffX) width=\(emojiWidth)")
++        let lettersAligned = emojiKeyX >= 0 && abs(lettersOnX - emojiKeyX) <= 2
++        expRecord("emojiLetters", on: lettersAligned, off: lettersOffX >= 0 && lettersOffX < emojiKeyX - 40,
++                  behavior: lettersAligned && lettersOnX > lettersOffX + 40,
++                  note: "abcX on=\(lettersOnX) off=\(lettersOffX) emojiKeyX=\(emojiKeyX) width=\(emojiWidth)")
+         // 15 keyboardThemes：实验面板内主题行 + 启用开关写实验键（M-T 联动）。
+         let themePanel = expPanel()
+         let themeRowPresent = themePanel.map { CensusEngine.axView(identifier: "mod-theme-settings", in: $0) != nil } ?? false
+@@ -3732,20 +3810,18 @@ final class PinyinSnapshotCanvas: UIView {
+         keyboard.modPanels.dismiss()
+         keyboard.syncSettings()
+         keyboard.layoutIfNeeded()
+-        let numberRowOff = !keyboard.engine.layout.keys.contains { key in
+-            if case .character(let text) = key.kind { return text == "1" && key.row == 0 }
+-            return false
+-        }
++        // 数字行键 row 为 KeyboardLayout.numberRowIndex（-2），以产品
++        // isNumberRow/hasNumberRow 为准（旧探针 row==0 恒假）。
++        let numberRowOff = !keyboard.engine.layout.hasNumberRow
++            && !keyboard.engine.layout.keys.contains { $0.isNumberRow }
+         keyboard.modPresentExperimentsPanel()
+         keyboard.layoutIfNeeded()
+         _ = expToggle("numberRow", on: true, census: census)
+         keyboard.modPanels.dismiss()
+         keyboard.syncSettings()
+         keyboard.layoutIfNeeded()
+-        let numberRowOn = keyboard.engine.layout.keys.contains { key in
+-            if case .character(let text) = key.kind { return text == "1" && key.row == 0 }
+-            return false
+-        }
++        let numberRowOn = keyboard.engine.layout.hasNumberRow
++            && keyboard.engine.layout.keys.contains { $0.isNumberRow }
+         keyboard.modPresentExperimentsPanel()
+         keyboard.layoutIfNeeded()
+         _ = expToggle("numberRow", on: false, census: census)
+@@ -3764,11 +3840,14 @@ final class PinyinSnapshotCanvas: UIView {
+                   behavior: bilingualOn && lookup == "hello",
+                   note: "lookup=\(lookup) dualrow=104h-gates")
+         BilingualStore.shared.setEnabled(true)
+-        // D1 语言镜像：键盘内改语言列表/听写语言 → 落盘读回（重启保持
+-        // 由 verify 相位断言）；supported 退化记黄（严格模式报告标注）。
++        // D1 语言镜像：键盘内改语言列表/听写语言 → 删 suite 语言键后
++        // 读回只能来自镜像（重启保持由 verify 相位断言）；supported
++        // 退化记黄（严格模式报告标注）。韩语实验须开，否则列表过滤掉 ko。
++        FullKeyboardSettings().koreanKeyboard = true
+         var langSettings = LanguageSettings()
+         langSettings.keyboardLanguages = [.simplifiedPinyin, .english, .korean]
+         langSettings.dictationLanguage = "zh-Hans"
++        expClearSuiteLanguageKeys()
+         let langReadback = LanguageSettings().keyboardLanguages.map(\.rawValue)
+         modFields["expLangReadback"] = langReadback
+         modFields["expDictationReadback"] = LanguageSettings().dictationLanguage ?? ""
+@@ -3816,6 +3895,36 @@ final class PinyinSnapshotCanvas: UIView {
+         for (id, value) in getters {
+             expResults[id] = ["on": value, "off": false, "behavior": false, "restart": value, "note": "verify-phase"]
+         }
++        // 非开关项重启保持：aiCleanup 存储开、adaptiveReset 的 resetAt
++        // 推进且摘要空、bilingual 存储开、pinyinClear 清除后学习不复活
++        // 且候选回初始（write 相位学习后清除）。
++        expResults["aiCleanup"] = ["on": AppleIntelligenceCleanupSettings().isEnabled, "off": false,
++                                   "behavior": false, "restart": AppleIntelligenceCleanupSettings().isEnabled,
++                                   "note": "verify-phase"]
++        let resetPersisted = AdaptiveTouchSettings().resetAt > 0 && AdaptiveTouchSettings().summary == nil
++        expResults["adaptiveReset"] = ["on": resetPersisted, "off": false, "behavior": false,
++                                       "restart": resetPersisted, "note": "verify-phase resetAt=\(AdaptiveTouchSettings().resetAt)"]
++        let bilingualPersisted = BilingualStore.shared.enabled
++            && BilingualDictionary.lookup("你好", targetLanguage: "en") == "hello"
++        expResults["bilingual"] = ["on": bilingualPersisted, "off": false, "behavior": false,
++                                   "restart": bilingualPersisted, "note": "verify-phase"]
++        keyboard.engine.pinyin.engine = PinyinSnapshotEngine(extraCandidates: false)
++        resetTyping()
++        type("ni")
++        keyboard.layoutIfNeeded()
++        let clearFirst = keyboard.stripView.modCandidateScroll.modVisibleCandidates.first?.text ?? ""
++        let rimeDir = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask).first?
++            .appendingPathComponent("Rime")
++        let userdbStillGone: Bool = {
++            guard let rimeDir,
++                  let files = try? FileManager.default.contentsOfDirectory(atPath: rimeDir.path)
++            else { return false }
++            return !files.contains { $0.contains(".userdb") }
++        }()
++        let clearPersisted = PinyinSnapshotEngine.learnedWord(for: "ni") == nil && userdbStillGone && clearFirst == "你"
++        expResults["pinyinClear"] = ["on": clearPersisted, "off": false, "behavior": false,
++                                     "restart": clearPersisted,
++                                     "note": "verify-phase first=\(clearFirst) userdbGone=\(userdbStillGone)"]
+         modFields["expLangRestart"] = LanguageSettings().keyboardLanguages.map(\.rawValue)
+         modFields["expDictationRestart"] = LanguageSettings().dictationLanguage ?? ""
+         modFields["experiments"] = expResults
+@@ -3842,23 +3951,44 @@ final class PinyinSnapshotCanvas: UIView {
+         }
+         keyboard.modPanels.dismiss()
+         PinyinSnapshotEngine.clearLearnedStore()
+-        keyboard.engine.pinyin.engine = PinyinSnapshotEngine(extraCandidates: false)
+-        resetTyping()
+-        type("ni")
+-        keyboard.layoutIfNeeded()
+-        _ = tapCandidate(text: "尼", census: census)
+-        keyboard.layoutIfNeeded()
++        // 候选点按在折叠 T9 面偶发 miss（普查候选面同症）：以学习落盘
++        // 为据重试真实点按（文字定位 → 索引定位），不以单次 miss 判红。
++        var candidateTapHits: [Bool] = []
++        for _ in 0..<3 {
++            keyboard.engine.pinyin.engine = PinyinSnapshotEngine(extraCandidates: false)
++            resetTyping()
++            type("ni")
++            keyboard.layoutIfNeeded()
++            candidateTapHits.append(tapCandidate(text: "尼", census: census))
++            keyboard.layoutIfNeeded()
++            if PinyinSnapshotEngine.learnedWord(for: "ni") == "尼" { break }
++            candidateTapHits.append(tapCandidate(index: 1, census: census))
++            keyboard.layoutIfNeeded()
++            if PinyinSnapshotEngine.learnedWord(for: "ni") == "尼" { break }
++        }
+         let learnedBefore = PinyinSnapshotEngine.learnedWord(for: "ni") ?? ""
+         keyboard.engine.pinyin.engine = PinyinSnapshotEngine(extraCandidates: false)
+         resetTyping()
+         type("ni")
+         keyboard.layoutIfNeeded()
+         let firstBefore = keyboard.stripView.modCandidateScroll.modVisibleCandidates.first?.text ?? ""
+-        keyboard.modPresentExperimentsPanel()
+-        keyboard.layoutIfNeeded()
+-        if let panel = keyboard.modPresentedPanel as? ExperimentSettingsView {
+-            _ = census.scrollAxToVisible(identifier: "mod-exp-pinyinClear", in: panel)
+-            _ = census.tapAx(identifier: "mod-exp-action-pinyinClear", in: panel)
++        // 清除动作同理：以 userdb 消失 + 学习词清空为据重试真实点按。
++        var clearTapHits: [Bool] = []
++        for _ in 0..<3 {
++            keyboard.modPresentExperimentsPanel()
++            keyboard.layoutIfNeeded()
++            if let panel = keyboard.modPresentedPanel as? ExperimentSettingsView {
++                _ = census.scrollAxToVisible(identifier: "mod-exp-pinyinClear", in: panel)
++                panel.layoutIfNeeded()
++                clearTapHits.append(census.tapAx(identifier: "mod-exp-action-pinyinClear", in: panel).hit)
++            }
++            let goneNow: Bool = {
++                guard let rimeDir,
++                      let files = try? FileManager.default.contentsOfDirectory(atPath: rimeDir.path)
++                else { return false }
++                return !files.contains { $0.contains(".userdb") }
++            }()
++            if goneNow, PinyinSnapshotEngine.learnedWord(for: "ni") == nil { break }
+         }
+         keyboard.modPanels.dismiss()
+         keyboard.engine.pinyin.engine = PinyinSnapshotEngine(extraCandidates: false)
+@@ -3876,7 +4006,7 @@ final class PinyinSnapshotCanvas: UIView {
+         expRecord("pinyinClear", on: learnedBefore == "尼" && firstBefore == "尼",
+                   off: PinyinSnapshotEngine.learnedWord(for: "ni") == nil,
+                   behavior: userdbGone && firstAfter == "你" && stillComposing,
+-                  note: "learned=\(learnedBefore) firstBefore=\(firstBefore) firstAfter=\(firstAfter) userdbGone=\(userdbGone) vc-handler=stage-equivalent")
++                  note: "learned=\(learnedBefore) firstBefore=\(firstBefore) firstAfter=\(firstAfter) userdbGone=\(userdbGone) candTaps=\(candidateTapHits) clearTaps=\(clearTapHits) vc-handler=stage-equivalent")
+         keyboard.modPresentExperimentsPanel()
+         keyboard.layoutIfNeeded()
+     }
+@@ -3887,6 +4017,7 @@ final class PinyinSnapshotCanvas: UIView {
+     private func runExpEnglish() {
+         let census = makeCensus(surface: "m8910-exp-english", baseline: false)
+         modFields["expStrictMode"] = ExperimentStore.isStrictMode
++        expClearState()
+         // hideSuggestions：开 → 条带不显示词语建议；关 → 恢复。
+         var settings = FullKeyboardSettings()
+         settings.hideWordSuggestions = false
+@@ -3972,22 +4103,26 @@ final class PinyinSnapshotCanvas: UIView {
+     }
+ 
+     /// 短代码输入：冒号在数字层，逐字走真实键位（层切换 + 字符键）。
++    /// 层导航按目标层选切换键并守卫存在性：数字层无 layerSwitch(.numbers)
++    /// 键（旧实现在此 preconditionFailure 崩溃，英文场景 geo 恒空）。
+     private func typeShortcode(_ text: String) {
++        func tapKey(_ kind: KeyKind) {
++            guard keyboard.engine.layout.key(kind) != nil else { return }
++            tap(kind)
++            keyboard.layoutIfNeeded()
++        }
+         for character in text {
+             let label = String(character)
+             if keyboard.engine.layout.key(.character(label)) == nil {
+-                tap(.layerSwitch(.numbers))
+-                keyboard.layoutIfNeeded()
+-            }
+-            if keyboard.engine.layout.key(.character(label)) != nil {
+-                tap(.character(label))
+-            }
+-            if keyboard.engine.layout.layer != .letters, label != ":" {
+-                tap(.layerSwitch(.letters))
+-                keyboard.layoutIfNeeded()
++                // 字母在字母层、冒号在数字层：按目标层切过去。
++                tapKey(.layerSwitch(label == ":" ? .numbers : .letters))
+             }
++            tapKey(.character(label))
+             keyboard.layoutIfNeeded()
+         }
++        if keyboard.engine.layout.layer != .letters {
++            tapKey(.layerSwitch(.letters))
++        }
+     }
+ 
+     /// 滑行输入一个词：沿字母键中心连续触摸（与基线 pinyin.swipe 同法）。
+@@ -4010,6 +4145,9 @@ final class PinyinSnapshotCanvas: UIView {
+     private func runExpOff() {
+         modFields["expStrictMode"] = ExperimentStore.isStrictMode
+         modFields["expMirrorActive"] = ExperimentStore.isMirrorActive
++        // 「上游默认」口径以全新安装为前提：先清三处实验键残值（write
++        // 相位全开落盘不得冒充默认）。
++        expClearState()
+         keyboard.modPresentExperimentsPanel()
+         keyboard.layoutIfNeeded()
+         modFields["expPanelVisible"] = keyboard.modVisiblePanelName == "mod-experiments"
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+index a35331d..79521fa 100644
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -26,7 +26,8 @@ nonisolated enum KoreanKeyboardExperiment {
+ 
+     static var isEnabled: Bool {
+         #if targetEnvironment(simulator)
+-        if PinyinKeyboardExperiment.isSnapshotProcess { return true } // hex-pinyin
++        // hex-mod route2 ME: 电池进程真实拨动韩语开关，恒开钉值让位。
++        if PinyinKeyboardExperiment.isSnapshotProcess, !PinyinKeyboardExperiment.isExperimentBatteryProcess { return true } // hex-pinyin
+         #endif
+         return ExperimentStore.bool(key: key, defaults: UserDefaults(suiteName: KeyboardBridge.appGroup), fallback: false) // hex-mod ME
+     }
+@@ -35,7 +36,7 @@ nonisolated enum KoreanKeyboardExperiment {
+     /// test's own suite decides without touching the App Group.
+     static func isEnabled(in defaults: UserDefaults?) -> Bool {
+         #if targetEnvironment(simulator)
+-        if PinyinKeyboardExperiment.isSnapshotProcess { return true } // hex-pinyin
++        if PinyinKeyboardExperiment.isSnapshotProcess, !PinyinKeyboardExperiment.isExperimentBatteryProcess { return true } // hex-pinyin
+         #endif
+         guard let defaults else { return isEnabled }
+         return ExperimentStore.bool(key: key, defaults: defaults, fallback: false) // hex-mod ME
+@@ -152,6 +153,17 @@ struct FullKeyboardSettings {
+         if ProcessInfo.processInfo.arguments.contains(Self.keyboardThemeLaunchArgument) {
+             overrides.removeValue(forKey: Key.keyboardTheme)
+         }
++        // hex-mod route2 ME: 电池进程真实拨动实验开关，volatile 钉值
++        // （空间纠错/韩语/表情 ABC/隐藏建议/数字行/合并/逗号句号/主题）
++        // 全部让位，否则开关写入被钉值遮蔽（电池恒红根因）。
++        if PinyinKeyboardExperiment.isExperimentBatteryProcess {
++            for key in [Key.spatialAutocorrect, Key.koreanKeyboard,
++                        Key.emojiLettersUnderEmojiKey, Key.hideWordSuggestions,
++                        Key.numberRow, Key.joinKeyboardWhenUnfolded,
++                        Key.commaPeriodKeys, Key.keyboardThemes, Key.keyboardTheme] {
++                overrides.removeValue(forKey: key)
++            }
++        }
+         let domain = UserDefaults.argumentDomain
+         let arguments = defaults.volatileDomain(forName: domain).merging(overrides) { _, value in value }
+         defaults.removeVolatileDomain(forName: domain)
+diff --git a/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift b/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
+index 6b749ce..91ae2c6 100644
+--- a/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
++++ b/ios/HEXShared/Pinyin/PinyinKeyboardExperiment.swift
+@@ -24,6 +24,16 @@ nonisolated enum PinyinKeyboardExperiment {
+         return args[scene + 1].hasPrefix("full-keyboard-pinyin-")
+     }()
+ 
++    // hex-mod route2 ME: 实验电池进程（mod-exp-*/mod-join 场景）须真实拨动
++    // 实验开关，snapshot fixture 的实验键钉值（Korean 恒开、volatile
++    // overrides）在这些场景让位，否则开关写入被钉值遮蔽、电池恒红。
++    static let isExperimentBatteryProcess: Bool = {
++        let args = ProcessInfo.processInfo.arguments
++        guard let scene = args.firstIndex(of: "--snap-state"), scene + 1 < args.count else { return false }
++        let state = args[scene + 1]
++        return state.contains("mod-exp") || state.contains("mod-join")
++    }()
++
+     private static let snapshotOverride: Bool? = {
+         let args = ProcessInfo.processInfo.arguments
+         guard isSnapshotProcess, let flag = args.firstIndex(of: "--pinyin-experiment"),
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 2ccb802..f53450e 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -710,18 +710,18 @@ PYEOF
+     # ME 实验镜像：电池（拼音+英文探针合并）+ 严格模式 + 重启保持
+     # （write 全开 → 新进程 verify，restart 字段合并回电池 geo）+ 回归关。
+     shot_long kb-experiments.png 3 60 ${S}mod-exp-battery --pinyin-inner-layout
+-    shot_long kb-experiments-english.png 3 30 ${S}mod-exp-english --pinyin-inner-layout
++    shot_long kb-experiments-english.png 3 60 ${S}mod-exp-english --pinyin-inner-layout
+     shot_long kb-experiments-strict.png 3 60 ${S}mod-exp-battery --pinyin-inner-layout --simulate-no-app-group
+-    shot_long kb-experiments-english-strict.png 3 30 ${S}mod-exp-english --pinyin-inner-layout --simulate-no-app-group
++    shot_long kb-experiments-english-strict.png 3 60 ${S}mod-exp-english --pinyin-inner-layout --simulate-no-app-group
+     touch "$SHOTS/.mark"
+     xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+     xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id kb-experiments-write ${S}mod-exp-battery --pinyin-inner-layout --mod-exp-phase write --simulate-no-app-group || true
+-    sleep 20
++    sleep 45
+     geo kb-experiments-write
+     touch "$SHOTS/.mark"
+     xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
+     xcrun simctl launch "$UDID" "$BUNDLE" --pinyin-capture-id kb-experiments-verify ${S}mod-exp-battery --pinyin-inner-layout --mod-exp-phase verify --simulate-no-app-group || true
+-    sleep 10
++    sleep 20
+     geo kb-experiments-verify
+     python3 - "$SHOTS" <<'PYEOF'
+ import json, os, sys

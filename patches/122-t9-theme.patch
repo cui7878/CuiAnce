@@ -1,0 +1,75 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 0f76c5a..5ae0927 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -5215,7 +5215,19 @@ final class PinyinSnapshotCanvas: UIView {
+             return [Double(p.x), Double(p.y)]
+         }
+         var keyPoints: [String: Any] = [:]
+-        if let p = keyCenter(.character("g")) { keyPoints["letter"] = p }
++        if keyboard.modT9Active {
++            // 122: T9 keys live in the T9 panel, not the plane; sample the
++            // "5" key center for theme color gates.
++            func findT9Key(_ view: UIView) -> UIView? {
++                if view.accessibilityIdentifier == "mod-t9-key-5" { return view }
++                for sub in view.subviews { if let hit = findT9Key(sub) { return hit } }
++                return nil
++            }
++            if let keyView = findT9Key(keyboard) {
++                let p = keyView.convert(CGPoint(x: keyView.bounds.midX, y: keyView.bounds.midY), to: nil)
++                keyPoints["letter"] = [Double(p.x), Double(p.y)]
++            }
++        } else if let p = keyCenter(.character("g")) { keyPoints["letter"] = p }
+         if let p = keyCenter(.shift) { keyPoints["function"] = p }
+         if let p = keyCenter(.space) { keyPoints["space"] = p }
+         if let p = keyCenter(.returnKey) { keyPoints["return"] = p }
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 5929865..699e269 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -203,6 +203,7 @@ final class FullKeyboardView: UIView {
+ 
+     /// Exposed so unit tests can verify lazy allocation and teardown of the Metal recording panel.
+     var hasAllocatedRecordingPanel: Bool { recordingPanel != nil }
++    var modRecordingPanelVisible: Bool { recordingPanel != nil && showsRecording } // hex-mod route2 122: T9 入口避让录音面板
+ 
+     init(model: KeyboardViewModel, target: KeyboardTextTarget, autocorrect: AutocorrectEngine? = nil) {
+         self.model = model
+@@ -1041,6 +1042,7 @@ final class FullKeyboardView: UIView {
+         callout.setNeedsDisplay()
+         accentCallout.palette = next
+         hexKey.palette = next
++        modT9.applyPalette(next) // hex-mod route2 122: T9 键色跟随主题
+         recordingPanel?.palette = next
+         livePreview.palette = next
+         styleMenu?.palette = next
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index a97de5f..14f3041 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -354,6 +354,13 @@ printf 'Packages and source: %s\n' "$dist"
+       else
+         run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+       fi
++      # 122: a black frame (app not yet rendered on the inner display)
++      # compresses to a tiny PNG; re-shoot once after a pause.
++      if [ "$(stat -f%z "$SHOTS/$file" 2>/dev/null || echo 0)" -lt 50000 ]; then
++        sleep 5
++        if [ "$DUO" = "1" ]; then run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || true
++        else run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || true; fi
++      fi
+       geo "${file%.png}"
+       echo "shot $file display=$display"
+     }
+@@ -378,6 +385,11 @@ printf 'Packages and source: %s\n' "$dist"
+       else
+         run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+       fi
++      if [ "$(stat -f%z "$SHOTS/$file" 2>/dev/null || echo 0)" -lt 50000 ]; then
++        sleep 5
++        if [ "$DUO" = "1" ]; then run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || true
++        else run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || true; fi
++      fi
+       geo "${file%.png}"
+       echo "shot_long $file display=$display wait=$wait"
+     }

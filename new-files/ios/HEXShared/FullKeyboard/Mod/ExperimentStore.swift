@@ -3,11 +3,9 @@ import Foundation
 // hex-mod route2 ME: 实验存储门面。所有实验开关的读写经此分流：
 //
 // 读优先级（镜像开时）
-// - 键盘进程：suite 有值 → suite；否则镜像文件；否则上游默认值。
-//   （真 App Group 场景 suite 恒有值，行为与上游一致；严格模式 suite
-//   恒空，镜像生效。舞台 fixture 注入的 defaults 亦走 suite 位，优先。)
-// - 主 App 进程：App Group 可用 → suite；不可用 → standard 命名空间
-//   （同键名）；永不读镜像文件。
+// - App Group 可用：suite 为唯一事实源（与上游一致）。
+// - 严格模式（不可用）：绝不读 suite（残值不得遮蔽新写）；键盘进程读
+//   镜像文件，主 App 进程读 standard 命名空间（同键名），永不读镜像。
 //
 // 写目标（镜像开时）：App Group 可用 → suite；否则键盘进程写镜像文件、
 // 主 App 写 standard。一处事实源，不双写。
@@ -49,9 +47,13 @@ nonisolated enum ExperimentStore {
         UserDefaults.standard.object(forKey: key)
     }
 
-    /// 镜像开时按进程角色取原始值：键盘 suite→镜像；App suite→standard。
+    /// 镜像开时按进程角色取原始值：App Group 可用时 suite 为唯一事实源
+    /// （写亦走 suite）；严格模式（不可用）绝不读 suite——剥离签名下 suite
+    /// 容器不可达，模拟器强制严格时 suite 内残留的旧值/注册默认值不得
+    /// 遮蔽镜像与 standard 的新写（ME 修复：suite 残值曾使严格电池多项
+    /// 开关读回旧值）。严格读：键盘→镜像；App→standard。
     private static func rawValue(_ key: String, _ defaults: UserDefaults?) -> Any? {
-        if let suite = suiteObject(key, defaults) { return suite }
+        if appGroupAvailable { return suiteObject(key, defaults) }
         if isExtensionProcess {
             switch mirrorValue(key) {
             case .bool(let value): return value
@@ -75,6 +77,28 @@ nonisolated enum ExperimentStore {
     static func objectBool(key: String, defaults: UserDefaults?) -> Bool? {
         guard isMirrorActive else { return defaults?.object(forKey: key) as? Bool }
         return rawValue(key, defaults) as? Bool
+    }
+
+    /// 121: 键是否被「明确存储」过——只查持久域，volatile/注册域
+    /// 的钉值与默认不算存储（object(forKey:) 含 volatile 域，
+    /// 舞台钉值曾使主题镜像分支永死）。严格模式按进程角色查
+    /// 镜像文件（键盘）或 standard 持久域（主 App）；App Group
+    /// 可用时查 suite 持久域，舞台快照进程的 standard 后备同查。
+    static func hasStoredValue(key: String, defaults: UserDefaults?) -> Bool {
+        if isStrictMode {
+            if isExtensionProcess { return mirrorValue(key) != nil }
+            guard let bundleId = Bundle.main.bundleIdentifier else { return false }
+            return UserDefaults.standard.persistentDomain(forName: bundleId)?[key] != nil
+        }
+        if let suite = UserDefaults(suiteName: KeyboardBridge.appGroup),
+           suite.persistentDomain(forName: KeyboardBridge.appGroup)?[key] != nil {
+            return true
+        }
+        if let bundleId = Bundle.main.bundleIdentifier,
+           UserDefaults.standard.persistentDomain(forName: bundleId)?[key] != nil {
+            return true
+        }
+        return false
     }
 
     static func string(key: String, defaults: UserDefaults?) -> String? {

@@ -136,6 +136,9 @@ final class BilingualCoordinator {
     private var retryWork: DispatchWorkItem?
     private var generation: UInt64 = 0
     private var noticeDismissed = false
+    /// 最近一次提示文案（组字结束时保留：条带组字态不显示提示，
+    /// 组字结束后提示须仍可见可关，本会话关闭后才清）。
+    private var lastNoticeText: String?
 
     /// 取词窗口：前 30 个转换候选（修 R6 前 12），翻页后新词增量补译。
     static let windowSize = 30
@@ -168,7 +171,7 @@ final class BilingualCoordinator {
         }
         let words = Self.translatableWords(from: candidates)
         guard !words.isEmpty else {
-            clear()
+            clearTranslations()
             return
         }
         let target = BilingualStore.shared.targetLanguage
@@ -200,21 +203,26 @@ final class BilingualCoordinator {
         case .translated(let map):
             translations = map
             retryWork?.cancel()
+            lastNoticeText = nil
             onNotice?(nil)
         case .partial(let map, let missing):
             translations = map
             // R4 修：5s 后定时重试一次（下载语言包后可恢复）；不立即清键，
             // 避免提示触发的 refresh 与调度互相驱动成忙循环。
             scheduleRetry()
-            onNotice?(noticeDismissed ? nil : "部分译文 · 下载语言包看全部（缺 \(missing) 词）")
+            lastNoticeText = noticeDismissed ? nil : "部分译文 · 下载语言包看全部（缺 \(missing) 词）"
+            onNotice?(lastNoticeText)
         case .packMissing(let map):
             translations = map
             scheduleRetry()
-            onNotice?(noticeDismissed ? nil : "未下载语言包 · 词典译文有限")
+            lastNoticeText = noticeDismissed ? nil : "未下载语言包 · 词典译文有限"
+            onNotice?(lastNoticeText)
         case .unsupported:
-            onNotice?(noticeDismissed ? nil : "此语言对不支持离线翻译")
+            lastNoticeText = noticeDismissed ? nil : "此语言对不支持离线翻译"
+            onNotice?(lastNoticeText)
         case .unavailable:
             scheduleRetry()
+            lastNoticeText = nil
             onNotice?(nil)
         }
         onTranslations?(translations)
@@ -233,14 +241,29 @@ final class BilingualCoordinator {
 
     func dismissNotice() {
         noticeDismissed = true
+        lastNoticeText = nil
         onNotice?(nil)
     }
 
     /// 键盘重新出现：清状态缓存与提示关闭标记，主动重试（R3/R4/R10）。
     func keyboardDidAppear() {
         noticeDismissed = false
+        lastNoticeText = nil
         BilingualTranslator.shared.invalidateStatus()
         wordsKey = ""
+    }
+
+    /// 组字结束（无候选词）：只清译文，提示保留待用户关闭
+    /// （条带组字态不显示提示，组字结束即清提示会使 ✕ 永不可达）。
+    func clearTranslations() {
+        debounceWork?.cancel()
+        generation &+= 1
+        wordsKey = ""
+        if !translations.isEmpty {
+            translations = [:]
+            onTranslations?(translations)
+        }
+        onNotice?(lastNoticeText)
     }
 
     func clear() {
@@ -248,6 +271,7 @@ final class BilingualCoordinator {
         retryWork?.cancel()
         generation &+= 1
         wordsKey = ""
+        lastNoticeText = nil
         if !translations.isEmpty {
             translations = [:]
             onTranslations?(translations)

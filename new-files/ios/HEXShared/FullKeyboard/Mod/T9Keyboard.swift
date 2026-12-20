@@ -106,16 +106,49 @@ final class T9PanelView: UIView {
     private let syllableRow = UIScrollView()
     private let syllableStack = UIStackView()
     private let digitsLabel = UILabel()
+    private var keyButtons: [(button: UIButton, main: String, sub: String)] = []
+
+    /// 122: T9 keys follow the Hex theme palette (whole-panel themes),
+    /// not system colors.
+    var palette = FullKeyboardPalette(isDark: false) {
+        didSet { applyPaletteColors() }
+    }
+
+    private func applyPaletteColors() {
+        backgroundColor = palette.backdrop
+        digitsLabel.textColor = palette.textMuted
+        for entry in keyButtons {
+            entry.button.backgroundColor = palette.keyFill
+            entry.button.configuration?.attributedTitle = Self.keyTitle(main: entry.main, sub: entry.sub, palette: palette)
+        }
+        for case let button as UIButton in syllableStack.arrangedSubviews {
+            button.backgroundColor = palette.chipFill
+            button.setTitleColor(palette.textBase, for: .normal)
+        }
+    }
+
+    private static func keyTitle(main: String, sub: String, palette: FullKeyboardPalette) -> AttributedString {
+        var title = AttributedString(main)
+        title.font = .systemFont(ofSize: 20, weight: .medium)
+        title.foregroundColor = palette.textBase
+        if !sub.isEmpty {
+            var subText = AttributedString("\n" + sub)
+            subText.font = .systemFont(ofSize: 10)
+            subText.foregroundColor = palette.textMuted
+            title.append(subText)
+        }
+        return title
+    }
     private var punctuationIndex = 0
     private static let punctuations = ["，", "。", "？", "！", "、", "；", "："]
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         accessibilityIdentifier = "mod-t9-panel"
-        backgroundColor = .systemBackground
+        backgroundColor = palette.backdrop
 
         digitsLabel.font = .systemFont(ofSize: 14, weight: .semibold)
-        digitsLabel.textColor = .secondaryLabel
+        digitsLabel.textColor = palette.textMuted
         digitsLabel.translatesAutoresizingMaskIntoConstraints = false
         addSubview(digitsLabel)
 
@@ -191,20 +224,12 @@ final class T9PanelView: UIView {
 
     private func makeKey(main: String, sub: String) -> UIButton {
         let button = UIButton(type: .system)
-        var title = AttributedString(main)
-        title.font = .systemFont(ofSize: 20, weight: .medium)
-        title.foregroundColor = UIColor.label
-        if !sub.isEmpty {
-            var subText = AttributedString("\n" + sub)
-            subText.font = .systemFont(ofSize: 10)
-            subText.foregroundColor = UIColor.secondaryLabel
-            title.append(subText)
-        }
         button.configuration = .plain()
-        button.configuration?.attributedTitle = title
+        button.configuration?.attributedTitle = Self.keyTitle(main: main, sub: sub, palette: palette)
         button.titleLabel?.numberOfLines = 2
         button.titleLabel?.textAlignment = .center
-        button.backgroundColor = .secondarySystemBackground
+        button.backgroundColor = palette.keyFill
+        keyButtons.append((button, main, sub))
         button.layer.cornerRadius = 10
         button.accessibilityLabel = main
         button.accessibilityIdentifier = "mod-t9-key-\(main)"
@@ -219,7 +244,8 @@ final class T9PanelView: UIView {
             let button = UIButton(type: .system)
             button.setTitle(syllable, for: .normal)
             button.titleLabel?.font = .systemFont(ofSize: 15)
-            button.backgroundColor = .tertiarySystemBackground
+            button.backgroundColor = palette.chipFill
+            button.setTitleColor(palette.textBase, for: .normal)
             button.layer.cornerRadius = 8
             button.contentEdgeInsets = UIEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
             button.accessibilityIdentifier = "mod-t9-syllable-\(syllable)"
@@ -268,6 +294,13 @@ final class T9Controller {
     private var feedback: (() -> Void)?
     private var refresh: (() -> Void)?
 
+    /// 122: theme palette propagation (FullKeyboardView palette hook).
+    func applyPalette(_ palette: FullKeyboardPalette) {
+        panel?.palette = palette
+        toggleButton?.backgroundColor = palette.chipFill
+        toggleButton?.setTitleColor(palette.textBase, for: .normal)
+    }
+
     /// FullKeyboardView.layoutSubviews 的唯一接线点：按当前形态的选择挂载/隐藏
     /// T9 面板（frame 由 M1 F7 的 modPanelFrame 推导），全键盘态显示「九宫格」入口钮。
     func sync(host: UIView, engine: FullKeyboardEngine, plane: UIView, frame: CGRect,
@@ -299,7 +332,9 @@ final class T9Controller {
         // 102b: entry button sits in the strip band above the plane, clear of
         // the top-row end keys (p/0) it previously covered.
         toggleButton?.frame = CGRect(x: frame.maxX - 112, y: frame.minY - 34, width: 60, height: 28)
-        toggleButton?.isHidden = isActive
+        // 122: the toggle sits in the strip band; hide it while the
+        // recording panel owns that band (it overlapped cancel).
+        toggleButton?.isHidden = isActive || (host as? FullKeyboardView)?.modRecordingPanelVisible == true
         if isActive { refreshPanel() }
     }
 
@@ -318,6 +353,9 @@ final class T9Controller {
         if let panel, panel.superview !== host {
             host.insertSubview(panel, aboveSubview: plane)
         }
+        if let hostPalette = (host as? FullKeyboardView)?.palette {
+            panel?.palette = hostPalette
+        }
     }
 
     private func ensureToggle(in host: UIView, above plane: UIView) {
@@ -325,7 +363,8 @@ final class T9Controller {
             let button = UIButton(type: .system)
             button.setTitle(String(localized: "九宫格"), for: .normal)
             button.titleLabel?.font = .systemFont(ofSize: 13, weight: .medium)
-            button.backgroundColor = .secondarySystemBackground
+            button.backgroundColor = (host as? FullKeyboardView)?.palette.chipFill ?? .secondarySystemBackground
+            button.setTitleColor((host as? FullKeyboardView)?.palette.textBase ?? .label, for: .normal)
             button.layer.cornerRadius = 8
             button.accessibilityIdentifier = "mod-t9-toggle"
             button.addTarget(self, action: #selector(toggleTapped), for: .touchUpInside)

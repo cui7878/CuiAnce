@@ -1,0 +1,152 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index c324b1a..ca9fb54 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -249,6 +249,60 @@ struct ContentView: View {
+             }
+             try? await Task.sleep(for: .seconds(0.25))
+         }
++        var tapPath = "ax"
++        var axDump = ""
++        if element == nil,
++           let window = UIApplication.shared.connectedScenes
++            .compactMap({ $0 as? UIWindowScene }).first?.windows.first {
++            // 119: SwiftUI AX elements may not materialize in-process.
++            // Geometry fallback: locate the row's title label in the view
++            // hierarchy, hitTest its center, then activate the AX element
++            // found in the hit subtree (or the hit view chain itself).
++            window.layoutIfNeeded()
++            var labels: [UILabel] = []
++            func collect(_ view: UIView) {
++                if let label = view as? UILabel, label.text == page.title { labels.append(label) }
++                view.subviews.forEach(collect)
++            }
++            collect(window)
++            if let label = labels.first {
++                let center = label.convert(CGPoint(x: label.bounds.midX, y: label.bounds.midY), to: window)
++                if let hitView = window.hitTest(center, with: nil) {
++                    if let axHit = Self.findAccessibilityElement(id: "settings-row-\(page.rawValue)", label: page.title, in: hitView) {
++                        element = axHit
++                        tapPath = "geo-ax"
++                    } else {
++                        var view: UIView? = hitView
++                        var hops = 0
++                        while let current = view, hops < 8 {
++                            if current.accessibilityActivate() {
++                                activated = true
++                                tapPath = "geo-activate"
++                                break
++                            }
++                            view = current.superview
++                            hops += 1
++                        }
++                        if activated { found = true }
++                    }
++                }
++            }
++            if element == nil && !activated {
++                // Diagnostic: dump AX labels/identifiers seen in the tree.
++                var seen: [String] = []
++                func dump(_ object: Any, depth: Int) {
++                    guard depth < 12, seen.count < 40, let object = object as? NSObject else { return }
++                    let id = (object as? UIAccessibilityIdentification)?.accessibilityIdentifier ?? ""
++                    let label = object.accessibilityLabel ?? ""
++                    if !id.isEmpty || !label.isEmpty { seen.append("\(id)|\(label)") }
++                    for child in object.accessibilityElements ?? [] { dump(child, depth: depth + 1) }
++                    if let view = object as? UIView { view.subviews.forEach { dump($0, depth: depth + 1) } }
++                }
++                dump(window, depth: 0)
++                axDump = seen.joined(separator: ";")
++                tapPath = "none"
++            }
++        }
+         if let element {
+             found = true
+             rowHeight = Double(element.accessibilityFrame.height)
+@@ -258,6 +312,8 @@ struct ContentView: View {
+         let metadata: [String: Any] = [
+             "capture": capture,
+             "settingsTapPage": page.rawValue,
++            "settingsTapPath": tapPath,
++            "settingsAxDump": axDump,
+             "settingsTapFound": found,
+             "settingsTapActivated": activated,
+             "settingsRowHeight": rowHeight,
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 908c12b..0f76c5a 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -5220,7 +5220,7 @@ final class PinyinSnapshotCanvas: UIView {
+         if let p = keyCenter(.space) { keyPoints["space"] = p }
+         if let p = keyCenter(.returnKey) { keyPoints["return"] = p }
+         if let gap = metadata["gapPoint"] { keyPoints["gap"] = gap }
+-        let stripPoint = keyboard.stripView.convert(CGPoint(x: 6, y: keyboard.stripView.bounds.midY), to: nil)
++        let stripPoint = keyboard.stripView.convert(CGPoint(x: keyboard.stripView.bounds.width / 2, y: 3), to: nil)
+         keyPoints["strip"] = [Double(stripPoint.x), Double(stripPoint.y)]
+         let panelPoint = keyboard.convert(CGPoint(x: keyboard.bounds.width - 4, y: 4), to: nil)
+         keyPoints["panel"] = [Double(panelPoint.x), Double(panelPoint.y)]
+@@ -5229,8 +5229,32 @@ final class PinyinSnapshotCanvas: UIView {
+             let rect = marker.convert(marker.bounds, to: screen.coordinateSpace)
+             metadata["marker"] = [rect.minX, rect.minY, rect.width, rect.height]
+         }
+-        guard let data = try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]),
+-              data != lastGeometry else { return }
++        // 119: JSONSerialization throws on NaN/Inf doubles; a silent return
++        // left stale snapshots (space-select scenes). Sanitize numbers and,
++        // if serialization still fails, publish a minimal diagnostic so
++        // evidence never silently goes stale.
++        func sanitize(_ value: Any) -> Any {
++            switch value {
++            case let d as Double: return d.isFinite ? d : 0
++            case let f as CGFloat: return f.isFinite ? Double(f) : 0
++            case let dict as [String: Any]: return dict.mapValues(sanitize)
++            case let arr as [Any]: return arr.map(sanitize)
++            default: return value
++            }
++        }
++        let clean = sanitize(metadata) as? [String: Any] ?? metadata
++        let data: Data
++        do {
++            data = try JSONSerialization.data(withJSONObject: clean, options: [.sortedKeys])
++        } catch {
++            let diag: [String: Any] = ["capture": capture, "jsonError": "\(error)"]
++            guard let diagData = try? JSONSerialization.data(withJSONObject: diag, options: [.sortedKeys]),
++                  diagData != lastGeometry else { return }
++            lastGeometry = diagData
++            FullKeyboardSnapshotStage.publishFixtureGeometry(diagData)
++            return
++        }
++        guard data != lastGeometry else { return }
+         lastGeometry = data
+         FullKeyboardSnapshotStage.publishFixtureGeometry(data)
+     }
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index f53450e..a97de5f 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -346,8 +346,11 @@ printf 'Packages and source: %s\n' "$dist"
+       launch_app --pinyin-capture-id "${file%.png}" "$@"
+       sleep 7
+       if [ "$DUO" = "1" ]; then
++        # 119: a bare screenshot (no --display) always fails on Duo;
++        # retry with the display flag instead of falling back to it.
+         run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
+-          run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
++          run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
++          run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || echo "screenshot timeout $file"
+       else
+         run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+       fi
+@@ -367,8 +370,11 @@ printf 'Packages and source: %s\n' "$dist"
+       launch_app --pinyin-capture-id "${file%.png}" "$@"
+       sleep "$wait"
+       if [ "$DUO" = "1" ]; then
++        # 119: a bare screenshot (no --display) always fails on Duo;
++        # retry with the display flag instead of falling back to it.
+         run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
+-          run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
++          run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
++          run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || echo "screenshot timeout $file"
+       else
+         run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+       fi

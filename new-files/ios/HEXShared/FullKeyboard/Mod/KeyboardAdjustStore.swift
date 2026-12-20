@@ -48,6 +48,19 @@ final class KeyboardAdjustStore: @unchecked Sendable {
     func setHapticCursor(_ value: Bool) { lock.lock(); defer { lock.unlock() }; loadIfNeeded(); file.hapticCursor = value; save() }
     func setEmojiChinese(_ value: Bool) { lock.lock(); defer { lock.unlock() }; loadIfNeeded(); file.emojiChinese = value; save() }
 
+    /// 滑杆拖动中的预览系数（瞬态，不落盘）：拖动期间 syncSettings 的
+    /// modSyncKeyboardAdjust 必须以预览为准，不得用存储值把预览打回去
+    /// （F6 预览在任何同步/布局回合后都须保持，直到抬起/取消提交）。
+    private var preview: Double?
+    var previewScale: Double? {
+        lock.lock(); defer { lock.unlock() }
+        return preview
+    }
+    func setPreviewScale(_ value: Double?) {
+        lock.lock(); defer { lock.unlock() }
+        preview = value.map { min(Self.scaleRange.upperBound, max(Self.scaleRange.lowerBound, $0)) }
+    }
+
     private func loadIfNeeded() {
         guard !loaded else { return }
         loaded = true
@@ -90,12 +103,18 @@ extension FullKeyboardView {
     /// 无一帧混排）+ 光标震动回调按开关接线。
     func modSyncKeyboardAdjust() {
         let store = KeyboardAdjustStore.shared
-        let scale = store.effectiveScale
+        // 预览优先：拖动中同步回合不得以存储值覆盖预览（F6）。
+        let scale = ModSwitch.keyboardAdjust
+            ? (store.previewScale.map { CGFloat($0) } ?? store.effectiveScale)
+            : 1
         if engine.modHeightScale != scale {
             plane.cancelAllTouches()
             engine.modHeightScale = scale
             onPreferredHeightChange?()
             setNeedsLayout()
+            // 同步落定本视图布局：引擎布局与平面几何同一回合对齐，
+            // 不留「新布局 + 旧平面帧」的混排窗口（F5）。
+            layoutIfNeeded()
         }
         if ModSwitch.keyboardAdjust, store.hapticCursor {
             engine.onCursorStep = { [weak self] in self?.modCursorStepFeedback() }
@@ -117,15 +136,18 @@ extension FullKeyboardView {
         guard ModSwitch.keyboardAdjust else { return }
         let clamped = min(CGFloat(KeyboardAdjustStore.scaleRange.upperBound),
                           max(CGFloat(KeyboardAdjustStore.scaleRange.lowerBound), scale))
+        KeyboardAdjustStore.shared.setPreviewScale(Double(clamped))
         guard engine.modHeightScale != clamped else { return }
         plane.cancelAllTouches()
         engine.modHeightScale = clamped
         onPreferredHeightChange?()
         setNeedsLayout()
+        layoutIfNeeded()
     }
 
-    /// 设置面板提交：落盘后以存储值为准重建（取消拖动亦走此路，F6）。
+    /// 设置面板提交：清预览、落盘后以存储值为准重建（取消拖动亦走此路，F6）。
     func modCommitHeightScale(_ scale: Double) {
+        KeyboardAdjustStore.shared.setPreviewScale(nil)
         KeyboardAdjustStore.shared.setHeightScale(scale)
         modSyncKeyboardAdjust()
     }

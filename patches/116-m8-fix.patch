@@ -1,0 +1,127 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 197287c..b8c6d6c 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -2766,6 +2766,33 @@ final class PinyinSnapshotCanvas: UIView {
+ 
+     // MARK: M8 跨设备传输
+ 
++    /// 116-m8-fix: 跨设备工具真实用户路径——内联命中优先；工具在溢出区
++    /// （maxInlineTools=5，crossdevice 恒溢出）时走「更多」→ 网格
++    /// mod-more-crossdevice 两段点按，面板须由工具动作打开。
++    private func tapCrossDeviceTool(census: CensusEngine) -> Bool {
++        if tapTool(id: "crossdevice", census: census) {
++            return keyboard.modVisiblePanelName == "mod-crossdevice"
++        }
++        let moreHit = tapTool(id: "more", census: census)
++        guard moreHit else { return false }
++        keyboard.layoutIfNeeded()
++        window?.layoutIfNeeded()
++        keyboard.layoutIfNeeded()
++        let gridHit = census.tapAx(identifier: "mod-more-crossdevice", in: keyboard).hit
++        keyboard.layoutIfNeeded()
++        return gridHit && keyboard.modVisiblePanelName == "mod-crossdevice"
++    }
++
++    /// 116-m8-fix: 面板呈现后先落定整窗布局再探针——呈现改键盘高度，
++    /// 舞台 frame 在整窗 layout 前是旧值，首个坐标探针会按旧几何算点
++    /// 而 miss（地址字段首探针红、次探针绿即此因）。
++    private func settleXdevPanel(_ panel: UIView) {
++        window?.layoutIfNeeded()
++        keyboard.layoutIfNeeded()
++        panel.layoutIfNeeded()
++        window?.layoutIfNeeded()
++    }
++
+     /// M8 六组合包含断言：上屏你好 → 点发送到电脑工具 → 面板出现；
+     /// 底部操作栏（发送/拉取）frame 全在面板内且 hitTest 可达；内容区
+     /// 滚至末行（autoSend 行可见）；图片钮滚后可达。高度系数由参数驱动，
+@@ -2774,7 +2801,7 @@ final class PinyinSnapshotCanvas: UIView {
+         let census = makeCensus(surface: "m8910-xdev-panel", baseline: false)
+         _ = applyHeightScaleArg()
+         commitNihao(census: census)
+-        let toolHit = tapTool(id: "crossdevice", census: census)
++        let toolHit = tapCrossDeviceTool(census: census)
+         if keyboard.modVisiblePanelName != "mod-crossdevice" {
+             keyboard.modPresentCrossDevicePanel()
+             keyboard.layoutIfNeeded()
+@@ -2784,7 +2811,7 @@ final class PinyinSnapshotCanvas: UIView {
+             modFields["xdevToolTapHit"] = toolHit
+             return
+         }
+-        panel.layoutIfNeeded()
++        settleXdevPanel(panel)
+         func buttonHit(_ identifier: String) -> Bool {
+             guard let button = CensusEngine.axView(identifier: identifier, in: panel) else { return false }
+             return census.hitCheck(target: button, point: census.windowPoint(of: button)).ok
+@@ -2824,7 +2851,7 @@ final class PinyinSnapshotCanvas: UIView {
+         store.setToken("")
+         store.setAutoSend(false)
+         commitNihao(census: census)
+-        let toolHit = tapTool(id: "crossdevice", census: census)
++        let toolHit = tapCrossDeviceTool(census: census)
+         if keyboard.modVisiblePanelName != "mod-crossdevice" {
+             keyboard.modPresentCrossDevicePanel()
+             keyboard.layoutIfNeeded()
+@@ -2833,14 +2860,21 @@ final class PinyinSnapshotCanvas: UIView {
+             modFields["xdevPanelVisible"] = false
+             return
+         }
+-        panel.layoutIfNeeded()
++        // 116-m8-fix: 整窗布局落定 + 字段滚入视口后再填（首探针旧几何 miss）。
++        settleXdevPanel(panel)
+         let token = "hex-loopback-token"
+         let addressHit: Bool
+         if relay {
++            _ = census.scrollAxToVisible(identifier: "mod-crossdevice-relay", in: panel)
++            settleXdevPanel(panel)
+             addressHit = census.setFieldText(identifier: "mod-crossdevice-relay", in: panel, text: server.baseURL).hit
+         } else {
++            _ = census.scrollAxToVisible(identifier: "mod-crossdevice-address", in: panel)
++            settleXdevPanel(panel)
+             addressHit = census.setFieldText(identifier: "mod-crossdevice-address", in: panel, text: "127.0.0.1:\(server.port)").hit
+         }
++        _ = census.scrollAxToVisible(identifier: "mod-crossdevice-token", in: panel)
++        settleXdevPanel(panel)
+         let tokenHit = census.setFieldText(identifier: "mod-crossdevice-token", in: panel, text: token).hit
+         panel.layoutIfNeeded()
+         let statusConfigured = panel.modStatusText
+@@ -2876,6 +2910,7 @@ final class PinyinSnapshotCanvas: UIView {
+         keyboard.modPresentCrossDevicePanel()
+         keyboard.layoutIfNeeded()
+         if let reopened = keyboard.modPresentedPanel as? CrossDevicePanelView {
++            settleXdevPanel(reopened)
+             _ = census.tapAx(identifier: "mod-crossdevice-send", in: reopened)
+             _ = census.settle(timeout: 5) { server.sends.count >= 2 }
+             modFields["xdevSelectedReceivedText"] = server.sends.last?.text ?? ""
+@@ -2934,8 +2969,10 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["xdevFailReceived"] = server.sends.count
+     }
+ 
+-    /// M8 自动同步：autoSend 开 → 输入 hello（组字片段）→ 去抖后回环
++    /// M8 自动同步：autoSend 开 → 输入 hello（上屏片段）→ 去抖后回环
+     /// 单次收到片段；删字不补发（发送计数不变）。
++    /// 116-m8-fix: 须在英文段输入——拼音段 hello 只进组字不提交，
++    /// 产品 onEdit 只在上屏时触发，组字片段本就不该同步。
+     private func runXdevAutosend() {
+         let census = makeCensus(surface: "m8910-xdev-autosend", baseline: false)
+         let server = ModLoopbackServer.shared
+@@ -2947,6 +2984,9 @@ final class PinyinSnapshotCanvas: UIView {
+         store.setToken("hex-loopback-token")
+         store.setAutoSend(true)
+         resetTyping()
++        let originalLanguage = keyboard.engine.language
++        keyboard.engine.language = .english
++        keyboard.layoutIfNeeded()
+         type("hello")
+         keyboard.layoutIfNeeded()
+         _ = census.settle(timeout: 5) { !server.sends.isEmpty }
+@@ -2959,6 +2999,8 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["xdevAutoSendCount"] = afterType
+         modFields["xdevAutoSendCountAfterDelete"] = server.sends.count
+         store.setAutoSend(false)
++        keyboard.engine.language = originalLanguage
++        keyboard.layoutIfNeeded()
+     }
+ 
+     /// M8 回归：crossDevice 关 → 工具缺席、面板不可达、打字与上游一致。

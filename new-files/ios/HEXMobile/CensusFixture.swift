@@ -82,10 +82,38 @@ final class CensusEngine {
         return String(describing: type(of: view))
     }
 
+    /// 整窗布局落定：宿主按 preferredHeight 增高键盘是异步的，面板呈现后
+    /// 立即量帧/点按会读到高度未达的过渡帧（120-panel-settle-fix，M11 同症
+    /// 推广）。轮询至目标窗口 frame 非零且两遍布局间稳定后才量/点。
+    @discardableResult
+    func settleLayout(for view: UIView, timeout: TimeInterval = 2.5) -> Bool {
+        guard view.window != nil else { return false }
+        var previous: CGRect?
+        return settle(timeout: timeout) {
+            view.window?.layoutIfNeeded()
+            view.layoutIfNeeded()
+            let frame = view.convert(view.bounds, to: nil)
+            let stable = previous.map {
+                abs($0.minX - frame.minX) < 0.5 && abs($0.minY - frame.minY) < 0.5
+                    && abs($0.width - frame.width) < 0.5 && abs($0.height - frame.height) < 0.5
+            } ?? false
+            previous = frame
+            return stable && frame.width > 0 && frame.height > 0
+        }
+    }
+
+    /// 落定后命中检查：先整窗落定再取落点（调用方预先算的 point 在
+    /// 宿主增高后过期，hitCheck 内部布局救不回过期落点）。
+    func hitCheckSettled(target: UIView) -> (ok: Bool, chain: [String], desc: String, hit: UIView?) {
+        _ = settleLayout(for: target)
+        return hitCheck(target: target, point: windowPoint(of: target))
+    }
+
     /// 命中须为 target 或其后代（面板错位/被遮挡时落到祖先或兄弟即 miss）。
     func hitCheck(target: UIView, point: CGPoint) -> (ok: Bool, chain: [String], desc: String, hit: UIView?) {
         // Settle layout first: freshly presented panels report zero/stale
         // frames until the window lays out, which read as hit misses.
+        target.window?.layoutIfNeeded()
         target.window?.layoutIfNeeded()
         guard let window = target.window else { return (false, [], "no-window", nil) }
         let (chain, hit) = hitChain(at: point, in: window)
@@ -103,12 +131,19 @@ final class CensusEngine {
     /// （sendActions 本身不翻转开关，detail 须注明）。
     func tapControl(_ control: UIControl, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5),
                     action: (UIControl) -> Void) -> (hit: Bool, chain: [String], desc: String) {
-        control.layoutIfNeeded()
-        let point = windowPoint(of: control, fraction: fraction)
-        let check = hitCheck(target: control, point: point)
-        guard check.ok else { return (false, check.chain, check.desc) }
+        // 落定重试：宿主增高/面板展开未落定时落点过期或落在面板 bounds 外，
+        // 轮询整窗布局至命中成立后才投递动作（动作只投递一次）。
+        var lastCheck = (ok: false, chain: [String](), desc: "no-window", hit: UIView?.none)
+        let landed = settle(timeout: 2.5) {
+            control.window?.layoutIfNeeded()
+            control.layoutIfNeeded()
+            let point = self.windowPoint(of: control, fraction: fraction)
+            lastCheck = self.hitCheck(target: control, point: point)
+            return lastCheck.ok
+        }
+        guard landed else { return (false, lastCheck.chain, lastCheck.desc) }
         action(control)
-        return (true, check.chain, check.desc)
+        return (true, lastCheck.chain, lastCheck.desc)
     }
 
     func tapControl(_ control: UIControl, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5),
@@ -126,12 +161,17 @@ final class CensusEngine {
     /// （如集合视图 didSelect、表格行选择等真实路径）。
     func tapView(_ view: UIView, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5),
                  action: () -> Void) -> (hit: Bool, chain: [String], desc: String) {
-        view.layoutIfNeeded()
-        let point = windowPoint(of: view, fraction: fraction)
-        let check = hitCheck(target: view, point: point)
-        guard check.ok else { return (false, check.chain, check.desc) }
+        var lastCheck = (ok: false, chain: [String](), desc: "no-window", hit: UIView?.none)
+        let landed = settle(timeout: 2.5) {
+            view.window?.layoutIfNeeded()
+            view.layoutIfNeeded()
+            let point = self.windowPoint(of: view, fraction: fraction)
+            lastCheck = self.hitCheck(target: view, point: point)
+            return lastCheck.ok
+        }
+        guard landed else { return (false, lastCheck.chain, lastCheck.desc) }
         action()
-        return (true, check.chain, check.desc)
+        return (true, lastCheck.chain, lastCheck.desc)
     }
 
     // hex-mod route2 101h: AX 标识定位 + 坐标点按（M2 T9 面板键/音节钮经
@@ -145,8 +185,14 @@ final class CensusEngine {
     }
 
     func tapAx(identifier: String, in root: UIView) -> (hit: Bool, chain: [String], desc: String) {
-        root.layoutIfNeeded()
-        guard let view = Self.axView(identifier: identifier, in: root), !view.isHidden else {
+        var found: UIView?
+        _ = settle(timeout: 2.0) {
+            root.window?.layoutIfNeeded()
+            root.layoutIfNeeded()
+            found = Self.axView(identifier: identifier, in: root)
+            return found != nil && found?.isHidden == false
+        }
+        guard let view = found, !view.isHidden else {
             return (false, [], "ax-missing:\(identifier)")
         }
         if let control = view as? UIControl {
@@ -167,8 +213,14 @@ final class CensusEngine {
     }
 
     func tapAxLabel(label: String, in root: UIView) -> (hit: Bool, chain: [String], desc: String) {
-        root.layoutIfNeeded()
-        guard let view = Self.axView(label: label, in: root) else {
+        var found: UIView?
+        _ = settle(timeout: 2.0) {
+            root.window?.layoutIfNeeded()
+            root.layoutIfNeeded()
+            found = Self.axView(label: label, in: root)
+            return found != nil
+        }
+        guard let view = found else {
             return (false, [], "ax-label-missing:\(label)")
         }
         if let control = view as? UIControl {
@@ -181,10 +233,15 @@ final class CensusEngine {
     /// touchUpInside（工具钮/槽位 0.6s 慢点按归属证明）。
     func slowTapControl(_ control: UIControl, hold: TimeInterval,
                         fraction: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> (hit: Bool, chain: [String], desc: String) {
-        control.layoutIfNeeded()
-        let point = windowPoint(of: control, fraction: fraction)
-        let check = hitCheck(target: control, point: point)
-        guard check.ok else { return (false, check.chain, check.desc) }
+        var check = (ok: false, chain: [String](), desc: "no-window", hit: UIView?.none)
+        let landed = settle(timeout: 2.5) {
+            control.window?.layoutIfNeeded()
+            control.layoutIfNeeded()
+            let point = self.windowPoint(of: control, fraction: fraction)
+            check = self.hitCheck(target: control, point: point)
+            return check.ok
+        }
+        guard landed else { return (false, check.chain, check.desc) }
         control.sendActions(for: .touchDown)
         settleFixed(hold)
         control.sendActions(for: .touchUpInside)
@@ -251,6 +308,7 @@ final class CensusEngine {
 
     /// AX 元素当前 frame（窗口坐标）与可见性（面板滚动区末行可达断言用）。
     func axFrame(identifier: String, in root: UIView) -> (frame: [Double], visible: Bool) {
+        _ = settleLayout(for: root)
         root.layoutIfNeeded()
         guard let view = Self.axView(identifier: identifier, in: root) else {
             return ([0, 0, 0, 0], false)
@@ -283,6 +341,10 @@ final class CensusEngine {
                 let rect = view.convert(view.bounds, to: scroll)
                 scroll.scrollRectToVisible(rect.insetBy(dx: 0, dy: -8), animated: false)
                 root.layoutIfNeeded()
+                _ = settleLayout(for: view)
+                let settledRect = view.convert(view.bounds, to: scroll)
+                scroll.scrollRectToVisible(settledRect.insetBy(dx: 0, dy: -8), animated: false)
+                root.layoutIfNeeded()
                 return true
             }
             cursor = current.superview
@@ -293,10 +355,15 @@ final class CensusEngine {
     /// 任意视图点按：hitTest 落点证明后对命中 UIControl 投递 touchUpInside，
     /// 非控件则走 accessibilityActivate。
     func tapView(_ view: UIView, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5)) -> (hit: Bool, chain: [String], desc: String) {
-        view.layoutIfNeeded()
-        let point = windowPoint(of: view, fraction: fraction)
-        let check = hitCheck(target: view, point: point)
-        guard check.ok, let hit = check.hit else { return (false, check.chain, check.desc) }
+        var check = (ok: false, chain: [String](), desc: "no-window", hit: UIView?.none)
+        let landed = settle(timeout: 2.5) {
+            view.window?.layoutIfNeeded()
+            view.layoutIfNeeded()
+            let point = self.windowPoint(of: view, fraction: fraction)
+            check = self.hitCheck(target: view, point: point)
+            return check.ok
+        }
+        guard landed, let hit = check.hit else { return (false, check.chain, check.desc) }
         if let control = hit as? UIControl {
             control.sendActions(for: .touchUpInside)
         } else if let control = view as? UIControl {

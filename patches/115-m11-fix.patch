@@ -1,0 +1,409 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 197287c..2817596 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -279,6 +279,8 @@ final class PinyinSnapshotCanvas: UIView {
+             runCensusStripCode()
+         case "mod-census-candidates":
+             runCensusCandidates()
++        case "mod-census-calc":
++            runCensusCalc()
+         case "mod-census-panels":
+             runCensusPanels()
+         case "mod-census-timing":
+@@ -4003,6 +4005,63 @@ final class PinyinSnapshotCanvas: UIView {
+         return census.tapAx(identifier: "mod-calc-key-\(key)", in: panel).hit
+     }
+ 
++    /// 面板落定：宿主按 preferredHeight 增高键盘是异步的（appliedLift
++    /// 被 bounds.height−keysHeight 钳住，面板 frame 高 = appliedLift），
++    /// 呈现后立即量键 frame 会读到高度 0 的过渡帧。settle + 整窗布局
++    /// 轮询至面板高 ≥300 且键高 ≥44 后才测量/点按（115-m11-fix）。
++    private func settleCalcPanel(_ panel: CalculatorPanelView, census: CensusEngine) {
++        census.settleFixed(0.2)
++        _ = census.settle(timeout: 2.0) {
++            self.window?.layoutIfNeeded()
++            self.setNeedsLayout()
++            self.layoutIfNeeded()
++            self.keyboard.layoutIfNeeded()
++            panel.layoutIfNeeded()
++            return panel.bounds.height >= 300
++                && panel.modKeyFrames.allSatisfy { $0.height >= 44 }
++        }
++        panel.layoutIfNeeded()
++    }
++
++    /// 经工具栏真实路径呈现计算器面板：首屏工具直达；不在首屏（溢出）
++    /// 时先开「更多」网格（落定后）再点网格内计算器钮。返回面板与
++    /// 计算器工具点按命中（两路如实合并）。
++    private func presentCalcPanel(census: CensusEngine) -> (panel: CalculatorPanelView?, toolHit: Bool) {
++        var toolHit = tapTool(id: "calculator", census: census)
++        if keyboard.modVisiblePanelName != "mod-calculator" {
++            _ = tapTool(id: "more", census: census)
++            census.settleFixed(0.2)
++            _ = census.settle(timeout: 2.0) {
++                self.window?.layoutIfNeeded()
++                self.keyboard.layoutIfNeeded()
++                guard let grid = self.keyboard.modPresentedPanel else { return false }
++                return grid.bounds.height >= 100
++            }
++            toolHit = census.tapAx(identifier: "mod-more-calculator", in: keyboard).hit
++        }
++        if keyboard.modVisiblePanelName != "mod-calculator" {
++            keyboard.modPresentCalculatorPanel()
++        }
++        guard let panel = keyboard.modPresentedPanel as? CalculatorPanelView else {
++            return (nil, toolHit)
++        }
++        settleCalcPanel(panel, census: census)
++        return (panel, toolHit)
++    }
++
++    /// 上屏后产品自动关面板；后续算式须重新呈现并落定（新面板实例）。
++    private func representCalcPanel(census: CensusEngine) -> CalculatorPanelView? {
++        keyboard.modPresentCalculatorPanel()
++        guard let panel = keyboard.modPresentedPanel as? CalculatorPanelView else { return nil }
++        settleCalcPanel(panel, census: census)
++        return panel
++    }
++
++    /// 逐键输入算式（每键经 tapAx hitTest 投递）。
++    private func typeCalcKeys(_ keys: [String], panel: CalculatorPanelView, census: CensusEngine) {
++        for key in keys { _ = tapCalcKey(key, panel: panel, census: census) }
++    }
++
+     /// M11 面板全流程：逐键 hitTest、行高探针 modRowHeight、10-2=8 与
+     /// (1.5+2)×3=10.5 完整算式上屏、上屏结果只上屏结果、无效算式
+     /// 失败反馈可见。六组合由截图双态 × 高度系数参数驱动。
+@@ -4011,79 +4070,88 @@ final class PinyinSnapshotCanvas: UIView {
+         _ = applyHeightScaleArg()
+         resetTyping()
+         keyboard.layoutIfNeeded()
+-        let toolHit = tapTool(id: "calculator", census: census)
+-        if keyboard.modVisiblePanelName != "mod-calculator" {
+-            keyboard.modPresentCalculatorPanel()
+-            keyboard.layoutIfNeeded()
+-        }
+-        guard let panel = keyboard.modPresentedPanel as? CalculatorPanelView else {
++        let presented = presentCalcPanel(census: census)
++        let toolHit = presented.toolHit
++        guard let panel = presented.panel else {
+             modFields["calcPanelVisible"] = false
+             modFields["calcToolTapHit"] = toolHit
+             return
+         }
+-        panel.layoutIfNeeded()
+-        // 行高/行数/包含探针：键 frame 按 y 分组得键行数 + 第 6 行
+-        // 上屏动作行 = 6 行（产品布局 5 键行 + 1 动作行），行高读产品探针。
++        // 落定后测量：行高/行数/包含/键高。键 frame 按 y 分组得键行数
++        // + 第 6 行上屏动作行 = 6 行（产品布局 5 键行 + 1 动作行），
++        // 行高读产品探针；内容宽读产品布局公式 min(面板宽−32, 560)。
+         let keyFrames = panel.modKeyFrames
+         let rowYs = Array(Set(keyFrames.map { Int($0.minY.rounded()) })).sorted()
+         let allInBounds = keyFrames.allSatisfy { panel.bounds.insetBy(dx: -0.5, dy: -0.5).contains($0) }
+         var keyHeights: [String: Double] = [:]
++        for (index, frame) in keyFrames.enumerated() {
++            keyHeights["k\(index)"] = Double(frame.height)
++        }
++        let rowHeight = Double(panel.modRowHeight)
++        let panelHeight = Double(panel.bounds.height)
++        let contentWidth = Double(min(panel.bounds.width - 32, 560))
+         var tapHits: [String: Bool] = [:]
+         var tapExpressions: [String: String] = [:]
+-        for key in ["1", "0", "-", "2"] {
++        for key in ["C", "1", "0", "-", "2"] {
+             tapHits[key] = tapCalcKey(key, panel: panel, census: census)
+             tapExpressions[key] = panel.modExpressionText
+         }
+-        for (index, frame) in keyFrames.enumerated() {
+-            keyHeights["k\(index)"] = Double(frame.height)
+-        }
+-        tapHits["="] = tapCalcKey("=", panel: panel, census: census)
++        // 「=」前结果行是实时预览「= 8」；点「=」后结果行变完整算式
++        // 「10-2=8」，tapExpressions["="] 记求值结果本身（完整算式后缀）。
+         let resultText = panel.modResultText
+-        tapExpressions["="] = resultText.replacingOccurrences(of: "= ", with: "")
+-        let expressionText = panel.modExpressionText
+-        // 上屏算式：宿主文本新增完整算式。
++        tapHits["="] = tapCalcKey("=", panel: panel, census: census)
++        let evaluatedText = panel.modResultText
++        tapExpressions["="] = evaluatedText.split(separator: "=").last.map(String.init) ?? evaluatedText
++        // 上屏算式：宿主文本新增完整算式（产品上屏后自动关面板）。
+         _ = census.tapAx(identifier: "mod-calc-insert-equation", in: panel)
+         keyboard.layoutIfNeeded()
+         let fieldAfterEquation = target.text
+-        // 上屏结果：清字段后只新增结果。
++        // 上屏结果：重开面板重输同算式，清字段后只新增结果。
+         clearField()
+-        _ = census.tapAx(identifier: "mod-calc-insert-result", in: panel)
+-        keyboard.layoutIfNeeded()
+-        let fieldAfterResult = target.text
+-        // 第二算式 (1.5+2)×3=10.5。
++        var fieldAfterResult = ""
++        if let panel2 = representCalcPanel(census: census) {
++            typeCalcKeys(["1", "0", "-", "2", "="], panel: panel2, census: census)
++            _ = census.tapAx(identifier: "mod-calc-insert-result", in: panel2)
++            keyboard.layoutIfNeeded()
++            fieldAfterResult = target.text
++        }
++        // 第二算式 (1.5+2)×3=10.5（重开面板）。
+         clearField()
+-        _ = tapCalcKey("C", panel: panel, census: census)
+-        for key in ["(", "1", ".", "5", "+", "2", ")", "×", "3"] {
+-            _ = tapCalcKey(key, panel: panel, census: census)
++        var secondResult = ""
++        var secondExpression = ""
++        var secondField = ""
++        if let panel3 = representCalcPanel(census: census) {
++            typeCalcKeys(["(", "1", ".", "5", "+", "2", ")", "×", "3", "="], panel: panel3, census: census)
++            secondResult = panel3.modResultText
++            secondExpression = panel3.modExpressionText
++            _ = census.tapAx(identifier: "mod-calc-insert-equation", in: panel3)
++            keyboard.layoutIfNeeded()
++            secondField = target.text
+         }
+-        _ = tapCalcKey("=", panel: panel, census: census)
+-        let secondResult = panel.modResultText
+-        let secondExpression = panel.modExpressionText
+-        _ = census.tapAx(identifier: "mod-calc-insert-equation", in: panel)
+-        keyboard.layoutIfNeeded()
+-        let secondField = target.text
+-        // 无效算式：3+ 点 = → 失败反馈可见且无假结果。
++        // 无效算式：3+ 点 = → 失败反馈可见且无假结果（重开面板）。
+         clearField()
+-        _ = tapCalcKey("C", panel: panel, census: census)
+-        _ = tapCalcKey("3", panel: panel, census: census)
+-        _ = tapCalcKey("+", panel: panel, census: census)
+-        _ = tapCalcKey("=", panel: panel, census: census)
+-        panel.layoutIfNeeded()
+-        let errorText = panel.modErrorText
+-        let errorVisible = census.axFrame(identifier: "mod-calc-error", in: panel).visible && !errorText.isEmpty
+-        let displayFrame = census.axFrame(identifier: "mod-calc-expression", in: panel).frame
+-        let resultFrame = census.axFrame(identifier: "mod-calc-result", in: panel).frame
+-        let displayHeight = (resultFrame.count == 4 && displayFrame.count == 4)
+-            ? (resultFrame[1] + resultFrame[3]) - displayFrame[1] : 0
++        var errorText = ""
++        var errorVisible = false
++        var displayHeight = 0.0
++        if let panel4 = representCalcPanel(census: census) {
++            typeCalcKeys(["3", "+", "="], panel: panel4, census: census)
++            panel4.layoutIfNeeded()
++            errorText = panel4.modErrorText
++            errorVisible = census.axFrame(identifier: "mod-calc-error", in: panel4).visible && !errorText.isEmpty
++            let displayFrame = census.axFrame(identifier: "mod-calc-expression", in: panel4).frame
++            let resultFrame = census.axFrame(identifier: "mod-calc-result", in: panel4).frame
++            displayHeight = (resultFrame.count == 4 && displayFrame.count == 4)
++                ? (resultFrame[1] + resultFrame[3]) - displayFrame[1] : 0
++        }
+         modFields["calcPanelVisible"] = true
+         modFields["calcToolTapHit"] = toolHit
+         modFields["calcAllKeysInBounds"] = allInBounds
+         modFields["calcRowCount"] = rowYs.count + 1
+-        modFields["calcRowHeight"] = Double(panel.modRowHeight)
++        modFields["calcRowHeight"] = rowHeight
+         modFields["calcKeyHeights"] = keyHeights
+         modFields["calcTapHits"] = tapHits
+         modFields["calcTapExpressions"] = tapExpressions
+-        modFields["calcExpression"] = expressionText + resultText.replacingOccurrences(of: "= ", with: "=")
++        modFields["calcExpression"] = evaluatedText
+         modFields["calcResultText"] = resultText
+         modFields["calcFieldAfterInsert"] = fieldAfterEquation
+         modFields["calcFieldAfterResultInsert"] = fieldAfterResult
+@@ -4092,10 +4160,9 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["calcSecondField"] = secondField
+         modFields["calcErrorText"] = errorText
+         modFields["calcErrorVisible"] = errorVisible
+-        // 内容宽读产品布局公式 min(面板宽−32, 560)（面板内部 contentWidth）。
+-        modFields["calcContentWidth"] = Double(min(panel.bounds.width - 32, 560))
++        modFields["calcContentWidth"] = contentWidth
+         modFields["calcDisplayHeight"] = displayHeight
+-        modFields["calcPanelHeight"] = Double(panel.bounds.height)
++        modFields["calcPanelHeight"] = panelHeight
+         // 拼音组字中不出计算候选（面板场景为拼音布局，关面板后断言）。
+         keyboard.modPanels.dismiss()
+         resetTyping()
+@@ -4104,23 +4171,37 @@ final class PinyinSnapshotCanvas: UIView {
+         keyboard.layoutIfNeeded()
+         let stripTexts = keyboard.modSuggestionTexts + keyboard.stripView.modCandidateScroll.modCandidateTexts
+         modFields["calcPinyinCandidateAbsent"] = !stripTexts.contains { $0.contains("=") && $0.contains("-") }
++        // 终态重开面板并落定：截图呈现计算器面板，geo 键盘高为面板
++        // 打开态（panelH ≤ kbH 的比较口径与打开态一致）。
++        resetTyping()
++        if let panel5 = representCalcPanel(census: census) {
++            typeCalcKeys(["1", "0", "-", "2", "="], panel: panel5, census: census)
++        }
++        setNeedsLayout()
++        layoutIfNeeded()
+     }
+ 
+     /// M11 输入内候选：calcCandidate 开 → 输入 10-2 条带出 10-2=8
+-    /// 候选 → 点按上屏 8；日期 2026-12-19 不出候选。
++    /// 候选 → 点按上屏完整算式 10-2=8（用户裁定）；日期不出候选。
+     private func runCalcCandidate() {
+         let census = makeCensus(surface: "m8910-calc-candidate", baseline: false)
+         resetTyping()
+         typeCalcExpression("10-2")
+         keyboard.refreshStrip()
+         keyboard.layoutIfNeeded()
++        census.settleFixed(0.2)
++        window?.layoutIfNeeded()
++        keyboard.layoutIfNeeded()
+         let candidate = keyboard.modSuggestionTexts.first { $0 == "10-2=8" } ?? ""
+         modFields["calcCandidate"] = candidate
+         modFields["calcCandidateStripTexts"] = keyboard.modSuggestionTexts
++        var candidateTapHit = false
+         if !candidate.isEmpty {
+-            _ = tapSuggestion(text: candidate, census: census)
++            candidateTapHit = tapSuggestion(text: candidate, census: census)
++            census.settleFixed(0.1)
+             keyboard.layoutIfNeeded()
+         }
++        modFields["calcCandidateTapHit"] = candidateTapHit
+         modFields["calcCandidateField"] = target.text
+         // 日期排除：2026-12-19 不出候选。
+         resetTyping()
+@@ -4134,14 +4215,21 @@ final class PinyinSnapshotCanvas: UIView {
+ 
+     /// 计算候选点按：条带建议槽（modSlotButtons，AX 标签 = 建议文本）
+     /// 坐标点按 → onSelectSuggestion → 引擎 acceptSuggestion 真实路径
+-    /// （M11 守卫在 acceptSuggestion 头部重算尾部算式后上屏结果）。
++    /// （M11 守卫在 acceptSuggestion 头部重算尾部算式后上屏完整算式）。
++    /// 落定后再取落点：条带/键盘高在刷新后仍可能变（双行/层切换），
++    /// 过期落点在折叠态会 miss；落定后重找槽位，miss 时落定重试一次。
+     @discardableResult
+     private func tapSuggestion(text: String, census: CensusEngine) -> Bool {
+-        keyboard.layoutIfNeeded()
+-        guard let slot = keyboard.stripView.modSlotButtons.first(where: {
+-            !$0.isHidden && $0.accessibilityLabel == text
+-        }) else { return false }
+-        return census.tapControl(slot).hit
++        for attempt in 0..<2 {
++            census.settleFixed(attempt == 0 ? 0.2 : 0.3)
++            window?.layoutIfNeeded()
++            keyboard.layoutIfNeeded()
++            guard let slot = keyboard.stripView.modSlotButtons.first(where: {
++                !$0.isHidden && $0.accessibilityLabel == text
++            }) else { continue }
++            if census.tapControl(slot).hit { return true }
++        }
++        return false
+     }
+ 
+     /// 算式输入：数字层逐字键入（英文布局）。
+@@ -4175,12 +4263,114 @@ final class PinyinSnapshotCanvas: UIView {
+         keyboard.layoutIfNeeded()
+         modFields["calcToolPresent"] = toolPresent
+         modFields["calcPanelVisible"] = keyboard.modVisiblePanelName == "mod-calculator"
+-        type("nihao")
+-        keyboard.layoutIfNeeded()
++        // 关态回归须证明拼音上屏不受影响：打 nihao 后点首候选上屏
++        // 「你好」（只打拼音组字不进字段，字段断言会假红）。
++        commitNihao(census: census)
+         modFields["calcOffFieldText"] = target.text
+         _ = census
+     }
+ 
++    /// M11 计算器普查（mod-census-calc）：面板 23 个控件逐项三连点
++    /// （20 键 + = + 上屏算式 + 上屏结果）。追加类键每键前以 C 复位、
++    /// 期望算式/预览变化；C→清空、⌫→删尾、=→出完整算式结果、上屏→
++    /// 宿主字段新增对应文本（上屏后重开面板复位）。
++    private func runCensusCalc() {
++        let census = makeCensus(surface: "calc", baseline: false)
++        resetTyping()
++        keyboard.modPresentCalculatorPanel()
++        guard var currentPanel = keyboard.modPresentedPanel as? CalculatorPanelView else {
++            census.recordMissing(id: "kb.calc.panel", detail: "calculator panel did not present")
++            census.expectedIds = ["kb.calc.panel"]
++            censusSummaryFields = census.finalize(foundIds: [])
++            return
++        }
++        settleCalcPanel(currentPanel, census: census)
++        var found: [String] = []
++        func probe() -> [String: String] {
++            ["expr": currentPanel.modExpressionText, "result": currentPanel.modResultText,
++             "field": target.text, "panel": keyboard.modVisiblePanelName]
++        }
++        func frameOf(_ axId: String) -> [Double] {
++            CensusEngine.axView(identifier: axId, in: currentPanel)
++                .map { census.windowFrame(of: $0) } ?? [0, 0, 0, 0]
++        }
++        func tapKey(_ key: String) -> Bool {
++            tapCalcKey(key, panel: currentPanel, census: census)
++        }
++        func typeKeys(_ keys: [String]) {
++            typeCalcKeys(keys, panel: currentPanel, census: census)
++        }
++        func reopen() {
++            clearField()
++            if let fresh = representCalcPanel(census: census) { currentPanel = fresh }
++        }
++        // 追加类键：C 复位后点键，算式或预览须变化（0 键靠预览「= 0」区分）。
++        let appendKeys: [(key: String, id: String)] = [
++            ("%", "kb.calc.key.percent"), ("÷", "kb.calc.key.divide"),
++            ("7", "kb.calc.key.7"), ("8", "kb.calc.key.8"), ("9", "kb.calc.key.9"), ("×", "kb.calc.key.times"),
++            ("4", "kb.calc.key.4"), ("5", "kb.calc.key.5"), ("6", "kb.calc.key.6"), ("-", "kb.calc.key.minus"),
++            ("1", "kb.calc.key.1"), ("2", "kb.calc.key.2"), ("3", "kb.calc.key.3"), ("+", "kb.calc.key.plus"),
++            ("0", "kb.calc.key.0"), (".", "kb.calc.key.dot"), ("(", "kb.calc.key.lparen"), (")", "kb.calc.key.rparen"),
++        ]
++        for item in appendKeys {
++            found.append(item.id)
++            census.triple(id: item.id, method: "hittested-control",
++                          frame: frameOf("mod-calc-key-\(item.key)"),
++                          expectName: "calcKeyAppends",
++                          tap: { census.tapAx(identifier: "mod-calc-key-\(item.key)", in: currentPanel) },
++                          probe: { probe() },
++                          expect: { b, a in b != a },
++                          reset: { _ = tapKey("C") })
++        }
++        // 需前置算式的键：手动三连（setup 造算式 → 点键 → 断言 → 复位）。
++        func manual(id: String, axId: String, expectName: String,
++                    setup: () -> Void, check: () -> Bool, reset: () -> Void) {
++            found.append(id)
++            var successes = 0
++            var lastHit = false
++            var lastChain: [String] = []
++            var lastDesc = ""
++            for _ in 0..<3 {
++                setup()
++                let result = census.tapAx(identifier: axId, in: currentPanel)
++                lastHit = result.hit
++                lastChain = result.chain
++                lastDesc = result.desc
++                _ = census.settle(timeout: 1.0) { check() }
++                if result.hit && check() { successes += 1 }
++                reset()
++            }
++            census.record(id: id, method: "hittested-control", frame: frameOf(axId),
++                          hit: lastHit, chain: lastChain, desc: lastDesc, tapped: true,
++                          responded: successes == 3, expectName: expectName,
++                          detail: "successes=\(successes)/3 expr=\(currentPanel.modExpressionText) result=\(currentPanel.modResultText) field=\(target.text)",
++                          attempts: 3, successes: successes,
++                          failKind: successes == 3 ? nil : (lastHit ? "swallowed" : "miss"))
++        }
++        manual(id: "kb.calc.key.clear", axId: "mod-calc-key-C", expectName: "calcClearEmpties",
++               setup: { _ = tapKey("5") },
++               check: { currentPanel.modExpressionText == "0" && currentPanel.modResultText.isEmpty },
++               reset: {})
++        manual(id: "kb.calc.key.backspace", axId: "mod-calc-key-⌫", expectName: "calcBackspaceDeletes",
++               setup: { _ = tapKey("5") },
++               check: { currentPanel.modExpressionText == "0" },
++               reset: { _ = tapKey("C") })
++        manual(id: "kb.calc.key.equals", axId: "mod-calc-key-=", expectName: "calcEqualsEvaluates",
++               setup: { typeKeys(["2", "+", "3"]) },
++               check: { currentPanel.modResultText == "2+3=5" },
++               reset: { _ = tapKey("C") })
++        manual(id: "kb.calc.insert-equation", axId: "mod-calc-insert-equation", expectName: "calcInsertEquationInserts",
++               setup: { clearField(); typeKeys(["2", "+", "3"]) },
++               check: { target.text == "2+3=5" },
++               reset: { reopen() })
++        manual(id: "kb.calc.insert-result", axId: "mod-calc-insert-result", expectName: "calcInsertResultInserts",
++               setup: { clearField(); typeKeys(["2", "+", "3"]) },
++               check: { target.text == "5" },
++               reset: { reopen() })
++        census.expectedIds = found
++        censusSummaryFields = census.finalize(foundIds: found)
++    }
++
+     /// GAP-01 基线面：19 门语言逐语言键集 + 每行首/中/末键点按（上游入口
+     /// engine.language 直设重建布局，干净上游树可跑）。
+     private func runCensusLanguages() {
