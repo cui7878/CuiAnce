@@ -1,0 +1,51 @@
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 716a9f6..2c24fef 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -449,12 +449,14 @@ printf 'Packages and source: %s\n' "$dist"
+     }
+ 
+     S="--snap-state full-keyboard-pinyin-"
+-    # 100g: scene-half split — full scene set exceeds the 120min job budget in
+-    # one run; scene-half.txt (1|2|all) selects the half. Harness-only.
++    # 100g/127: scene-half split — full scene set exceeds the 120min job budget
++    # in one run; scene-half.txt (1|3|2|all) selects the segment (127: former
++    # half-1 split into 1=settings+M1-M3 and 3=104h M-TB/M4-M7, after the
++    # 9000s watchdog outran the 120min job cap). Harness-only.
+     SCENE_HALF="all"
+     if [ -f "$scripts/scene-half.txt" ]; then SCENE_HALF="$(tr -d ' \n' < "$scripts/scene-half.txt")"; fi
+     echo "SCENE_HALF=$SCENE_HALF"
+-    if [ "$SCENE_HALF" != "2" ]; then
++    if [ "$SCENE_HALF" = "1" ] || [ "$SCENE_HALF" = "all" ]; then
+     # Gate 1: main app inner full width (no snap state = home)
+     shot main-inner-home.png 3
+     # 设置行点击门——上游 4 行逐行无障碍激活，内屏/折叠各一遍。
+@@ -588,6 +590,8 @@ for key in ("duoSplitActive", "duoSplitSwitch", "currentForm"):
+ json.dump(main, open(main_path, "w"), ensure_ascii=False, sort_keys=True)
+ print(f"duo merge: duoSplitActive={main.get('duoSplitActive')} path={main.get('settingsPathAfter')}")
+ PYEOF
++    fi
++    if [ "$SCENE_HALF" = "3" ] || [ "$SCENE_HALF" = "all" ]; then
+     # hex-mod route2 104h: M-TB/M4/M5/M6/M7 门禁 shots。先卸载重装清
+     # 容器（学习词库/工具序/双语 store/剪贴板库全清，顺序纪律同 101h：
+     # M4 内 remainder 最后且场景自清学习词库，store 变更场景均复原）。
+@@ -685,7 +689,7 @@ PYEOF
+     shot kb-dismiss-more-inner.png 3 ${S}mod-dismiss-more --pinyin-inner-layout
+     shot kb-dismiss-more-fold.png 1 ${S}mod-dismiss-more
+     fi
+-    if [ "$SCENE_HALF" != "1" ]; then
++    if [ "$SCENE_HALF" = "2" ] || [ "$SCENE_HALF" = "all" ]; then
+     # 原版主题矩阵 2d-2h：5 色 × 双态 × 深浅（静止）+ 回车帧 + held 帧。
+     # 主题经上游启动参数 --experiment-keyboard-themes/--keyboard-theme 选定；
+     # 放在最后，避免主题持久化污染前面普查的自动主题基线。
+@@ -908,8 +912,8 @@ PYEOF
+   sim_pid=$!
+   sim_waited=0
+   while kill -0 "$sim_pid" 2>/dev/null; do
+-    if [ "$sim_waited" -ge 9000 ]; then
+-      echo "::error::sim-verify watchdog timeout (9000s); killing sim block, pushing partial shots"
++    if [ "$sim_waited" -ge 5400 ]; then
++      echo "::error::sim-verify watchdog timeout (5400s); killing sim block, pushing partial shots"
+       pkill -9 -P "$sim_pid" 2>/dev/null || true
+       kill -9 "$sim_pid" 2>/dev/null || true
+       pkill -9 -f "simctl io" 2>/dev/null || true
