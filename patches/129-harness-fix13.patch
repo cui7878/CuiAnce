@@ -1,0 +1,48 @@
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 90366c5..07a5dea 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -291,7 +291,7 @@ printf 'Packages and source: %s\n' "$dist"
+         # 等完成标记（上界 300s），超时则拷最后一份 capture 命中
+         # 快照并告警（崩溃场景保留证据，门禁按缺字段诚实判红）。
+         local partial=""
+-        for _ in $(seq 1 600); do
++        for _ in $(seq 1 240); do
+           if [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ] && grep -q "\"capture\" *: *\"$1\"" "$snap" 2>/dev/null; then
+             partial="$snap"
+             if grep -q '"sceneComplete" *: *true' "$snap" 2>/dev/null; then found="$snap"; break; fi
+@@ -300,9 +300,9 @@ printf 'Packages and source: %s\n' "$dist"
+         done
+         if [ -z "$found" ] && [ -n "$partial" ]; then
+           found="$partial"
+-          echo "WARNING geo $1: sceneComplete not reached in 300s; copying partial snapshot"
++          echo "WARNING geo $1: sceneComplete not reached in 120s; copying partial snapshot"
+         fi
+-        if [ -z "$found" ]; then echo "WARNING geo $1: no snapshot with matching capture after 300s; writing {}"; fi
++        if [ -z "$found" ]; then echo "WARNING geo $1: no snapshot with matching capture after 120s; writing {}"; fi
+       fi
+       if [ -n "$found" ]; then cp "$found" "$out"; else echo '{}' > "$out"; fi
+       # hex-mod route2 baseline: 普查失败项 drawHierarchy 截图一并回收。
+@@ -441,7 +441,7 @@ printf 'Packages and source: %s\n' "$dist"
+       # 123: wait 作最短等待，其后等 sceneComplete（普查场景实际
+       # 时长远超固定 wait，固定等待拍中途帧且 geo 拷半成品）。
+       sleep "$wait"
+-      wait_complete "${file%.png}" 300
++      wait_complete "${file%.png}" 120
+       sleep 2
+       shoot "$file" "$display" "$@"
+       geo "${file%.png}"
+@@ -628,6 +628,13 @@ PYEOF
+     shot_long kb-space-select-commit-inner.png 3 12 ${S}mod-space-select-commit --pinyin-inner-layout
+     shot_long kb-space-select-commit-fold.png 1 12 ${S}mod-space-select-commit
+     shot_long kb-space-select-en-inner.png 3 12 ${S}mod-space-select-en --pinyin-inner-layout
++    fi
++    if [ "$SCENE_HALF" = "4" ] || [ "$SCENE_HALF" = "all" ]; then
++    # 129: seg3 尾段独立成段 4——seg3 在 space-select 崩溃场景的
++    # 等待中耗尽看门狗（600s/场×6）；超时上界 300→120 后崩溃场
++    # 成本 240s。段首重装清容器（同 seg3 纪律）。
++    xcrun simctl uninstall "$UDID" "$BUNDLE" >/dev/null 2>&1 || true
++    xcrun simctl install "$UDID" "$APP" || echo "seg4 reinstall failed"
+     shot_long kb-space-select-en-fold.png 1 12 ${S}mod-space-select-en
+     shot_long kb-space-select-en-commit-inner.png 3 12 ${S}mod-space-select-en-commit --pinyin-inner-layout
+     shot_long kb-space-select-en-commit-fold.png 1 12 ${S}mod-space-select-en-commit
