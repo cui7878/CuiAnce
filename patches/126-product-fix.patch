@@ -1,0 +1,64 @@
+diff --git a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+index ed14252..e797d9c 100644
+--- a/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
++++ b/ios/HEXShared/FullKeyboard/FullKeyboardSettings.swift
+@@ -156,7 +156,9 @@ struct FullKeyboardSettings {
+         // 121: mod-theme 场景真实写入主题存储，volatile 钉值
+         // （keyboardThemes=true/keyboardTheme=automatic）压过持久写入
+         // 使 effective 恒 automatic（MT 两红根因）；主题场景摘钉。
+-        if ProcessInfo.processInfo.arguments.contains(where: { $0.hasPrefix("mod-theme") }) {
++        // 126: 场景参数实为 full-keyboard-mod-theme-*，hasPrefix 永不
++        // 命中；改 contains。
++        if ProcessInfo.processInfo.arguments.contains(where: { $0.contains("mod-theme") }) {
+             overrides.removeValue(forKey: Key.keyboardThemes)
+             overrides.removeValue(forKey: Key.keyboardTheme)
+         }
+diff --git a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+index 4310228..56bf941 100644
+--- a/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
++++ b/ios/HEXShared/FullKeyboard/KeyboardStripView.swift
+@@ -338,8 +338,16 @@ final class KeyboardStripView: UIView {
+         if let hint = fullAccessHintView { show(hint, fullAccessHint) }
+         if let notice, noticeView == nil { _ = makeNoticeView() }
+         if let notice { noticeView?.show(notice) }
+-        if let noticeView { show(noticeView, notice != nil && !fullAccessHint) }
+-        let showsHint = fullAccessHint || notice != nil
++        // 126: 粘贴芯片在场时提示层让位且不拦截触摸——提示层全宽
++        // hintFrame 且 z 序在芯片之上，淡出动画期间仍会吞掉芯片
++        // 中心点按（strip paste/pasteCodeText miss 根因）。
++        let noticeShown = notice != nil && !fullAccessHint && !showsPasteChip
++        if let noticeView {
++            show(noticeView, noticeShown)
++            noticeView.isUserInteractionEnabled = noticeShown
++        }
++        if showsPasteChip { bringSubviewToFront(pasteControl) }
++        let showsHint = fullAccessHint || noticeShown
+         show(undoChip, showsUndo && !showsHint)
+         let showsClipboard = showsClipboard
+         var paste = pasteControl.configuration
+diff --git a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+index 699e269..0b04285 100644
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -1055,6 +1055,8 @@ final class FullKeyboardView: UIView {
+     func refreshReturnKey() {
+         // hex-mod route2 M10: 开关关时传 nil（原版符号），开时按存储三态
+         plane.returnStyle = ReturnKeyStyle(engine.target.returnKeyType, sendLabelsEnabled: ModSwitch.returnSend ? ReturnSendStore.shared.enabled : nil)
++        // 126: T9 回车键面同步同一判定（文案/动作色）。
++        modT9.syncReturnKey(textLabel: modReturnTextLabel, isAction: modReturnIsAction)
+         // hex-pinyin
+         plane.returnIsEnabled = engine.isComposingPinyin || ReturnKeyStyle.isEnabled(
+             automatically: engine.target.enablesReturnKeyAutomatically,
+@@ -1151,7 +1153,11 @@ final class FullKeyboardView: UIView {
+             statusText: status,
+             clipboard: clipboardOffer,
+             fullAccessHint: showsFullAccessHint && !model.hasFullAccess,
+-            notice: allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? bilingualNotice ?? modelNotice, // hex-mod route2 M4
++            // 126: 剪贴板 offer 在场时双语提示让位——粘贴/验证码芯片
++            // 是时效性入口，双语语言包提示不得遮挡或压制它（条带
++            // paste/pasteCodeText 点按被提示层吞掉根因）。更高优先级
++            // 的上游提示（allowPaste 等）不受影响。
++            notice: allowPasteNotice ?? vocabularyNotice ?? stoppedNotice ?? translationNotice ?? (clipboardOffer == nil ? bilingualNotice : nil) ?? modelNotice, // hex-mod route2 M4
+             candidates: engine.pinyin.candidates,
+             pinyinPanelExpanded: engine.isPinyinPanelExpanded
+         )

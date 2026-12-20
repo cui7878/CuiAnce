@@ -86,7 +86,7 @@ final class CensusEngine {
     /// 立即量帧/点按会读到高度未达的过渡帧（120-panel-settle-fix，M11 同症
     /// 推广）。轮询至目标窗口 frame 非零且两遍布局间稳定后才量/点。
     @discardableResult
-    func settleLayout(for view: UIView, timeout: TimeInterval = 2.5) -> Bool {
+    func settleLayout(for view: UIView, timeout: TimeInterval = 1.5) -> Bool {
         guard view.window != nil else { return false }
         var previous: CGRect?
         return settle(timeout: timeout) {
@@ -148,12 +148,14 @@ final class CensusEngine {
 
     func tapControl(_ control: UIControl, fraction: CGPoint = CGPoint(x: 0.5, y: 0.5),
                     event: UIControl.Event = .touchUpInside) -> (hit: Bool, chain: [String], desc: String) {
+        // 123: 只发一次。UIButton 对 primaryActionTriggered 注册的
+        // UIAction 在 touchUpInside 派发时同样触发，双发会让这类按钮
+        // 动作执行两次（清空二段确认被一次点按走完 arm+confirm、翻译
+        // 交换钮交换两次复原、工具序移动两次）——123 修复轮多项
+        // swallowed/miss 的共同根因。target-action 的 touchUpInside
+        // 接线与 UIAction 两路均由单发覆盖。
         tapControl(control, fraction: fraction) {
             $0.sendActions(for: event)
-            // hex-mod route2 baseline: UIButton primaryAction 接线只认
-            // primaryActionTriggered，默认点按双发两事件覆盖两种接线
-            // （单接线按钮只触发一次，幂等动作无副作用）。
-            if event == .touchUpInside { $0.sendActions(for: .primaryActionTriggered) }
         }
     }
 
@@ -244,8 +246,8 @@ final class CensusEngine {
         guard landed else { return (false, check.chain, check.desc) }
         control.sendActions(for: .touchDown)
         settleFixed(hold)
+        // 123: 单发（同 tapControl 双发根因）。
         control.sendActions(for: .touchUpInside)
-        control.sendActions(for: .primaryActionTriggered)
         return (true, check.chain, check.desc)
     }
 
@@ -419,7 +421,17 @@ final class CensusEngine {
                 detailParts.append(Self.diff(before, after))
             }
             reset()
-            settleFixed(0.05)
+            // 123: 复位后等探针稳定（两轮一致）再进下一轮，替代固定
+            // 50ms——序移动/面板重开等复位动作的落定时间不一，固定
+            // 短等使下一轮 before 探针读到复位中途状态（swallowed
+            // 竞态根因）；稳定即走，慢模拟器上界 0.6s。
+            var lastProbe = probe()
+            _ = settle(timeout: 0.6) {
+                let now = probe()
+                let stable = now == lastProbe
+                lastProbe = now
+                return stable
+            }
         }
         let passed = successes == 3
         if !passed { renderFailure(id: id) }
@@ -460,6 +472,9 @@ final class CensusEngine {
         if let failKind { item["failKind"] = failKind }
         items.append(item)
         recordedIds.insert(id)
+        // 123: record 路径（设置普查等）此前不渲染失败截图，门禁
+        // failPngMissing 恒红；与 triple/recordMissing 同口径补齐。
+        if !responded { renderFailure(id: id) }
     }
 
     func recordMissing(id: String, detail: String) {

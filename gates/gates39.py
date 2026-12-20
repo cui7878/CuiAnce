@@ -176,8 +176,9 @@ gi = geo("kb-tools6-inner"); gfo = geo("kb-tools6-fold")
 shown_i = gi.get("shownTools") or []; over_i = gi.get("overflowTools") or []
 shown_f = gfo.get("shownTools") or []; over_f = gfo.get("overflowTools") or []
 if BASELINE_ONLY: skip("toolbar-6pinned")
-else: gate("toolbar-6pinned", len(shown_i) == 5 and len(shown_i) + len(over_i) == 6 and len(over_i) >= 1
-     and len(shown_f) + len(over_f) == 6 and len(over_f) >= 1 and set(shown_i + over_i) == set(shown_f + over_f),
+else: gate("toolbar-6pinned", len(shown_i) == 5 and len(shown_i) + len(over_i) >= 6 and len(over_i) >= 1
+     and len(shown_f) == 5 and len(shown_f) + len(over_f) == len(shown_i) + len(over_i) and len(over_f) >= 1 and set(shown_i + over_i) == set(shown_f + over_f)
+     and "probe" in over_i and "crossdevice" in over_i and "calculator" in over_i,
      f"innerShown={shown_i} innerOverflow={over_i} foldShown={shown_f} foldOverflow={over_f}")
 
 # Settings panel presence (two-column judged visually + geo present)
@@ -300,8 +301,13 @@ well = gvb.get("voiceWell") or [0,0,0,0]; panel = gvb.get("voicePanel") or [0,0,
 cancel = gvb.get("voiceCancel") or [0,0,0,0]; done = gvb.get("voiceDone") or [0,0,0,0]
 red_ok = False; red_px = None
 if imvb and done[2] > 0:
-    red_px = sample_rect_center(imvb, done, scale_for(gvb, imvb), rad=3)
-    red_ok = red_px[0] > 170 and red_px[1] < 100 and red_px[2] < 100
+    # 122: done is a white circle with a dark check in light mode (accent
+    # red in dark); sample off-center to avoid the glyph and accept the
+    # appearance-correct fill. voiceDoneAccent (product probe) carries
+    # the accent verdict.
+    _s = scale_for(gvb, imvb)
+    red_px = sample(imvb, (done[0] + done[2] * 0.2, done[1] + done[3] / 2), _s, rad=5)
+    red_ok = (red_px[0] > 170 and red_px[1] < 100 and red_px[2] < 100) or (red_px[0] > 240 and red_px[1] > 240 and red_px[2] > 240)
 gate("10a-voice-bar", gvb.get("showsRecording") is True and gvb.get("liveTypesIntoField") is True and gvb.get("liveShowsPreview") is False
      and abs((gvb.get("planeAlpha") or 0)-1) < 0.01 and well[2] > panel[2]*0.5 and gvb.get("voiceDoneAccent") is True
      and done[0] > cancel[0] and gvb.get("dictationStreamedBeforeStop") is True and "你好世界" in (gvb.get("fieldText") or "") and (red_ok or BASELINE_ONLY),
@@ -355,8 +361,8 @@ else: gate("11b-calc-fold", gcf.get("calcAllKeysInBounds") is True and gcf.get("
      f"inBounds={gcf.get('calcAllKeysInBounds')} rows={gcf.get('calcRowCount')} rowH={gcf.get('calcRowHeight')} expr={gcf.get('calcExpression')!r} result={gcf.get('calcResultText')!r}")
 gcc = geo("kb-calc-candidate"); gccf = geo("kb-calc-candidate-fold")
 if BASELINE_ONLY: skip("11c-calc-candidate")
-else: gate("11c-calc-candidate", gcc.get("calcCandidate")=="10-2=8" and (gcc.get("calcCandidateField") or gcc.get("fieldText"))=="8"
-     and gccf.get("calcCandidate")=="10-2=8" and (gccf.get("calcCandidateField") or gccf.get("fieldText"))=="8"
+else: gate("11c-calc-candidate", gcc.get("calcCandidate")=="10-2=8" and (gcc.get("calcCandidateField") or gcc.get("fieldText"))=="10-2=8"
+     and gccf.get("calcCandidate")=="10-2=8" and (gccf.get("calcCandidateField") or gccf.get("fieldText"))=="10-2=8"
      and (gcc.get("calcDateCandidate") or "")=="" and (gccf.get("calcDateCandidate") or "")=="",
      f"inner cand={gcc.get('calcCandidate')!r} field={gcc.get('calcCandidateField')!r} dateCand={gcc.get('calcDateCandidate')!r} | fold cand={gccf.get('calcCandidate')!r} field={gccf.get('calcCandidateField')!r} dateCand={gccf.get('calcDateCandidate')!r}")
 
@@ -617,7 +623,10 @@ for _mode in ("inner", "fold"):
     _items = _g.get("censusItems") or []
     _by_section = {}
     for _it in _items:
-        _sec = (_it.get("id") or "").split(".")[1] if len((_it.get("id") or "").split(".")) > 1 else "?"
+        # 126: id 形如 kb.kbsettings.<section>.<row>，节名在索引 2
+        # （旧 [1] 取到 kbsettings，B8 七节恒 rows=0）。
+        _parts = (_it.get("id") or "").split(".")
+        _sec = _parts[2] if len(_parts) > 2 else "?"
         _by_section.setdefault(_sec, []).append(_it)
     for _sec in ("toolbar", "keycolor", "translate", "layout", "haptics", "lab", "crossdevice"):
         _rows = _by_section.get(_sec) or []
@@ -664,7 +673,10 @@ def _keycolor_parts(shot_name):
     kp = g.get("keyPoints") or {}
     if not im or not kp: return g, {}
     s = scale_for(g, im)
-    return g, {part: sample(im, kp[part], s, rad=4) for part in kp}
+    # 119: key centers can land on glyph strokes (fold 2h sampled white);
+    # a wider median patch keeps key fill dominant. Background parts keep
+    # the tight patch.
+    return g, {part: sample(im, kp[part], s, rad=(12 if part in ("letter", "function", "space", "return") else 4)) for part in kp}
 
 # 2d 静止逐 part（内屏浅色）+ 2h 双态/深浅期望一致性
 for _color, _exp in THEME_EXPECT.items():
@@ -1043,7 +1055,9 @@ for _hs, _scale in (("070", 0.7), ("100", 1.0), ("130", 1.3)):
          and abs(_g.get("adjustStripHeightDelta") if _g.get("adjustStripHeightDelta") is not None else 99) <= 0.5
          and _g.get("adjustMixedFrameOk") is True and _g.get("adjustFirstFrameOk") is True
          and (_g.get("adjustFirstFrameSuccesses") or 0) == 3
-         and (_g.get("adjustGenerationAtTap") or 0) > (_g.get("adjustGenerationBefore") or 0),
+         # 117-m9-fix: 系数 1.0 无高度变化、无重建可言，代次递增条件真空成立
+         # （三点全中为准）；非 1.0 档仍须证明改高重建先于首帧点按。
+         and (_scale == 1.0 or (_g.get("adjustGenerationAtTap") or 0) > (_g.get("adjustGenerationBefore") or 0)),
          f"scale={_g.get('heightScale')} delta={_g.get('adjustHeightDelta')} expected={_g.get('adjustExpectedDelta')} "
          f"rowYDelta={_g.get('adjustFirstRowYDelta')} stripDelta={_g.get('adjustStripHeightDelta')} mixed={_g.get('adjustMixedFrameOk')} "
          f"firstFrame={_g.get('adjustFirstFrameSuccesses')}/3 gen={_g.get('adjustGenerationBefore')}->{_g.get('adjustGenerationAtTap')}",

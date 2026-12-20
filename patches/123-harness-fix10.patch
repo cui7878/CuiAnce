@@ -1,0 +1,303 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index 6215a83..8641ac6 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -344,6 +344,7 @@ struct ContentView: View {
+         try? await Task.sleep(for: .seconds(0.8))
+         let metadata: [String: Any] = [
+             "capture": capture,
++            "sceneComplete": true,
+             "settingsTapPage": page.rawValue,
+             "settingsTapPath": tapPath,
+             "settingsAxDump": axDump,
+@@ -405,6 +406,7 @@ struct ContentView: View {
+         let summary = engine.finalize(foundIds: engine.recordedIdsList)
+         var metadata: [String: Any] = [
+             "capture": capture,
++            "sceneComplete": true,
+             "censusItems": engine.items,
+             "censusSummary": summary,
+             "censusSurface": engine.surface,
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 291c031..0858622 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -33,6 +33,10 @@ final class PinyinSnapshotCanvas: UIView {
+     private let keyboard: FullKeyboardView
+     private var lastGeometry: Data?
+     private var appliedScenario = false
++    // 123: 场景完成标记——writeGeometry 在每次布局都写快照，geo()
++    // 此前按 capture 命中即拷到普查中途的半成品（keys 1/85、panels
++    // 0/20 等枚举红的共同根因）；完成标记落盘后 geo() 才采信。
++    private var scenarioFinished = false
+     private var laterPageCandidateVisible = false
+     // hex-mod route2 baseline: 普查引擎与流程 geo 字段袋。
+     private var census: CensusEngine?
+@@ -188,6 +192,19 @@ final class PinyinSnapshotCanvas: UIView {
+         // 场景名可带 -dark 后缀（深色外观由外层 preferredColorScheme 决定，
+         // FullKeyboardSnapshotStage 已剥离后缀并传 dark，此处再剥一层防直达）。
+         let scenario = state.hasSuffix("-dark") ? String(state.dropLast("-dark".count)) : state
++        // 123: 形态复位——FoldFormStore 落盘的 t9 选择跨场景泄漏
++        // （fold 轮转场景收尾停在 t9），后续假设全键盘的场景在 T9
++        // 布局上 tap(.character) 触发 precondition 崩溃（space-select
++        // ×8、behavior-typing geo {} 根因）；非形态场景开局统一回
++        // 全键盘，形态族场景（mod-fold*/firstframe/t9 普查）自理。
++        let foldFamily = scenario.hasPrefix("mod-fold") || scenario.hasPrefix("mod-firstframe")
++            || scenario == "mod-census-keys-t9" || scenario == "mod-duo-probe"
++        if !foldFamily {
++            for form in [FoldForm.folded, .unfolded, .phone] {
++                FoldFormStore.shared.setType(.full, for: form)
++            }
++            keyboard.layoutIfNeeded()
++        }
+         switch scenario {
+         case "idle", "regression-english":
+             break
+@@ -477,6 +494,9 @@ final class PinyinSnapshotCanvas: UIView {
+             engine.recordMissing(id: "scenario.\(scenario)", detail: "unknown snapshot state")
+             censusSummaryFields = engine.finalize(foundIds: [])
+         }
++        // 123: 场景完成标记（geo() 采信门槛，见 scenarioFinished）。
++        scenarioFinished = true
++        setNeedsLayout()
+     }
+ 
+     // MARK: - hex-mod route2 baseline 普查（只用上游已有入口）
+@@ -2220,8 +2240,9 @@ final class PinyinSnapshotCanvas: UIView {
+     @discardableResult
+     private func settlePresentedPanel(census: CensusEngine) -> UIView? {
+         guard let panel = keyboard.modPresentedPanel else { return nil }
+-        census.settleFixed(0.15)
+-        _ = census.settle(timeout: 2.5) {
++        // 123: 去固定预等、收紧上界（120 的 0.15+2.5+2.5 叠加是
++        // half-1 看门狗超时的主因）；落定判据不变（高度达标 + 帧稳定）。
++        _ = census.settle(timeout: 1.5) {
+             self.window?.layoutIfNeeded()
+             self.setNeedsLayout()
+             self.layoutIfNeeded()
+@@ -5950,6 +5971,8 @@ final class PinyinSnapshotCanvas: UIView {
+         let pill = keyboard.stripView.pinyinPillGeometry
+         var metadata: [String: Any] = [
+             "capture": capture,
++            // 123: 场景完成标记——geo() 只采信完成后的快照。
++            "sceneComplete": scenarioFinished,
+             "screenWidth": screen.bounds.width, "screenHeight": screen.bounds.height,
+             "layoutWidth": size.width, "layoutHeight": size.height,
+             "keyboardWidth": keyboard.bounds.width, "keyboardHeight": keyboard.bounds.height,
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 35e8a29..716a9f6 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -286,11 +286,23 @@ printf 'Packages and source: %s\n' "$dist"
+         # 121: 严格 capture 匹配——失配回退曾把上一场景的 snapshot
+         # 拷成本场景 geo（languages/behavior-typing 互换根因）。等待
+         # 延长至 120s；仍失配则写 {} 并告警，绝不拷错 geo。
+-        for _ in $(seq 1 240); do
+-          if [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ] && grep -q "\"capture\" *: *\"$1\"" "$snap" 2>/dev/null; then found="$snap"; break; fi
++        # 123: 另须 sceneComplete——writeGeometry 每次布局都写快照，
++        # capture 命中即拷会拷到普查中途半成品（keys 1/85 根因）；
++        # 等完成标记（上界 300s），超时则拷最后一份 capture 命中
++        # 快照并告警（崩溃场景保留证据，门禁按缺字段诚实判红）。
++        local partial=""
++        for _ in $(seq 1 600); do
++          if [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ] && grep -q "\"capture\" *: *\"$1\"" "$snap" 2>/dev/null; then
++            partial="$snap"
++            if grep -q '"sceneComplete" *: *true' "$snap" 2>/dev/null; then found="$snap"; break; fi
++          fi
+           sleep 0.5
+         done
+-        if [ -z "$found" ]; then echo "WARNING geo $1: no snapshot with matching capture after 120s; writing {}"; fi
++        if [ -z "$found" ] && [ -n "$partial" ]; then
++          found="$partial"
++          echo "WARNING geo $1: sceneComplete not reached in 300s; copying partial snapshot"
++        fi
++        if [ -z "$found" ]; then echo "WARNING geo $1: no snapshot with matching capture after 300s; writing {}"; fi
+       fi
+       if [ -n "$found" ]; then cp "$found" "$out"; else echo '{}' > "$out"; fi
+       # hex-mod route2 baseline: 普查失败项 drawHierarchy 截图一并回收。
+@@ -304,15 +316,31 @@ printf 'Packages and source: %s\n' "$dist"
+     # 用开源 hinge CLI（brew）切换姿态；display=3 前展开、display=1 前折叠。
+     POSE="closed"
+     if [ "$DUO" = "1" ] && ! command -v hinge >/dev/null 2>&1; then
+-      brew install artemnovichkov/tap/hinge >/dev/null 2>&1 || echo "hinge install failed"
++      # 123: 安装失败重试一次并留日志尾（此前静默失败致整批内屏黑帧）。
++      brew install artemnovichkov/tap/hinge >/tmp/hinge-install.log 2>&1 || \
++        brew install artemnovichkov/tap/hinge >>/tmp/hinge-install.log 2>&1 || \
++        { echo "hinge install failed:"; tail -5 /tmp/hinge-install.log; }
+     fi
+     pose() {
+       [ "$DUO" = "1" ] || return 0
+       [ "$POSE" = "$1" ] && return 0
+       if command -v hinge >/dev/null 2>&1; then
+-        run_to 30 hinge -d "$UDID" "$1" || echo "hinge $1 failed/timeout"
+-        sleep 4
+-        POSE="$1"
++        # 123: hinge 失败不得记 POSE（此前失败也记，后续内屏场景
++        # 全部跳过重切、整批黑帧）；失败重试一次，仍败则 POSE 留空
++        # 使下一场景再试，shoot 黑帧重试亦会强制重切。
++        if run_to 30 hinge -d "$UDID" "$1"; then
++          sleep 4
++          POSE="$1"
++        else
++          echo "hinge $1 failed/timeout; retrying"
++          sleep 2
++          if run_to 30 hinge -d "$UDID" "$1"; then
++            sleep 4
++            POSE="$1"
++          else
++            echo "WARNING: hinge $1 failed twice; inner shots may be black"
++          fi
++        fi
+       else
+         echo "WARNING: hinge unavailable; inner shots will be black"
+       fi
+@@ -336,6 +364,52 @@ printf 'Packages and source: %s\n' "$dist"
+       fi
+     }
+ 
++    # 123: 等本场景快照 sceneComplete（截图须在场景落定后拍，固定
++    # sleep 在慢模拟器上拍到中途帧）；$1=capture $2=上界秒。
++    wait_complete() {
++      local container snap
++      container=$(xcrun simctl get_app_container "$UDID" "$BUNDLE" data 2>/dev/null) || return 0
++      [ -n "$container" ] || return 0
++      snap="$container/Documents/pinyin-snapshot.json"
++      local cap=$(( $2 * 2 )) i=0
++      while [ $i -lt $cap ]; do
++        if [ -f "$snap" ] && [ "$snap" -nt "$SHOTS/.mark" ] \
++           && grep -q "\"capture\" *: *\"$1\"" "$snap" 2>/dev/null \
++           && grep -q '"sceneComplete" *: *true' "$snap" 2>/dev/null; then
++          return 0
++        fi
++        sleep 0.5; i=$((i+1))
++      done
++      echo "wait_complete $1: sceneComplete not seen in $2s (continuing)"
++    }
++
++    # 123: 截图 + 黑帧重试（黑帧多为姿态未切到内屏：强制重切姿态
++    # 并重启 App 后重拍，上界 3 次；122 的单次重拍不救姿态失败）。
++    shoot() {
++      local file="$1" display="$2"; shift 2
++      local attempt=0
++      while [ $attempt -lt 3 ]; do
++        if [ "$DUO" = "1" ]; then
++          run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
++            run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
++            run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || echo "screenshot timeout $file"
++        else
++          run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
++        fi
++        if [ "$(stat -f%z "$SHOTS/$file" 2>/dev/null || echo 0)" -ge 50000 ]; then return 0; fi
++        attempt=$((attempt+1))
++        echo "shoot $file: black frame (attempt $attempt); re-pose + relaunch"
++        POSE=""
++        if [ "$display" = "3" ]; then pose open; else pose close; fi
++        xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++        for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "HEX.app/HEX" >/dev/null 2>&1 || break; sleep 0.3; done
++        touch "$SHOTS/.mark"
++        launch_app --pinyin-capture-id "${file%.png}" "$@"
++        wait_complete "${file%.png}" 120
++        sleep 2
++      done
++    }
++
+     shot() {
+       local file="$1" display="$2"; shift 2
+       touch "$SHOTS/.mark"
+@@ -346,23 +420,10 @@ printf 'Packages and source: %s\n' "$dist"
+       # the previous capture id and scene).
+       for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "HEX.app/HEX" >/dev/null 2>&1 || break; sleep 0.3; done
+       launch_app --pinyin-capture-id "${file%.png}" "$@"
+-      sleep 7
+-      if [ "$DUO" = "1" ]; then
+-        # 119: a bare screenshot (no --display) always fails on Duo;
+-        # retry with the display flag instead of falling back to it.
+-        run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
+-          run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
+-          run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || echo "screenshot timeout $file"
+-      else
+-        run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+-      fi
+-      # 122: a black frame (app not yet rendered on the inner display)
+-      # compresses to a tiny PNG; re-shoot once after a pause.
+-      if [ "$(stat -f%z "$SHOTS/$file" 2>/dev/null || echo 0)" -lt 50000 ]; then
+-        sleep 5
+-        if [ "$DUO" = "1" ]; then run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || true
+-        else run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || true; fi
+-      fi
++      # 123: 场景落定后截图（上界 60s，落定即走）。
++      wait_complete "${file%.png}" 60
++      sleep 2
++      shoot "$file" "$display" "$@"
+       geo "${file%.png}"
+       echo "shot $file display=$display"
+     }
+@@ -377,21 +438,12 @@ printf 'Packages and source: %s\n' "$dist"
+       # the previous capture id and scene).
+       for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "HEX.app/HEX" >/dev/null 2>&1 || break; sleep 0.3; done
+       launch_app --pinyin-capture-id "${file%.png}" "$@"
++      # 123: wait 作最短等待，其后等 sceneComplete（普查场景实际
++      # 时长远超固定 wait，固定等待拍中途帧且 geo 拷半成品）。
+       sleep "$wait"
+-      if [ "$DUO" = "1" ]; then
+-        # 119: a bare screenshot (no --display) always fails on Duo;
+-        # retry with the display flag instead of falling back to it.
+-        run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
+-          run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || \
+-          run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || echo "screenshot timeout $file"
+-      else
+-        run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+-      fi
+-      if [ "$(stat -f%z "$SHOTS/$file" 2>/dev/null || echo 0)" -lt 50000 ]; then
+-        sleep 5
+-        if [ "$DUO" = "1" ]; then run_to 30 xcrun simctl io "$UDID" screenshot --display="$display" "$SHOTS/$file" || true
+-        else run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || true; fi
+-      fi
++      wait_complete "${file%.png}" 300
++      sleep 2
++      shoot "$file" "$display" "$@"
+       geo "${file%.png}"
+       echo "shot_long $file display=$display wait=$wait"
+     }
+@@ -410,6 +462,15 @@ printf 'Packages and source: %s\n' "$dist"
+       shot "settings-tap-$page-inner.png" 3 --mod-settings-tap "$page"
+       shot "settings-tap-$page-fold.png" 1 --mod-settings-tap "$page"
+     done
++    # 123: 主 App 设置普查提前至 half-1 前部（原在半程末尾，看门狗
++    # 超时时整块未跑；基线面优先落盘，后段超时只损失 mod 场景）。
++    for page in dictation keyboard privacy experiments; do
++      shot_long "settings-census-$page-inner.png" 3 60 --mod-settings-census "$page"
++      shot_long "settings-census-$page-fold.png" 1 60 --mod-settings-census "$page"
++    done
++    shot_long settings-census-home-inner.png 3 40 --mod-settings-census home
++    shot_long settings-census-home-fold.png 1 40 --mod-settings-census home
++    shot_long settings-census-onboarding-inner.png 3 40 --mod-settings-census onboarding
+     # 空格长按滑动移光标（无候选时原版触控板路径）。
+     shot kb-space-cursor-inner.png 3 ${S}mod-space-cursor --pinyin-inner-layout
+     shot kb-space-cursor-fold.png 1 ${S}mod-space-cursor
+@@ -623,14 +684,6 @@ PYEOF
+     # M7 收起（工具行 shots 在基线段 kb-hide-keyboard，双态；此为更多网格路）。
+     shot kb-dismiss-more-inner.png 3 ${S}mod-dismiss-more --pinyin-inner-layout
+     shot kb-dismiss-more-fold.png 1 ${S}mod-dismiss-more
+-    # 主 App 设置普查（上游 4 页 + home + onboarding，内屏/折叠）。
+-    for page in dictation keyboard privacy experiments; do
+-      shot_long "settings-census-$page-inner.png" 3 60 --mod-settings-census "$page"
+-      shot_long "settings-census-$page-fold.png" 1 60 --mod-settings-census "$page"
+-    done
+-    shot_long settings-census-home-inner.png 3 40 --mod-settings-census home
+-    shot_long settings-census-home-fold.png 1 40 --mod-settings-census home
+-    shot_long settings-census-onboarding-inner.png 3 40 --mod-settings-census onboarding
+     fi
+     if [ "$SCENE_HALF" != "1" ]; then
+     # 原版主题矩阵 2d-2h：5 色 × 双态 × 深浅（静止）+ 回车帧 + held 帧。
+@@ -855,8 +908,8 @@ PYEOF
+   sim_pid=$!
+   sim_waited=0
+   while kill -0 "$sim_pid" 2>/dev/null; do
+-    if [ "$sim_waited" -ge 5600 ]; then
+-      echo "::error::sim-verify watchdog timeout (5600s); killing sim block, pushing partial shots"
++    if [ "$sim_waited" -ge 9000 ]; then
++      echo "::error::sim-verify watchdog timeout (9000s); killing sim block, pushing partial shots"
+       pkill -9 -P "$sim_pid" 2>/dev/null || true
+       kill -9 "$sim_pid" 2>/dev/null || true
+       pkill -9 -f "simctl io" 2>/dev/null || true

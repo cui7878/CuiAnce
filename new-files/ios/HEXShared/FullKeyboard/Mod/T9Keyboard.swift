@@ -107,6 +107,10 @@ final class T9PanelView: UIView {
     private let syllableStack = UIStackView()
     private let digitsLabel = UILabel()
     private var keyButtons: [(button: UIButton, main: String, sub: String)] = []
+    // 126: T9 回车键面与全键盘回车判定同步（M10 文案/动作色）。
+    private weak var returnButton: UIButton?
+    private var returnTextLabel: String?
+    private var returnIsAction = false
 
     /// 122: T9 keys follow the Hex theme palette (whole-panel themes),
     /// not system colors.
@@ -118,8 +122,13 @@ final class T9PanelView: UIView {
         backgroundColor = palette.backdrop
         digitsLabel.textColor = palette.textMuted
         for entry in keyButtons {
-            entry.button.backgroundColor = palette.keyFill
-            entry.button.configuration?.attributedTitle = Self.keyTitle(main: entry.main, sub: entry.sub, palette: palette)
+            if entry.button === returnButton {
+                entry.button.backgroundColor = returnIsAction ? palette.actionFill : palette.keyFill
+                entry.button.configuration?.attributedTitle = Self.keyTitle(main: returnTextLabel ?? "↵", sub: "", palette: palette, isAction: returnIsAction)
+            } else {
+                entry.button.backgroundColor = palette.keyFill
+                entry.button.configuration?.attributedTitle = Self.keyTitle(main: entry.main, sub: entry.sub, palette: palette)
+            }
         }
         for case let button as UIButton in syllableStack.arrangedSubviews {
             button.backgroundColor = palette.chipFill
@@ -127,17 +136,31 @@ final class T9PanelView: UIView {
         }
     }
 
-    private static func keyTitle(main: String, sub: String, palette: FullKeyboardPalette) -> AttributedString {
+    private static func keyTitle(main: String, sub: String, palette: FullKeyboardPalette, isAction: Bool = false) -> AttributedString {
         var title = AttributedString(main)
         title.font = .systemFont(ofSize: 20, weight: .medium)
-        title.foregroundColor = palette.textBase
+        title.foregroundColor = isAction ? UIColor.white : palette.textBase
         if !sub.isEmpty {
             var subText = AttributedString("\n" + sub)
             subText.font = .systemFont(ofSize: 10)
-            subText.foregroundColor = palette.textMuted
+            subText.foregroundColor = isAction ? UIColor.white.withAlphaComponent(0.75) : palette.textMuted
             title.append(subText)
         }
         return title
+    }
+
+    /// 126: 回车键面同步全键盘判定——文案取 modReturnTextLabel
+    /// （nil 时原版符号 ↵），动作型用 actionFill 蓝底；标识恒
+    /// mod-t9-key-回车（普查按标识定位，不随文案变化）。
+    func updateReturnKey(textLabel: String?, isAction: Bool) {
+        returnTextLabel = textLabel
+        returnIsAction = isAction
+        guard let returnButton else { return }
+        let face = textLabel ?? "↵"
+        returnButton.accessibilityLabel = face
+        returnButton.accessibilityIdentifier = "mod-t9-key-回车"
+        returnButton.backgroundColor = isAction ? palette.actionFill : palette.keyFill
+        returnButton.configuration?.attributedTitle = Self.keyTitle(main: face, sub: "", palette: palette, isAction: isAction)
     }
     private var punctuationIndex = 0
     private static let punctuations = ["，", "。", "？", "！", "、", "；", "："]
@@ -194,6 +217,7 @@ final class T9PanelView: UIView {
         bottom.addArrangedSubview(makeKey(main: "空格", sub: ""))
         bottom.addArrangedSubview(makeKey(main: "回车", sub: ""))
         bottom.addArrangedSubview(makeKey(main: "全键盘", sub: ""))
+        updateReturnKey(textLabel: nil, isAction: false)
 
         NSLayoutConstraint.activate([
             digitsLabel.topAnchor.constraint(equalTo: topAnchor, constant: 6),
@@ -230,6 +254,7 @@ final class T9PanelView: UIView {
         button.titleLabel?.textAlignment = .center
         button.backgroundColor = palette.keyFill
         keyButtons.append((button, main, sub))
+        if main == "回车" { returnButton = button }
         button.layer.cornerRadius = 10
         button.accessibilityLabel = main
         button.accessibilityIdentifier = "mod-t9-key-\(main)"
@@ -260,6 +285,12 @@ final class T9PanelView: UIView {
     }
 
     @objc private func keyTapped(_ sender: UIButton) {
+        // 126: 回车键面文案随 M10 同步变化（发送/↵…），按稳定标识
+        // 分发，不按 accessibilityLabel。
+        if sender.accessibilityIdentifier == "mod-t9-key-回车" {
+            onReturn?()
+            return
+        }
         guard let label = sender.accessibilityLabel else { return }
         switch label {
         case "⌫":
@@ -301,6 +332,11 @@ final class T9Controller {
         toggleButton?.setTitleColor(palette.textBase, for: .normal)
     }
 
+    /// 126: 回车键面同步（FullKeyboardView.refreshReturnKey 调用）。
+    func syncReturnKey(textLabel: String?, isAction: Bool) {
+        panel?.updateReturnKey(textLabel: textLabel, isAction: isAction)
+    }
+
     /// FullKeyboardView.layoutSubviews 的唯一接线点：按当前形态的选择挂载/隐藏
     /// T9 面板（frame 由 M1 F7 的 modPanelFrame 推导），全键盘态显示「九宫格」入口钮。
     func sync(host: UIView, engine: FullKeyboardEngine, plane: UIView, frame: CGRect,
@@ -326,6 +362,10 @@ final class T9Controller {
         }
         ensurePanel(in: host, above: plane)
         ensureToggle(in: host, above: plane)
+        // 126: 面板挂载/形态切换时回车键面跟随全键盘判定。
+        if let hostView = host as? FullKeyboardView {
+            panel?.updateReturnKey(textLabel: hostView.modReturnTextLabel, isAction: hostView.modReturnIsAction)
+        }
         panel?.frame = frame
         panel?.isHidden = !isActive
         plane.isHidden = isActive

@@ -63,6 +63,12 @@ final class BilingualTranslator {
         let targetLanguage = Locale.Language(identifier: target)
         switch await status(from: source, to: targetLanguage) {
         case .unsupported:
+            // 126: 与 SentenceTranslator 同规——已提供语言对在真机受
+            // 框架支持，.unsupported 只表示本环境翻译服务不可用
+            // （模拟器 zh→ja 实测），诚实读作语言包未下载而非不支持。
+            if SentenceTranslator.pairs.contains(where: { $0.code == target }) {
+                return immediate.isEmpty ? .packMissing(immediate) : .partial(immediate, missing: missing.count)
+            }
             return .unsupported
         case .supported:
             return immediate.isEmpty ? .packMissing(immediate) : .partial(immediate, missing: missing.count)

@@ -1,0 +1,641 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index 8641ac6..ce93c9e 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -424,47 +424,131 @@ struct ContentView: View {
+ 
+     @MainActor
+     private func censusAxPage(engine: CensusEngine, pageName: String, restore: @escaping () -> Void) async {
+-        var seen: [String: Int] = [:]
+-        var processed = Set<String>()
+-        for scrollStep in 0...4 {
++        // 124: 等页面真正落地再枚举——settingsPath 已切到目标页且窗内
++        // 出现非导航内容。旧实现固定 sleep 后立即枚举，内屏分栏时
++        // transfer 普查把侧栏导航行误记为 transfer 项、折叠时又常在
++        // 详情页 AX 物化前枚举到空集。
++        for _ in 0..<20 {
++            guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first else { break }
++            window.layoutIfNeeded()
++            let path = settingsPath.map(\.rawValue)
++            let landed = pageName == "home" ? path.isEmpty : path.last == pageName
++            if landed && Self.hasSettingsPageContent(pageName: pageName, in: window) { break }
++            try? await Task.sleep(for: .seconds(0.25))
++        }
++
++        var signatureIds: [String: String] = [:]
++        var baseCounts: [String: Int] = [:]
++        func nextId(label: String, signature: String) -> String? {
++            if signatureIds[signature] != nil { return nil }
++            let base = "settings.\(pageName).\(CensusEngine.slug(label))"
++            let count = baseCounts[base, default: 0]
++            baseCounts[base] = count + 1
++            let id = count == 0 ? base : "\(base).\(count)"
++            signatureIds[signature] = id
++            return id
++        }
++
++        var noNewSteps = 0
++        for _ in 0..<8 {
+             guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first else { break }
+-            let elements = Self.collectAxElements(in: window)
++            window.layoutIfNeeded()
++            var newThisStep = 0
++            // 124: 非 home 页排除侧栏/主页导航行（settings-row-* 与
++            // SettingsPage 标题），只普查详情页自身内容。
++            let elements = Self.collectAxElements(in: window).filter {
++                !Self.isSettingsNavElement(pageName: pageName, element: $0)
++            }
+             if elements.isEmpty {
+                 // 121: AX 未物化时几何枚举本屏行（滚动步进同下）。
+-                for row in Self.geoRows(in: window) {
+-                    let base = "settings.\(pageName).\(CensusEngine.slug(row.label))"
+-                    let count = seen[base, default: 0]
+-                    seen[base] = count + 1
+-                    let id = count == 0 ? base : "\(base).\(count)"
+-                    if processed.contains(id) { continue }
+-                    processed.insert(id)
++                for row in Self.geoRows(in: window) where !Self.isSettingsNavLabel(pageName: pageName, label: row.label) {
++                    let frame = row.labelView.convert(row.labelView.bounds, to: window)
++                    let signature = Self.settingsCensusSignature(label: row.label, identifier: "", frame: frame, in: window)
++                    guard let id = nextId(label: row.label, signature: signature) else { continue }
++                    newThisStep += 1
+                     await censusAxElement(engine: engine, id: id, label: row.label, restore: restore)
+                 }
+             }
+             for element in elements {
+                 let label = element.accessibilityLabel ?? ""
+                 if label.isEmpty { continue }
+-                let base = "settings.\(pageName).\(CensusEngine.slug(label))"
+-                let count = seen[base, default: 0]
+-                seen[base] = count + 1
+-                let id = count == 0 ? base : "\(base).\(count)"
+-                if processed.contains(id) { continue }
+-                processed.insert(id)
++                let identifier = (element as? UIAccessibilityIdentification)?.accessibilityIdentifier ?? ""
++                let signature = Self.settingsCensusSignature(label: label, identifier: identifier, frame: element.accessibilityFrame, in: window)
++                guard let id = nextId(label: label, signature: signature) else { continue }
++                newThisStep += 1
+                 await censusAxElement(engine: engine, id: id, label: label, restore: restore)
+             }
+-            // 滚动一屏再枚举（SwiftUI List 只暴露可见行）。
+-            if let scroll = Self.firstScrollView(in: window) {
+-                let maxOffset = max(0, scroll.contentSize.height - scroll.bounds.height)
+-                let next = min(maxOffset, scroll.contentOffset.y + scroll.bounds.height * 0.8)
+-                if next <= scroll.contentOffset.y + 1 { break }
+-                scroll.setContentOffset(CGPoint(x: 0, y: next), animated: false)
+-                try? await Task.sleep(for: .seconds(0.4))
+-            } else { break }
+-            _ = scrollStep
++            if newThisStep == 0 { noNewSteps += 1 } else { noNewSteps = 0 }
++            if noNewSteps >= 2 { break }
++            // 124: 滚最大滚动区 0.6 屏、至多 8 步（旧 firstScrollView
++            // 在分栏时常选侧栏小滚动区，详情页下半行永远枚举不到）。
++            guard let scroll = Self.largestScrollView(in: window) else { break }
++            let maxOffset = max(0, scroll.contentSize.height - scroll.bounds.height)
++            let next = min(maxOffset, scroll.contentOffset.y + scroll.bounds.height * 0.6)
++            if next <= scroll.contentOffset.y + 1 { break }
++            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: next), animated: false)
++            try? await Task.sleep(for: .seconds(0.4))
+         }
+         restore()
+     }
+ 
++    @MainActor
++    private static func isSettingsNavElement(pageName: String, element: NSObject) -> Bool {
++        guard pageName != "home" else { return false }
++        let identifier = (element as? UIAccessibilityIdentification)?.accessibilityIdentifier ?? ""
++        if identifier.hasPrefix("settings-row-") { return true }
++        return isSettingsNavLabel(pageName: pageName, label: element.accessibilityLabel ?? "")
++    }
++
++    @MainActor
++    private static func isSettingsNavLabel(pageName: String, label: String) -> Bool {
++        pageName != "home" && SettingsPage.allCases.map(\.title).contains(label)
++    }
++
++    @MainActor
++    private static func hasSettingsPageContent(pageName: String, in window: UIView) -> Bool {
++        if collectAxElements(in: window).contains(where: { !isSettingsNavElement(pageName: pageName, element: $0) }) {
++            return true
++        }
++        return geoRows(in: window).contains { !isSettingsNavLabel(pageName: pageName, label: $0.label) }
++    }
++
++    /// 124: 跨滚动步去重签名——标签+标识+内容坐标 Y（滚动后同一行
++    /// 窗口 Y 变化、内容 Y 不变），同名不同行以内容 Y 区分。
++    @MainActor
++    private static func settingsCensusSignature(label: String, identifier: String, frame: CGRect, in window: UIView) -> String {
++        var contentY = frame.minY
++        if let scroll = largestScrollView(in: window) {
++            let scrollFrame = scroll.convert(scroll.bounds, to: window)
++            contentY = frame.minY - scrollFrame.minY + scroll.contentOffset.y
++        }
++        return "\(label)|\(identifier)|\(Int((contentY / 4).rounded()))|\(Int(frame.width))|\(Int(frame.height))"
++    }
++
++    @MainActor
++    private static func largestScrollView(in view: UIView) -> UIScrollView? {
++        var best: UIScrollView?
++        func walk(_ current: UIView) {
++            if current.isHidden || current.alpha < 0.01 { return }
++            if let scroll = current as? UIScrollView,
++               scroll.bounds.width > 0, scroll.bounds.height > 0,
++               scroll.contentSize.height > scroll.bounds.height + 1 {
++                if let existing = best {
++                    let area = scroll.bounds.width * scroll.bounds.height
++                    let existingArea = existing.bounds.width * existing.bounds.height
++                    if area > existingArea || (area == existingArea && scroll.contentSize.height > existing.contentSize.height) {
++                        best = scroll
++                    }
++                } else {
++                    best = scroll
++                }
++            }
++            current.subviews.forEach(walk)
++        }
++        walk(view)
++        return best
++    }
++
+     @MainActor
+     private func censusAxElement(engine: CensusEngine, id: String, label: String, restore: @escaping () -> Void) async {
+         var successes = 0
+@@ -697,19 +781,37 @@ struct ContentView: View {
+             if let label, object.accessibilityLabel == label { return true }
+             return false
+         }
+-        func search(_ object: Any) -> NSObject? {
+-            guard let object = object as? NSObject else { return nil }
+-            if matches(object) { return object }
++        // 124: 与 collectAxElements 同路——accessibilityElements、容器
++        // API（accessibilityElementCount/at）、子视图递归三路全走。
++        // 旧实现只走 accessibilityElements+子视图，SwiftUI 行经容器
++        // API 暴露时 settings-row-tap 全 found=False。
++        var found: NSObject?
++        func walk(_ object: Any, depth: Int) {
++            guard found == nil, depth < 24, let object = object as? NSObject else { return }
++            if matches(object) { found = object; return }
+             for child in object.accessibilityElements ?? [] {
+-                if let hit = search(child) { return hit }
++                walk(child, depth: depth + 1)
++                if found != nil { return }
++            }
++            let count = object.accessibilityElementCount()
++            if count != NSNotFound, count > 0, count < 512 {
++                for i in 0..<count {
++                    if let child = object.accessibilityElement(at: i) {
++                        walk(child, depth: depth + 1)
++                        if found != nil { return }
++                    }
++                }
++            }
++            if let view = object as? UIView {
++                for subview in view.subviews {
++                    walk(subview, depth: depth + 1)
++                    if found != nil { return }
++                }
+             }
+-            return nil
+-        }
+-        if let hit = search(root) { return hit }
+-        for subview in root.subviews {
+-            if let hit = findAccessibilityElement(id: id, label: label, in: subview) { return hit }
+         }
+-        return nil
++        walk(root, depth: 0)
++        if let found { return found }
++        return collectAxElements(in: root).first { matches($0) }
+     }
+     #endif
+ 
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index 0858622..e9e4e70 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -644,35 +644,29 @@ final class PinyinSnapshotCanvas: UIView {
+             _ = settlePresentedPanel(census: engine)
+             return keyboard.modPresentedPanel as? ModSettingsPanelView
+         }
+-        func locateRow(_ title: String) -> UITableViewCell? {
++        // 124: 按注册表 IndexPath 定位行（标题定位在模块行与工具行
++        // 同名时取错单元格——剪贴板/计算器模块开关恒 swallowed 根因）；
++        // 标题只作校验，节内标题兜底。
++        func locateRow(indexPath: IndexPath, title: String) -> UITableViewCell? {
+             guard let panel = settingsPanel() else { return nil }
+             guard let table = panel.subviews.first(where: { $0 is UITableView }) as? UITableView else { return nil }
+-            func scrollToTitleRow() {
+-                let rows = panel.modRowCensus
+-                guard let index = rows.firstIndex(where: { $0.title == title }) else { return }
+-                var remaining = index
+-                var section = 0
+-                while section < table.numberOfSections {
+-                    let count = table.numberOfRows(inSection: section)
+-                    if remaining < count {
+-                        table.scrollToRow(at: IndexPath(row: remaining, section: section), at: .middle, animated: false)
+-                        break
+-                    }
+-                    remaining -= count
+-                    section += 1
+-                }
+-            }
+-            scrollToTitleRow()
++            guard indexPath.section < table.numberOfSections,
++                  indexPath.row < table.numberOfRows(inSection: indexPath.section) else { return nil }
++            table.scrollToRow(at: indexPath, at: .middle, animated: false)
+             var cell: UITableViewCell?
+             _ = engine.settle(timeout: 2.0) {
+                 self.window?.layoutIfNeeded()
+                 panel.layoutIfNeeded()
+                 table.layoutIfNeeded()
+-                cell = table.visibleCells.first { self.allLabels(in: $0).contains(title) }
+-                if cell == nil { scrollToTitleRow() }
++                cell = table.cellForRow(at: indexPath)
++                if cell == nil { table.scrollToRow(at: indexPath, at: .middle, animated: false) }
+                 return cell != nil
+             }
+-            return cell
++            if let cell, self.allLabels(in: cell).contains(title) { return cell }
++            // 节内标题兜底（面板节序与注册表不一致时）。
++            return table.visibleCells.first {
++                table.indexPath(for: $0)?.section == indexPath.section && self.allLabels(in: $0).contains(title)
++            } ?? cell
+         }
+         func rowSwitch(_ cell: UITableViewCell) -> UISwitch? {
+             allSwitches(in: cell).first { !$0.isHidden }
+@@ -694,6 +688,8 @@ final class PinyinSnapshotCanvas: UIView {
+              "cdAddress": CrossDeviceStore.shared.pcAddress,
+              "cdAutoSend": "\(CrossDeviceStore.shared.autoSend)",
+              "modules": ModSwitch.Module.allCases.map { "\($0.rawValue)=\(ModSwitch.isEnabled($0) ? "on" : "off")" }.joined(separator: ","),
++             // 124: 译文语言动作只改目标语言，摘要须含之（否则恒 swallowed）。
++             "targetLang": BilingualStore.shared.targetLanguage,
+              "tools": ModToolStore.shared.orderedTools.map(\.id).joined(separator: ",")]
+         }
+         func slug(for section: ModSettingsSection, row: ModSettingsRow) -> String {
+@@ -734,17 +730,48 @@ final class PinyinSnapshotCanvas: UIView {
+         found.append("kb.kbsettings.toolbar.close")
+         engine.triple(id: "kb.kbsettings.toolbar.close", method: "hittested-control",
+                       frame: engine.windowFrame(of: panel.modCollapseButton), expectName: "settingsCloses",
+-                      tap: { engine.tapControl(panel.modCollapseButton) },
++                      // 124: 每轮现取面板（关后重开的面板实例可能已换，
++                      // 捕获旧实例按钮点按落空窗 miss）。
++                      tap: {
++                          guard let p = settingsPanel() else { return (false, [], "no-panel") }
++                          return engine.tapControl(p.modCollapseButton)
++                      },
+                       probe: { ["panel": self.keyboard.modVisiblePanelName] },
+                       expect: { _, a in a["panel"] != "mod-settings" },
+                       reset: { _ = settingsPanel() })
+ 
+         // 子面板通用普查：逐可见控件三连，探针为存储摘要 + 面板 AX。
+-        func censusPresentedSubpanel(prefix: String) {
++        // 124: 关面板类控件（collapse）排最后，且每轮按标识现取控件、
++        // 复位时子面板已被关则经 reopen 重开——此前 collapse 先测关掉
++        // 面板，后续控件引用全部落空窗（adjust 三项 miss 根因）。
++        func censusPresentedSubpanel(prefix: String, reopen: () -> Void) {
+             guard let presented = keyboard.modPresentedPanel, !(presented is ModSettingsPanelView) else { return }
+             _ = settlePresentedPanel(census: engine)
+             keyboard.layoutIfNeeded()
+-            let controls = collectVisibleControls(in: presented)
++            let panelKind = keyboard.modPanels.presentedKind
++            func resolveControl(identifier: String, kind: String, index: Int) -> UIControl? {
++                guard let current = keyboard.modPresentedPanel, !(current is ModSettingsPanelView) else { return nil }
++                let all = collectVisibleControls(in: current)
++                if !identifier.isEmpty, let hit = all.first(where: { $0.accessibilityIdentifier == identifier }) {
++                    return hit
++                }
++                let sameKind = all.filter {
++                    switch kind {
++                    case "segmented": return $0 is UISegmentedControl
++                    case "slider": return $0 is UISlider
++                    case "switch": return $0 is UISwitch
++                    case "field": return $0 is UITextField
++                    default: return $0 is UIButton
++                    }
++                }
++                return sameKind.indices.contains(index) ? sameKind[index] : sameKind.first
++            }
++            var controls = collectVisibleControls(in: presented)
++            controls.sort {
++                let aDismiss = ($0.accessibilityIdentifier ?? "").contains("collapse")
++                let bDismiss = ($1.accessibilityIdentifier ?? "").contains("collapse")
++                return !aDismiss && bDismiss
++            }
+             for (i, control) in controls.enumerated() {
+                 let identifier = control.accessibilityIdentifier ?? ""
+                 let kind: String
+@@ -755,13 +782,26 @@ final class PinyinSnapshotCanvas: UIView {
+                 case is UITextField: kind = "field"
+                 default: kind = "button"
+                 }
++                let kindIndex = controls[..<i].filter { candidate in
++                    switch kind {
++                    case "segmented": return candidate is UISegmentedControl
++                    case "slider": return candidate is UISlider
++                    case "switch": return candidate is UISwitch
++                    case "field": return candidate is UITextField
++                    default: return candidate is UIButton
++                    }
++                }.count
+                 let suffix = identifier.isEmpty ? "\(kind)-\(i)" : identifier.replacingOccurrences(of: "mod-", with: "")
+                 let id = "kb.kbsettings.\(prefix).\(suffix)"
+                 found.append(id)
+                 engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: control),
+                               expectName: "panelControlActs",
+                               tap: {
+-                                  if let seg = control as? UISegmentedControl {
++                                  // 124: 每轮现取控件（面板重开后实例已换）。
++                                  guard let live = resolveControl(identifier: identifier, kind: kind, index: kindIndex) else {
++                                      return (false, [], "control-gone")
++                                  }
++                                  if let seg = live as? UISegmentedControl {
+                                       return engine.tapControl(seg) { c in
+                                           if let s = c as? UISegmentedControl {
+                                               s.selectedSegmentIndex = (s.selectedSegmentIndex + 1) % max(s.numberOfSegments, 1)
+@@ -769,7 +809,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                           }
+                                       }
+                                   }
+-                                  if let slider = control as? UISlider {
++                                  if let slider = live as? UISlider {
+                                       return engine.tapControl(slider) { c in
+                                           if let s = c as? UISlider {
+                                               s.setValue(1.15, animated: false)
+@@ -778,7 +818,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                           }
+                                       }
+                                   }
+-                                  if let field = control as? UITextField {
++                                  if let field = live as? UITextField {
+                                       return engine.tapControl(field) { c in
+                                           if let f = c as? UITextField {
+                                               f.text = "192.168.1.8"
+@@ -786,7 +826,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                           }
+                                       }
+                                   }
+-                                  if let toggle = control as? UISwitch {
++                                  if let toggle = live as? UISwitch {
+                                       return engine.tapControl(toggle) { c in
+                                           if let s = c as? UISwitch {
+                                               s.isOn.toggle()
+@@ -794,7 +834,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                           }
+                                       }
+                                   }
+-                                  return engine.tapControl(control)
++                                  return engine.tapControl(live)
+                               },
+                               probe: {
+                                   var digest = storeDigest()
+@@ -806,31 +846,34 @@ final class PinyinSnapshotCanvas: UIView {
+                               },
+                               expect: { b, a in b != a },
+                               reset: {
+-                                  if let slider = control as? UISlider {
++                                  if let slider = resolveControl(identifier: identifier, kind: kind, index: kindIndex) as? UISlider {
+                                       slider.setValue(1.0, animated: false)
+                                       slider.sendActions(for: .valueChanged)
+                                       slider.sendActions(for: .touchUpInside)
+                                   }
+-                                  if self.keyboard.modPresentedPanel == nil || self.keyboard.modPresentedPanel is ModSettingsPanelView {
+-                                      _ = settingsPanel()
++                                  // 124: 子面板被本轮点按关闭时重开子面板
++                                  // （而非回设置面板），下一轮才有控件可点。
++                                  if self.keyboard.modPanels.presentedKind != panelKind {
++                                      reopen()
+                                   }
+                               })
+             }
+         }
+ 
+-        // 注册表逐节逐行。
+-        for section in ModSettingsRegistry.shared.sections {
+-            for row in section.rows() {
++        // 注册表逐节逐行（124: 带节/行索引供 IndexPath 定位）。
++        for (sIdx, section) in ModSettingsRegistry.shared.sections.enumerated() {
++            for (rIdx, row) in section.rows().enumerated() {
++                let ip = IndexPath(row: rIdx, section: sIdx)
+                 let sSlug = slug(for: section, row: row)
+                 switch row {
+                 case .moduleToggle(let module):
+                     let id = "kb.kbsettings.\(sSlug).module-\(section.id)-\(module.rawValue)"
+                     found.append(id)
+                     engine.triple(id: id, method: "hittested-control",
+-                                  frame: engine.windowFrame(of: locateRow(module.title) ?? keyboard),
++                                  frame: engine.windowFrame(of: locateRow(indexPath: ip, title: module.title) ?? keyboard),
+                                   expectName: "moduleToggleFlips",
+                                   tap: {
+-                                      guard let cell = locateRow(module.title), let toggle = rowSwitch(cell) else { return (false, [], "no-switch") }
++                                      guard let cell = locateRow(indexPath: ip, title: module.title), let toggle = rowSwitch(cell) else { return (false, [], "no-switch") }
+                                       return engine.tapControl(toggle) { c in
+                                           if let s = c as? UISwitch { s.isOn.toggle(); s.sendActions(for: .valueChanged) }
+                                       }
+@@ -838,7 +881,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                   probe: { ["on": "\(ModSwitch.isEnabled(module))"] },
+                                   expect: { b, a in b["on"] != a["on"] },
+                                   reset: {
+-                                      if let cell = locateRow(module.title), let toggle = rowSwitch(cell) {
++                                      if let cell = locateRow(indexPath: ip, title: module.title), let toggle = rowSwitch(cell) {
+                                           _ = engine.tapControl(toggle) { c in
+                                               if let s = c as? UISwitch { s.isOn.toggle(); s.sendActions(for: .valueChanged) }
+                                           }
+@@ -848,10 +891,10 @@ final class PinyinSnapshotCanvas: UIView {
+                     let id = "kb.kbsettings.toolbar.idle"
+                     found.append(id)
+                     engine.triple(id: id, method: "hittested-control",
+-                                  frame: engine.windowFrame(of: locateRow("空闲条带") ?? keyboard),
++                                  frame: engine.windowFrame(of: locateRow(indexPath: ip, title: "空闲条带") ?? keyboard),
+                                   expectName: "idleModeChanges",
+                                   tap: {
+-                                      guard let cell = locateRow("空闲条带"), let seg = rowSegmented(cell) else { return (false, [], "no-segmented") }
++                                      guard let cell = locateRow(indexPath: ip, title: "空闲条带"), let seg = rowSegmented(cell) else { return (false, [], "no-segmented") }
+                                       return engine.tapControl(seg) { c in
+                                           if let s = c as? UISegmentedControl { s.selectedSegmentIndex = 1; s.sendActions(for: .valueChanged) }
+                                       }
+@@ -859,7 +902,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                   probe: { ["idle": "\(ModToolStore.shared.idleMode)"] },
+                                   expect: { b, a in b["idle"] != a["idle"] },
+                                   reset: {
+-                                      if let cell = locateRow("空闲条带"), let seg = rowSegmented(cell) {
++                                      if let cell = locateRow(indexPath: ip, title: "空闲条带"), let seg = rowSegmented(cell) {
+                                           seg.selectedSegmentIndex = 0
+                                           seg.sendActions(for: .valueChanged)
+                                       }
+@@ -869,10 +912,10 @@ final class PinyinSnapshotCanvas: UIView {
+                     let visibilityId = "kb.kbsettings.toolbar.tool-\(toolId)-visibility"
+                     found.append(visibilityId)
+                     engine.triple(id: visibilityId, method: "hittested-control",
+-                                  frame: engine.windowFrame(of: locateRow(title) ?? keyboard),
++                                  frame: engine.windowFrame(of: locateRow(indexPath: ip, title: title) ?? keyboard),
+                                   expectName: "toolVisibilityFlips",
+                                   tap: {
+-                                      guard let cell = locateRow(title), let toggle = rowSwitch(cell) else { return (false, [], "no-switch") }
++                                      guard let cell = locateRow(indexPath: ip, title: title), let toggle = rowSwitch(cell) else { return (false, [], "no-switch") }
+                                       return engine.tapControl(toggle) { c in
+                                           if let s = c as? UISwitch { s.isOn.toggle(); s.sendActions(for: .valueChanged) }
+                                       }
+@@ -880,7 +923,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                   probe: { ["hidden": "\(ModToolStore.shared.isHidden(toolId))"] },
+                                   expect: { b, a in b["hidden"] != a["hidden"] },
+                                   reset: {
+-                                      if let cell = locateRow(title), let toggle = rowSwitch(cell) {
++                                      if let cell = locateRow(indexPath: ip, title: title), let toggle = rowSwitch(cell) {
+                                           _ = engine.tapControl(toggle) { c in
+                                               if let s = c as? UISwitch { s.isOn.toggle(); s.sendActions(for: .valueChanged) }
+                                           }
+@@ -889,11 +932,22 @@ final class PinyinSnapshotCanvas: UIView {
+                     for (moveIndex, moveName) in ["up", "down"].enumerated() {
+                         let id = "kb.kbsettings.toolbar.tool-\(toolId)-\(moveName)"
+                         found.append(id)
++                        // 124: 边界预置——工具在首/末位时对应方向移动是
++                        // 合法无操作，先反向移一格再测（probe 在 triple
++                        // 内取，预置不污染 before）。
++                        let orderNow = ModToolStore.shared.orderedTools.map(\.id)
++                        if let pos = orderNow.firstIndex(of: toolId),
++                           (moveIndex == 0 && pos == 0) || (moveIndex == 1 && pos == orderNow.count - 1),
++                           let cell = locateRow(indexPath: ip, title: title) {
++                            let buttons = rowButtons(cell)
++                            let prep = moveIndex == 0 ? 1 : 0
++                            if buttons.indices.contains(prep) { _ = engine.tapControl(buttons[prep]) }
++                        }
+                         engine.triple(id: id, method: "hittested-control",
+-                                      frame: engine.windowFrame(of: locateRow(title) ?? keyboard),
++                                      frame: engine.windowFrame(of: locateRow(indexPath: ip, title: title) ?? keyboard),
+                                       expectName: "toolOrderMoves",
+                                       tap: {
+-                                          guard let cell = locateRow(title) else { return (false, [], "no-row") }
++                                          guard let cell = locateRow(indexPath: ip, title: title) else { return (false, [], "no-row") }
+                                           let buttons = rowButtons(cell)
+                                           guard buttons.indices.contains(moveIndex) else { return (false, [], "no-move-button") }
+                                           return engine.tapControl(buttons[moveIndex])
+@@ -901,7 +955,7 @@ final class PinyinSnapshotCanvas: UIView {
+                                       probe: { ["order": ModToolStore.shared.orderedTools.map(\.id).joined(separator: ",")] },
+                                       expect: { b, a in b["order"] != a["order"] },
+                                       reset: {
+-                                          if let cell = locateRow(title) {
++                                          if let cell = locateRow(indexPath: ip, title: title) {
+                                               let buttons = rowButtons(cell)
+                                               let reverse = moveIndex == 0 ? 1 : 0
+                                               if buttons.indices.contains(reverse) { _ = engine.tapControl(buttons[reverse]) }
+@@ -912,20 +966,28 @@ final class PinyinSnapshotCanvas: UIView {
+                     let id = "kb.kbsettings.\(sSlug).action-\(actionId)"
+                     found.append(id)
+                     engine.triple(id: id, method: "hittested-control",
+-                                  frame: engine.windowFrame(of: locateRow(title) ?? keyboard),
++                                  frame: engine.windowFrame(of: locateRow(indexPath: ip, title: title) ?? keyboard),
+                                   expectName: "settingsActionActs",
+                                   tap: {
+-                                      guard let cell = locateRow(title) else { return (false, [], "no-row") }
++                                      guard let cell = locateRow(indexPath: ip, title: title) else { return (false, [], "no-row") }
+                                       guard let button = rowButtons(cell).first else { return (false, [], "no-action-button") }
+                                       return engine.tapControl(button)
+                                   },
+                                   probe: { storeDigest() },
+                                   expect: { b, a in b != a },
+-                                  reset: {})
++                                  // 124: 复位关子面板回设置面板——空复位使
++                                  // 下一轮 before 探针读到子面板态、点按
++                                  // 前后摘要相同（action-open succ=1 根因）。
++                                  reset: { closeModPanels(); _ = settingsPanel() })
+                     // 动作打开子面板时逐控件普查，随后关闭回设置面板。
+                     keyboard.layoutIfNeeded()
+                     if let presented = keyboard.modPresentedPanel, !(presented is ModSettingsPanelView) {
+-                        censusPresentedSubpanel(prefix: sSlug)
++                        censusPresentedSubpanel(prefix: sSlug, reopen: {
++                            guard let cell = locateRow(indexPath: ip, title: title),
++                                  let button = rowButtons(cell).first else { return }
++                            _ = engine.tapControl(button)
++                            _ = settlePresentedPanel(census: engine)
++                        })
+                         closeModPanels()
+                         _ = settingsPanel()
+                     }
+@@ -933,13 +995,13 @@ final class PinyinSnapshotCanvas: UIView {
+                     let id = "kb.kbsettings.\(sSlug).info-\(title)"
+                     found.append(id)
+                     engine.triple(id: id, method: "hittested-control",
+-                                  frame: engine.windowFrame(of: locateRow(title) ?? keyboard),
++                                  frame: engine.windowFrame(of: locateRow(indexPath: ip, title: title) ?? keyboard),
+                                   expectName: "infoRowVisible",
+                                   tap: {
+-                                      guard let cell = locateRow(title) else { return (false, [], "no-row") }
++                                      guard let cell = locateRow(indexPath: ip, title: title) else { return (false, [], "no-row") }
+                                       return engine.tapView(cell) {}
+                                   },
+-                                  probe: { ["title": self.allLabels(in: locateRow(title) ?? self.keyboard).contains(title) ? title : ""] },
++                                  probe: { ["title": self.allLabels(in: locateRow(indexPath: ip, title: title) ?? self.keyboard).contains(title) ? title : ""] },
+                                   expect: { _, a in a["title"] == title },
+                                   reset: {})
+                 }
+@@ -1894,16 +1956,40 @@ final class PinyinSnapshotCanvas: UIView {
+                       reset: { self.resetTyping() })
+         if ModSwitch.toolbar {
+             found.append("timing.toolbar-slow-600ms")
+-            resetTyping()
+-            target.insertText("x")
+-            keyboard.refreshStrip()
+-            keyboard.layoutIfNeeded()
+-            let settingsButton = keyboard.stripView.modToolbarOverlay.modToolButtons.first(where: { $0.id == "settings" })?.button
++            // 124: 工具行慢点按须先经 ensureToolbarVisible 走完整出现
++            // 路径（keyboardDidAppear + refreshStrip），并等 overlay 与
++            // settings 钮落定可见；此前只 insertText+refreshStrip 时
++            // overlay 会让位隐藏，slowTap 落点必然 miss。
++            func settledSettingsToolButton() -> UIButton? {
++                var button: UIButton?
++                _ = engine.settle(timeout: 2.5) {
++                    self.window?.layoutIfNeeded()
++                    self.keyboard.layoutIfNeeded()
++                    self.keyboard.stripView.layoutIfNeeded()
++                    let overlay = self.keyboard.stripView.modToolbarOverlay
++                    overlay.layoutIfNeeded()
++                    button = overlay.modToolButtons.first(where: { $0.id == "settings" })?.button
++                    guard let button else { return false }
++                    button.layoutIfNeeded()
++                    return !overlay.isHidden
++                        && overlay.alpha > 0.01
++                        && !button.isHidden
++                        && button.alpha > 0.01
++                        && button.window != nil
++                        && button.bounds.width > 1
++                        && button.bounds.height > 1
++                }
++                return button
++            }
++            ensureToolbarVisible()
++            let settingsButton = settledSettingsToolButton()
+             engine.triple(id: "timing.toolbar-slow-600ms", method: "hittested-control",
+                           frame: settingsButton.map { engine.windowFrame(of: $0) } ?? [0, 0, 0, 0],
+                           expectName: "slowTapOpensSettings",
+                           tap: {
+-                              guard let button = self.keyboard.stripView.modToolbarOverlay.modToolButtons.first(where: { $0.id == "settings" })?.button else { return (false, [], "no-settings-tool") }
++                              self.closeModPanels()
++                              self.ensureToolbarVisible()
++                              guard let button = settledSettingsToolButton() else { return (false, [], "no-settings-tool") }
+                               return engine.slowTapControl(button, hold: 0.6)
+                           },
+                           probe: { self.censusProbe() },
+@@ -3038,7 +3124,23 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["translate_hasLanguagePicker"] = pickerHit ? "true" : "false"
+         modFields["translate_languageCount"] = SentenceTranslator.pairs.count
+         modFields["translate_hasCollapse"] = census.hitCheckSettled(target: panel.modCollapseButton).ok ? "true" : "false"
+-        modFields["translate_hasInputArea"] = census.hitCheckSettled(target: panel.target.textView).ok ? "true" : "false"
++        // 124: PanelTextTarget.textView 按设计禁用用户交互（永不成为第一
++        // 响应者、由键盘引擎驱动编辑），window hitTest 必然落到容器而非
++        // textView 本身，不能用命中链证明输入区存在。改用几何存在性：
++        // 已挂窗、未隐藏、透明度可见、帧非零且与面板相交；功能面仍由
++        // 下方 modSetInput→结果/上屏门禁证明。
++        let inputView = panel.target.textView
++        _ = census.settleLayout(for: inputView)
++        let inputFrameInPanel = inputView.convert(inputView.bounds, to: panel)
++        let inputPresent = inputView.window != nil
++            && !inputView.isHidden
++            && inputView.alpha > 0.01
++            && inputFrameInPanel.width > 1
++            && inputFrameInPanel.height > 1
++            && panel.bounds.intersects(inputFrameInPanel)
++        modFields["translate_hasInputArea"] = inputPresent ? "true" : "false"
++        modFields["translate_inputFrame"] = census.windowFrame(of: inputView).map { String(format: "%.1f", $0) }.joined(separator: ",")
++        modFields["translate_inputInteractionEnabled"] = inputView.isUserInteractionEnabled ? "true" : "false"
+         panel.modSetInput("你好")
+         settlePanelResult(census, panel: panel)
+         let resultLabel = allLabels(in: panel).contains(panel.modResultText) && !panel.modResultText.isEmpty

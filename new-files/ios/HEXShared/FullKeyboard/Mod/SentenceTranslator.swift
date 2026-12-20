@@ -205,7 +205,10 @@ final class SentenceTranslator {
             joined = joined.replacingOccurrences(of: " \(punct)", with: punct)
         }
         joined = joined.replacingOccurrences(of: "( ", with: "(")
-        if let first = joined.first, first.isLetter {
+        // 126: 单词译文不首字母大写（面板上屏须与候选词典义一致，
+        // 你好→hello 而非 Hello）；多词整句仍句首大写。
+        let wordTokenCount = tokens.filter { $0.first?.isLetter == true }.count
+        if wordTokenCount >= 2, let first = joined.first, first.isLetter {
             joined = first.uppercased() + joined.dropFirst()
         }
         return (joined, missing)

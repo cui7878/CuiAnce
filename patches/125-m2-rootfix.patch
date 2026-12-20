@@ -1,0 +1,31 @@
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+PinyinGesture.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+PinyinGesture.swift
+index 019f5b8..fe8575b 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+PinyinGesture.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+PinyinGesture.swift
+@@ -186,11 +186,23 @@ extension FullKeyboardEngine {
+     func pinyinGestureIsCurrent() -> Bool {
+         guard let gesture = activePinyinGesture else { return true }
+         guard isPinyinMode else { return false }
+-        if let cancellation = gesture.cancellation,
+-           pinyin.isDisappearing || touchCancellationGeneration != cancellation { return false }
++        if pinyin.isDisappearing { return false }
++        // 125 (M2 root fix): a synchronous host write (applyPinyinUpdate,
++        // isUpdating) can re-enter layout, whose field sync cancels
++        // pinyin gestures and bumps touchCancellationGeneration. That
++        // bump is layout-induced, not a user cancellation: treating the
++        // in-flight gesture as stale made fieldAfterWrite drop the
++        // uncommitted remainder ("hao" after committing 你). During the
++        // write, ignore the generation mismatch but keep the document
++        // identity check below, so a real field change still fails.
++        let writeInFlight = pinyin.isUpdating
++        func generationStale() -> Bool {
++            gesture.cancellation.map { touchCancellationGeneration != $0 } ?? false
++        }
++        if generationStale(), !writeInFlight { return false }
+         let current = currentPinyinGestureField
+         syncPinyinField(current)
+-        if let cancellation = gesture.cancellation, touchCancellationGeneration != cancellation { return false }
++        if generationStale(), !writeInFlight { return false }
+         if let original = gesture.fieldIdentity, original === pinyinGestureFieldIdentity { return true }
+         if gesture.cancellation != nil { cancelPinyinGestures() }
+         return false
