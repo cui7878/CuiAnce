@@ -1,0 +1,54 @@
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -110,6 +110,12 @@
+     mkdir -p sim-shots
+     {
+       echo "build-error $(date -u +%FT%TZ) variant=${1:-unknown}"
++      echo "== stage-marker"
++      cat "$stage/stage-marker.txt" 2>/dev/null
++      echo "== stage listing"
++      ls -la "$stage" 2>/dev/null | head -30
++      echo "== xtrace tail"
++      tail -n 120 "$stage/xtrace.log" 2>/dev/null
+       for f in "$stage"/xcodebuild-*.log; do
+         [ -f "$f" ] || continue
+         echo "== $f errors"
+@@ -124,6 +130,12 @@
+   ) || true
+ }
+ 
++# 135: ERR trap 须 errtrace 才进函数；加阶段标记与 xtrace 定位失败命令。
++set -E
++stage_marker() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" >> "$stage/stage-marker.txt" 2>/dev/null || true; }
++exec 9>"$stage/xtrace.log" 2>/dev/null || true
++export BASH_XTRACEFD=9
++set -x
+ trap 'push_build_error trap' ERR
+ 
+ sign_variant() {
+@@ -159,6 +171,7 @@
+ }
+ 
+ package_variant() {
++  stage_marker "variant-start $1"
+   local variant="$1" bundle_prefix="$2" skip_asr="$3"
+   local archive="$stage/$variant.xcarchive"
+   "$scripts/wait-for-xcodebuild.sh"
+@@ -179,6 +192,7 @@
+     return 1
+   fi
+ 
++  stage_marker "archive-ok $variant"
+   local app="$archive/Products/Applications/HEX.app" keyboard="$archive/Products/Applications/HEX.app/PlugIns/HEXKeyboard.appex"
+   local version
+   version="$(plutil -extract CFBundleShortVersionString raw -o - "$app/Info.plist")"
+@@ -204,7 +218,9 @@
+   else
+     [[ ! -e "$keyboard/ZhASR" ]]
+   fi
++  stage_marker "checks-ok $variant"
+   sign_variant "$app" "$bundle_prefix"
++  stage_marker "signed $variant"
+ 
+   local ipa="HexPinyin-$version-$variant.ipa"
+   mkdir -p "$stage/Payload"
