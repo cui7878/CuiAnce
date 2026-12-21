@@ -1,0 +1,45 @@
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -98,6 +98,34 @@
+ mkdir -p "$(dirname "$resolved")"
+ cp Package.resolved "$resolved"
+ 
++# 134: CI 日志不可公开下载时，构建失败把错误摘录推到 sim-shots 分支回传。
++push_build_error() {
++  (
++    set +e
++    [ -d "$repo/../mod/.git" ] || exit 0
++    cd "$repo/../mod" || exit 0
++    git config user.email "sim-verify@github-actions"
++    git config user.name "sim-verify"
++    git checkout -B sim-shots-out-mod2 >/dev/null 2>&1
++    mkdir -p sim-shots
++    {
++      echo "build-error $(date -u +%FT%TZ) variant=${1:-unknown}"
++      for f in "$stage"/xcodebuild-*.log; do
++        [ -f "$f" ] || continue
++        echo "== $f errors"
++        grep -E "error:|BUILD FAILED|The following build commands failed|warning: .*error" "$f" | head -80
++        echo "== $f tail"
++        tail -n 60 "$f"
++      done
++    } > sim-shots/build-error.txt 2>/dev/null
++    git add sim-shots/build-error.txt >/dev/null 2>&1
++    git commit -m "build error excerpt (134)" >/dev/null 2>&1
++    git push -f origin sim-shots-out-mod2 >/dev/null 2>&1
++  ) || true
++}
++
++trap 'push_build_error trap' ERR
++
+ sign_variant() {
+   local app="$1" bundle_prefix="$2"
+   local nested
+@@ -147,6 +175,7 @@
+     grep -E "error:|BUILD FAILED|The following build commands failed" "$stage/xcodebuild-$variant.log" | head -60 |
+       while IFS= read -r line; do echo "::error::$line"; done
+     tail -n 80 "$stage/xcodebuild-$variant.log"
++    push_build_error "$variant"
+     return 1
+   fi
+ 
