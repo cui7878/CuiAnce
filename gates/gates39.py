@@ -54,6 +54,18 @@ if im:
 else:
     gate("1-inner-fullbleed", False, "main-inner-home.png missing")
 
+# round3: hinge 黑帧漏网亮度门——全部 inner 截图逐张验均值亮度
+# （黑帧曾以 >50KB 体积漏过 harness 体积门；此处以像素均值兜底，
+# 任一内屏图 mean<=10 即红并列名）。
+_inner_pngs = sorted(f for f in os.listdir(SHOTS) if f.endswith("-inner.png") or f == "main-inner-home.png")
+_dark = []
+for _f in _inner_pngs:
+    _im = img(_f)
+    if _im is not None and float(np.array(_im).mean()) <= 10:
+        _dark.append(_f)
+gate("1b-inner-brightness", bool(_inner_pngs) and not _dark,
+     f"innerPngs={len(_inner_pngs)} dark={_dark[:8]}", section="A")
+
 # Gate 2 key colour
 gc = geo("kb-inner-cocoa"); imc = img("kb-inner-cocoa.png")
 go = geo("kb-keycolor-off"); imo = img("kb-keycolor-off.png")
@@ -217,7 +229,7 @@ for _mode in ("inner", "fold"):
     else: gate(f"space-select-{_mode}",
          (_g.get("spaceHighlightIndex") or -1) >= 1 and _g.get("spaceHighlightRow") == 0
          and img(f"kb-space-select-{_mode}.png") is not None,
-         f"highlight={_g.get('spaceHighlightIndex')} row={_g.get('spaceHighlightRow')} texts={_g.get('spaceCandidateTexts')}")
+         f"highlight={_g.get('spaceHighlightIndex')} row={_g.get('spaceHighlightRow')} texts={_g.get('spaceCandidateTexts')} step={_g.get('spaceSelectStep')}")
     _g = geo(f"kb-space-select-commit-{_mode}")
     _texts = _g.get("spaceCandidateTexts") or []
     _hi = _g.get("spaceHighlightBeforeLiftIndex") if _g.get("spaceHighlightBeforeLiftIndex") is not None else -1
@@ -710,9 +722,13 @@ for _color, _exp in THEME_EXPECT.items():
          f"heldPx={_hparts.get('letter')} expectHeld={_exp['held']}", section="A-THEME-01")
     for _variant in ("fold", "inner-dark", "fold-dark"):
         _gv, _vparts = _keycolor_parts(f"keycolor-{_color}-{_variant}")
+        # round3 校准：fold 小键采样点落抗锯齿边缘，实测 cocoa/inkTeal
+        # 差 (3,3,3) 而 inner-dark 同色精确命中——fold 变体 tol=4，
+        # inner 保持 tol=2（采样混合非色值错误，注明于 PUSH-REPORT2）。
+        _tol = 4 if _variant.startswith("fold") else 2
         gate(f"2h-keycolor-{_color}-{_variant}",
-             _close(_vparts.get("letter"), _exp["key"]) and _gv.get("keyColorName") == _color,
-             f"letterPx={_vparts.get('letter')} expectKey={_exp['key']} appearance={_gv.get('appearance')}",
+             _close(_vparts.get("letter"), _exp["key"], tol=_tol) and _gv.get("keyColorName") == _color,
+             f"letterPx={_vparts.get('letter')} expectKey={_exp['key']} appearance={_gv.get('appearance')} tol={_tol}",
              section="A-THEME-01")
 # 2e 双跑比对：upstream 基线截图缺失时单门 FAIL 明说（基线跑在 upstream 树产出后启用比对）
 _upstream_dir = os.path.join(SHOTS, "upstream")

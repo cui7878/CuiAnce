@@ -1,0 +1,271 @@
+diff --git a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+index ce93c9e..7feac3a 100644
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -354,6 +354,8 @@ struct ContentView: View {
+             "settingsPathAfter": settingsPath.map(\.rawValue),
+             "settingsRegularWidth": horizontalSizeClass == .regular,
+         ]
++        // 131: 普查枚举调试字段（AX 物化/枚举计数，定位 items=0 用）。
++        for (key, value) in censusDebug { metadata[key] = value }
+         if let data = try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]),
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+             try? data.write(to: docs.appendingPathComponent("pinyin-snapshot.json"))
+@@ -388,6 +390,7 @@ struct ContentView: View {
+         if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first {
+             engine.rootView = window
+         }
++        var censusDebug: [String: Any] = [:]
+         if target == "onboarding" {
+             onboardingPage = .setup
+             try? await Task.sleep(for: .seconds(1.0))
+@@ -395,11 +398,11 @@ struct ContentView: View {
+         } else if target == "home" {
+             settingsPath = []
+             try? await Task.sleep(for: .seconds(0.8))
+-            await censusAxPage(engine: engine, pageName: "home", restore: { self.settingsPath = [] })
++            censusDebug = await censusAxPage(engine: engine, pageName: "home", restore: { self.settingsPath = [] })
+         } else if let page = SettingsPage(rawValue: target) {
+             settingsPath = [page]
+             try? await Task.sleep(for: .seconds(1.0))
+-            await censusAxPage(engine: engine, pageName: page.rawValue, restore: { self.settingsPath = [page] })
++            censusDebug = await censusAxPage(engine: engine, pageName: page.rawValue, restore: { self.settingsPath = [page] })
+         } else {
+             engine.recordMissing(id: "settings.\(target)", detail: "unknown census page")
+         }
+@@ -423,19 +426,37 @@ struct ContentView: View {
+     }
+ 
+     @MainActor
+-    private func censusAxPage(engine: CensusEngine, pageName: String, restore: @escaping () -> Void) async {
++    @discardableResult
++    private func censusAxPage(engine: CensusEngine, pageName: String, restore: @escaping () -> Void) async -> [String: Any] {
++        // 131: 触发 AX 树物化——SwiftUI 的 accessibilityElements 惰性
++        // 构建，进程内直读常为空集（主设置页普查 items=0 根因候选；
++        // transfer 页为 mod 自有页可捕获）。发 screenChanged/
++        // layoutChanged 通知迫使系统重建 AX 树后再枚举。
++        UIAccessibility.post(notification: .screenChanged, argument: nil)
++        UIAccessibility.post(notification: .layoutChanged, argument: nil)
+         // 124: 等页面真正落地再枚举——settingsPath 已切到目标页且窗内
+         // 出现非导航内容。旧实现固定 sleep 后立即枚举，内屏分栏时
+         // transfer 普查把侧栏导航行误记为 transfer 项、折叠时又常在
+         // 详情页 AX 物化前枚举到空集。
++        var landedOk = false
+         for _ in 0..<20 {
+             guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first else { break }
+             window.layoutIfNeeded()
+             let path = settingsPath.map(\.rawValue)
+             let landed = pageName == "home" ? path.isEmpty : path.last == pageName
+-            if landed && Self.hasSettingsPageContent(pageName: pageName, in: window) { break }
++            if landed && Self.hasSettingsPageContent(pageName: pageName, in: window) { landedOk = true; break }
+             try? await Task.sleep(for: .seconds(0.25))
+         }
++        var debug: [String: Any] = ["censusDebugLanded": landedOk]
++        if let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first {
++            let actionable = Self.collectAxElements(in: window)
++            let statics = Self.collectAxStaticTexts(in: window)
++            debug["censusDebugAxActionable"] = actionable.count
++            debug["censusDebugAxStatic"] = statics.count
++            debug["censusDebugGeoRows"] = Self.geoRows(in: window).count
++            debug["censusDebugFirstLabels"] = (actionable + statics).prefix(12).compactMap { $0.accessibilityLabel }
++            debug["censusDebugScroll"] = Self.largestScrollView(in: window).map { "\($0.contentSize.height)/\($0.bounds.height)" } ?? "none"
++        }
+ 
+         var signatureIds: [String: String] = [:]
+         var baseCounts: [String: Int] = [:]
+@@ -478,6 +499,21 @@ struct ContentView: View {
+                 newThisStep += 1
+                 await censusAxElement(engine: engine, id: id, label: label, restore: restore)
+             }
++            // 131: 可操作 AX 枚举不足时并入静态文本行（SwiftUI List 行
++            // 常以 staticText 暴露、控件在同行 AX 兄弟节点；激活走
++            // frame 中心点按回退）。行高 >=24 才算行候选，滤标题碎片。
++            if newThisStep < 3 {
++                for element in Self.collectAxStaticTexts(in: window) where !Self.isSettingsNavElement(pageName: pageName, element: element) {
++                    let label = element.accessibilityLabel ?? ""
++                    let frame = element.accessibilityFrame
++                    if label.isEmpty || frame.height < 24 { continue }
++                    let identifier = (element as? UIAccessibilityIdentification)?.accessibilityIdentifier ?? ""
++                    let signature = Self.settingsCensusSignature(label: label, identifier: identifier, frame: frame, in: window)
++                    guard let id = nextId(label: label, signature: signature) else { continue }
++                    newThisStep += 1
++                    await censusAxElement(engine: engine, id: id, label: label, restore: restore)
++                }
++            }
+             if newThisStep == 0 { noNewSteps += 1 } else { noNewSteps = 0 }
+             if noNewSteps >= 2 { break }
+             // 124: 滚最大滚动区 0.6 屏、至多 8 步（旧 firstScrollView
+@@ -490,6 +526,57 @@ struct ContentView: View {
+             try? await Task.sleep(for: .seconds(0.4))
+         }
+         restore()
++        return debug
++    }
++
++    /// 131: 静态文本 AX 枚举（与 collectAxElements 同路遍历，收
++    /// .staticText 标签元素；SwiftUI 行文本在此暴露）。
++    @MainActor
++    private static func collectAxStaticTexts(in root: UIView) -> [NSObject] {
++        var out: [NSObject] = []
++        var seen = Set<String>()
++        func consider(_ object: NSObject) {
++            guard object.accessibilityTraits.contains(.staticText),
++                  let label = object.accessibilityLabel, !label.isEmpty else { return }
++            let f = object.accessibilityFrame
++            guard f.width > 0, f.height > 0 else { return }
++            let key = "\(label)|\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width)),\(Int(f.height))"
++            if seen.insert(key).inserted { out.append(object) }
++        }
++        func walk(_ object: Any, depth: Int) {
++            guard depth < 24, let object = object as? NSObject else { return }
++            consider(object)
++            for child in object.accessibilityElements ?? [] { walk(child, depth: depth + 1) }
++            let count = object.accessibilityElementCount()
++            if count != NSNotFound, count > 0, count < 512 {
++                for i in 0..<count {
++                    if let child = object.accessibilityElement(at: i) { walk(child, depth: depth + 1) }
++                }
++            }
++            if let view = object as? UIView {
++                for sub in view.subviews { walk(sub, depth: depth + 1) }
++            }
++        }
++        walk(root, depth: 0)
++        return out
++    }
++
++    /// 131: frame 中心点按回退——hitTest 链上找 UIControl 触发或
++    /// AX 元素激活（静态行激活路径）。
++    @MainActor
++    private static func geoActivateAt(point: CGPoint, in window: UIView) -> Bool {
++        var view = window.hitTest(point, with: nil)
++        while let current = view {
++            if let control = current as? UIControl {
++                control.sendActions(for: .touchUpInside)
++                return true
++            }
++            if current.accessibilityTraits.contains(.button) || current.accessibilityTraits.contains(.link) {
++                return current.accessibilityActivate()
++            }
++            view = current.superview
++        }
++        return false
+     }
+ 
+     @MainActor
+@@ -577,7 +664,15 @@ struct ContentView: View {
+             let beforePath = settingsPath.map(\.rawValue).joined(separator: "/")
+             let beforeLabel = element?.accessibilityLabel ?? label
+             let toggleLike = beforeValue == "1" || beforeValue == "0" || (geoRow?.control is UISwitch)
+-            let activated = element?.accessibilityActivate() ?? Self.geoActivate(label: label, in: window)
++            var activated = element?.accessibilityActivate() ?? Self.geoActivate(label: label, in: window)
++            // 131: 静态行 AX 激活常返回 false——frame 中心点按回退
++            // （hitTest 链触发同行控件/导航）。
++            if !activated, let element {
++                let f = element.accessibilityFrame
++                if f.width > 0, f.height > 0 {
++                    activated = Self.geoActivateAt(point: CGPoint(x: f.midX, y: f.midY), in: window)
++                }
++            }
+             try? await Task.sleep(for: .seconds(0.35))
+             let afterPath = settingsPath.map(\.rawValue).joined(separator: "/")
+             let after = Self.findAxElement(label: label, in: window)
+@@ -761,7 +856,9 @@ struct ContentView: View {
+ 
+     @MainActor
+     private static func findAxElement(label: String, in root: UIView) -> NSObject? {
++        // 131: 静态文本行亦可定位（激活走 frame 点按回退）。
+         collectAxElements(in: root).first { ($0.accessibilityLabel ?? "") == label }
++            ?? collectAxStaticTexts(in: root).first { ($0.accessibilityLabel ?? "") == label }
+     }
+ 
+     @MainActor
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index e9e4e70..f8cc6ad 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -1026,11 +1026,26 @@ final class PinyinSnapshotCanvas: UIView {
+             FoldFormStore.shared.setType(.t9, for: form)
+         }
+         keyboard.layoutIfNeeded()
+-        _ = engine.settle(timeout: 2.0) { self.keyboard.layoutIfNeeded(); return self.keyboard.modT9Active }
++        // 131: T9 激活须等到键钮真正落窗可点（旧 settle 只看
++        // modT9Active 且忽略结果，T9 视图未激活时 findView 仍能找到
++        // 隐藏钮，点按全落全键盘 plane——hitChain 实证）。激活失败
++        // 如实记 missing，不伪造 miss。
++        let t9Ready = engine.settle(timeout: 4.0) {
++            self.keyboard.setNeedsLayout()
++            self.keyboard.layoutIfNeeded()
++            guard self.keyboard.modT9Active else { return false }
++            guard let b = self.findView(identifier: "mod-t9-key-6", in: self.keyboard) as? UIButton else { return false }
++            return b.window != nil && !b.isHidden && b.frame.width > 0
++        }
+         keyboard.layoutIfNeeded()
++        if !t9Ready {
++            engine.recordMissing(id: "kb.t9.activation", detail: "t9 layout did not activate (modT9Active=\(keyboard.modT9Active))")
++        }
+         resetTyping()
+         func t9Button(_ identifier: String) -> UIButton? {
+-            findView(identifier: identifier, in: keyboard) as? UIButton
++            guard let b = findView(identifier: identifier, in: keyboard) as? UIButton,
++                  b.window != nil, !b.isHidden else { return nil }
++            return b
+         }
+         for digit in 1...9 {
+             let id = "kb.t9.key.\(digit)"
+@@ -1632,6 +1647,14 @@ final class PinyinSnapshotCanvas: UIView {
+         // 捕获的 panel/按钮引用已脱窗（no-window 全 miss 根因）；每次
+         // 点按前经此现取落窗面板并等网格 cell 落定。
+         func currentEmojiPanel() -> EmojiPanelView? {
++            // 131: search 三连后处于 emoji 搜索态（plane 复现、面板
++            // 隐藏），旧现取只查 window 非 nil 就返回隐藏面板，后续
++            // category/cell 点按全落 plane（hitChain 实证）。先退出
++            // 搜索态，并要求面板可见且 plane 隐藏才算落定。
++            if keyboard.routedTarget.isSearching {
++                keyboard.endEmojiSearch()
++                keyboard.layoutIfNeeded()
++            }
+             if keyboard.emojiPanel == nil || keyboard.emojiPanel?.window == nil {
+                 closePanels()
+                 if let key = keyboard.engine.layout.key(.emoji) {
+@@ -1640,11 +1663,12 @@ final class PinyinSnapshotCanvas: UIView {
+                 keyboard.layoutIfNeeded()
+             }
+             _ = engine.settle(timeout: 3.0) {
+-                guard let panel = self.keyboard.emojiPanel, panel.window != nil else { return false }
++                guard let panel = self.keyboard.emojiPanel, panel.window != nil, !panel.isHidden else { return false }
+                 panel.layoutIfNeeded()
+                 panel.modGrid.layoutIfNeeded()
+                 return panel.modCategoryBar.subviews.contains { $0.frame.width > 0 }
+                     && !panel.modGrid.visibleCells.isEmpty
++                    && self.keyboard.plane.isHidden
+             }
+             keyboard.layoutIfNeeded()
+             return keyboard.emojiPanel
+@@ -1757,14 +1781,24 @@ final class PinyinSnapshotCanvas: UIView {
+             found.append("kb.voice.cancel")
+             engine.triple(id: "kb.voice.cancel", method: "hittested-control", frame: engine.windowFrame(of: rec.modCancelButton),
+                           expectName: "recordingCancels",
+-                          tap: { engine.tapControl(rec.modCancelButton) },
++                          // 131: 场景 setup 的 Hex 键模拟会武装 custom-key
++                          // mark，首点被 consumeCustomKeyMarkBeforeAction
++                          // 吞掉（swallowed 根因）；真实触摸的 touchDown
++                          // 不武装该 mark，点按前先清 mark 对齐真实路径。
++                          tap: {
++                              _ = self.keyboard.engine.consumeCustomKeyMarkBeforeAction()
++                              return engine.tapControl(self.keyboard.recordingPanel?.modCancelButton ?? rec.modCancelButton)
++                          },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in a["recording"] == "false" },
+                           reset: { self.runVoiceScene(preview: false, words: true); self.keyboard.layoutIfNeeded() })
+             found.append("kb.voice.done")
+             engine.triple(id: "kb.voice.done", method: "hittested-control", frame: engine.windowFrame(of: rec.modDoneButton),
+                           expectName: "recordingFinishes",
+-                          tap: { engine.tapControl(rec.modDoneButton) },
++                          tap: {
++                              _ = self.keyboard.engine.consumeCustomKeyMarkBeforeAction()
++                              return engine.tapControl(self.keyboard.recordingPanel?.modDoneButton ?? rec.modDoneButton)
++                          },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in a["recording"] == "false" },
+                           reset: { self.runVoiceScene(preview: false, words: true); self.keyboard.layoutIfNeeded() })

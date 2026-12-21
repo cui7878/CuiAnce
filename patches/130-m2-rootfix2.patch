@@ -1,0 +1,57 @@
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
+index a05c527..d32c36a 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+Pinyin.swift
+@@ -407,6 +407,13 @@ extension FullKeyboardEngine {
+         ) -> PinyinPunctuationField? {
+             guard pinyin.markUpdate == markUpdate else { return nil }
+             if pinyinGestureIsCurrent(), let current = pinyinLayoutField?.document { return current }
++            // 130: the layout field can be transiently nil mid-rebuild
++            // while the gesture is still current for the same document;
++            // fall back to the gesture's document instead of clearing
++            // the composition (and its uncommitted remainder).
++            if pinyinGestureIsCurrent(), let gestureDocument = activePinyinGesture?.field?.document {
++                return gestureDocument
++            }
+             if let makeMark, pinyin.isDisappearing, pinyin.pendingRelease?.markUpdate == markUpdate,
+                let current = currentPinyinGestureField, current.allowsComposition, current.document.follows(field) {
+                 // The host already has this preedit. Lifecycle cleanup may settle it in the
+diff --git a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+PinyinGesture.swift b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+PinyinGesture.swift
+index fe8575b..a410d81 100644
+--- a/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+PinyinGesture.swift
++++ b/ios/HEXShared/FullKeyboard/Engine/FullKeyboardEngine+PinyinGesture.swift
+@@ -73,6 +73,17 @@ extension FullKeyboardEngine {
+     func updatePinyinLayoutField(_ current: PinyinGestureField?) -> PinyinGestureField? {
+         let previous = pinyinLayoutField
+         guard let current else {
++            // 130 (M2 root fix 2): a layout rebuild mid-write can make the
++            // field lookup transiently nil (proxy unavailable while the
++            // strip relayouts on the inner screen). Dropping the identity
++            // object here made pinyinGestureIsCurrent fail its identity
++            // check inside fieldAfterWrite, which then cleared the whole
++            // composition and lost the uncommitted remainder ("hao" after
++            // committing 你） even though the layout generation never
++            // changed (merged geo: generationAtTap == generationAfter).
++            // Keep the previous identity during a write; a real field
++            // loss still clears on the next non-write sync.
++            if pinyin.isUpdating { return previous }
+             pinyinGestureFieldIdentity = nil
+             return previous
+         }
+@@ -203,6 +214,16 @@ extension FullKeyboardEngine {
+         let current = currentPinyinGestureField
+         syncPinyinField(current)
+         if generationStale(), !writeInFlight { return false }
++        // 130: during a write, identity-object replacement by a layout
++        // rebuild (route/allowsComposition flip, transient nil) is not a
++        // field change when the document identity is unchanged; the
++        // object-identity check below would drop the remainder. Accept
++        // same-document (or transient-nil) fields while the write that
++        // caused the rebuild is still in flight.
++        if writeInFlight, let gestureField = gesture.field {
++            if current == nil { return true }
++            if let current, current.document.identity == gestureField.document.identity { return true }
++        }
+         if let original = gesture.fieldIdentity, original === pinyinGestureFieldIdentity { return true }
+         if gesture.cancellation != nil { cancelPinyinGestures() }
+         return false

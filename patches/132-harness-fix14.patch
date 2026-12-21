@@ -1,0 +1,111 @@
+diff --git a/ios/HEXMobile/PinyinSnapshotStage.swift b/ios/HEXMobile/PinyinSnapshotStage.swift
+index f8cc6ad..2312373 100644
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -2863,16 +2863,29 @@ final class PinyinSnapshotCanvas: UIView {
+     /// 深下滑上屏译文。产品下滑即选词（无常驻英文行高亮态），row geo
+     /// 记录选词落点行（0=中文行，1=译文行），见回传字段来源表。
+     private func runSpaceSelect(commit: Bool, english: Bool) {
++        // 132: 分段落盘定位崩溃步——每步写 spaceSelectStep 并强制
++        // writeGeometry（sceneComplete=false 的中间快照 gates 不采信，
++        // 但崩溃后 geo 文件保留最后一步标记）。
++        func step(_ name: String) {
++            modFields["spaceSelectStep"] = name
++            writeGeometry(scale: sheet.transform.a)
++        }
++        step("start")
+         let census = makeCensus(surface: "m4567-space", baseline: false)
+         resetTyping()
++        step("reset")
+         type("nihao")
+         keyboard.layoutIfNeeded()
++        step("typed")
+         settleTranslations(census)
++        step("translations")
+         let texts = keyboard.stripView.modCandidateScroll.modCandidateTexts
+         let translations = keyboard.stripView.modCandidateScroll.modCandidateTranslations
+         modFields["spaceCandidateTexts"] = texts
+         modFields["spaceCandidateTranslations"] = translations
++        step("candidatesRead")
+         let highlight = spaceSlide(dx: 30, dy: 0)
++        step("slid")
+         modFields["spaceHighlightIndex"] = highlight ?? -1
+         modFields["spaceSelect_highlightAfterSlide"] = highlight ?? -1
+         if !commit && !english {
+@@ -2883,15 +2896,18 @@ final class PinyinSnapshotCanvas: UIView {
+         modFields["spaceHighlightBeforeLiftIndex"] = highlight ?? -1
+         if english {
+             _ = spaceSlideContinue(dx: 30, dy: 60)
++            step("continuedEn")
+             modFields["spaceHighlightRow"] = 1
+             modFields["spaceHighlightBeforeLiftRow"] = 1
+             spaceLift(dx: 30, dy: 60)
+         } else {
+             _ = spaceSlideContinue(dx: 30, dy: 30)
++            step("continued")
+             modFields["spaceHighlightRow"] = 0
+             modFields["spaceHighlightBeforeLiftRow"] = 0
+             spaceLift(dx: 30, dy: 30)
+         }
++        step("lifted")
+         modFields["spaceSelect_field"] = target.text
+     }
+ 
+diff --git a/ios/HEXShared/Pinyin/PinyinCandidates.swift b/ios/HEXShared/Pinyin/PinyinCandidates.swift
+index 6b80d60..bea1106 100644
+--- a/ios/HEXShared/Pinyin/PinyinCandidates.swift
++++ b/ios/HEXShared/Pinyin/PinyinCandidates.swift
+@@ -43,7 +43,12 @@ struct PinyinCandidates: Equatable {
+     }
+ 
+     func conversion(at index: Int) -> PinyinCandidate {
+-        let text = index < labels.count ? labels[index] : pages.labels[index - labels.count]
++        // 132: 候选集在高亮与提交间收缩时旧下标越界曾可崩溃
++        // （space-select 崩溃候选根因之一）；越界返回空文案候选，
++        // 调用方的 revision/showsConversion 守卫仍决定是否提交。
++        let pageIndex = index - labels.count
++        let text = index < labels.count ? labels[index]
++            : (pageIndex >= 0 && pageIndex < pages.labels.count ? pages.labels[pageIndex] : "")
+         return PinyinCandidate(action: source.action(at: index), text: text)
+     }
+ 
+diff --git a/pinyin/scripts/package.sh b/pinyin/scripts/package.sh
+index 07a5dea..eee0c9b 100755
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -396,7 +396,16 @@ printf 'Packages and source: %s\n' "$dist"
+         else
+           run_to 30 xcrun simctl io "$UDID" screenshot "$SHOTS/$file" || echo "screenshot timeout $file"
+         fi
+-        if [ "$(stat -f%z "$SHOTS/$file" 2>/dev/null || echo 0)" -ge 50000 ]; then return 0; fi
++        # 132: 黑帧判定加亮度校验（纯黑/近黑 PNG 可 >50KB 漏过旧
++        # 体积门，如 main-inner-home 缺失场次）；PIL 不可用时回退体积门。
++        if [ "$(stat -f%z "$SHOTS/$file" 2>/dev/null || echo 0)" -ge 50000 ]; then
++          if python3 -c 'import sys; from PIL import Image; im=Image.open(sys.argv[1]).convert("L"); px=list(im.resize((32,32)).getdata()); sys.exit(0 if sum(px)/len(px) >= 8 else 1)' "$SHOTS/$file" 2>/dev/null; then
++            return 0
++          elif ! python3 -c 'import PIL' 2>/dev/null; then
++            return 0
++          fi
++          echo "shoot $file: dark frame by brightness (attempt $((attempt+1)))"
++        fi
+         attempt=$((attempt+1))
+         echo "shoot $file: black frame (attempt $attempt); re-pose + relaunch"
+         POSE=""
+@@ -937,6 +946,17 @@ PYEOF
+   sim_rc=$?
+   if [ "$sim_rc" -eq 0 ]; then sim_status="OK"; fi
+   echo "sim-verify rc=$sim_rc status=$sim_status"
++  # 132: 崩溃日志回收——space-select 等场景 App 崩溃时此前只有
++  # “geo 缺失”证据；把模拟器 CrashReporter 的 .ips 与最近系统日志
++  # 摘录带回 shots（纯文本数据，本地只解析不执行）。
++  crash_dir="$repo/../sim-shots/crash-reports"
++  mkdir -p "$crash_dir"
++  for d in "$HOME/Library/Developer/CoreSimulator/Devices/$UDID/data/Library/Logs/CrashReporter" \
++           "$HOME/Library/Logs/DiagnosticReports"; do
++    [ -d "$d" ] && find "$d" -name '*.ips' -newer "$sim_log" -exec cp {} "$crash_dir/" \; 2>/dev/null
++  done
++  xcrun simctl spawn "$UDID" log show --last 30m --predicate 'process == "HEX" OR process == "HEXMobile"' --style compact > "$crash_dir/simlog-excerpt.txt" 2>/dev/null || true
++  ls "$crash_dir" | head -20
+   grep -E "error:|BUILD FAILED|The following build commands failed" "$sim_log" | head -60 |
+     while IFS= read -r line; do echo "::error::sim-verify $line"; done
+   tail -n 40 "$sim_log"

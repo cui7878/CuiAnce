@@ -40,3 +40,6 @@
 127-harness-fix11.patch
 128-harness-fix12.patch
 129-harness-fix13.patch
+130-m2-rootfix2.patch
+131-census-fix3.patch
+132-harness-fix14.patch
