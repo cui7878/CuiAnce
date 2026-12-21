@@ -1,0 +1,22 @@
+diff -ruN a/ios/HEXMobile/ContentView.swift b/ios/HEXMobile/ContentView.swift
+--- a/ios/HEXMobile/ContentView.swift	2026-12-21 00:43:40.557446991 +0000
++++ b/ios/HEXMobile/ContentView.swift	2026-12-21 00:43:40.559263018 +0000
+@@ -354,8 +354,6 @@
+             "settingsPathAfter": settingsPath.map(\.rawValue),
+             "settingsRegularWidth": horizontalSizeClass == .regular,
+         ]
+-        // 131: 普查枚举调试字段（AX 物化/枚举计数，定位 items=0 用）。
+-        for (key, value) in censusDebug { metadata[key] = value }
+         if let data = try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]),
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+             try? data.write(to: docs.appendingPathComponent("pinyin-snapshot.json"))
+@@ -419,6 +417,9 @@
+             "settingsRegularWidth": horizontalSizeClass == .regular,
+         ]
+         metadata["fieldText"] = ""
++        // 133: 普查枚举调试字段并入普查 metadata（131 误写进 tap
++        // fixture 的 let metadata 且 censusDebug 不在该作用域，编译失败）。
++        for (key, value) in censusDebug { metadata[key] = value }
+         if let data = try? JSONSerialization.data(withJSONObject: metadata, options: [.sortedKeys]),
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+             try? data.write(to: docs.appendingPathComponent("pinyin-snapshot.json"))
