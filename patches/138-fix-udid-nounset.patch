@@ -1,0 +1,15 @@
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -1048,6 +1048,12 @@
+   # 摘录带回 shots（纯文本数据，本地只解析不执行）。
+   crash_dir="$repo/../sim-shots/crash-reports"
+   mkdir -p "$crash_dir"
++  # 138: UDID 只在 sim 内层子 shell 里赋值，外层引用在 nounset 下
++  # 致命退出（r3 起 Build Lite 在 sim 块尾失败根因）；外层自取 UDID。
++  UDID="${UDID:-}"
++  if [ -z "$UDID" ]; then
++    UDID=$(xcrun simctl list devices available 2>/dev/null | grep -i "duo" | head -n 1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/' || true)
++  fi
+   for d in "$HOME/Library/Developer/CoreSimulator/Devices/$UDID/data/Library/Logs/CrashReporter" \
+            "$HOME/Library/Logs/DiagnosticReports"; do
+     [ -d "$d" ] && find "$d" -name '*.ips' -newer "$sim_log" -exec cp {} "$crash_dir/" \; 2>/dev/null

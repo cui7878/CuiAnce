@@ -48,3 +48,4 @@
 135-build-diag2.patch
 136-build-diag3.patch
 137-build-diag4.patch
+138-fix-udid-nounset.patch
