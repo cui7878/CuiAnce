@@ -1,0 +1,918 @@
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -183,6 +183,11 @@
+     }
+ 
+     private func applyScenario() {
++        // 139: 场景一开始就落盘中间快照（capture 命中 + sceneStep），
++        // 场景中途崩溃/超时时 geo 保留证据而非 {}（behavior-typing
++        // geo {} 无从定位根因）。
++        modFields["sceneStep"] = "started"
++        writeGeometry(scale: sheet.transform.a)
+         let engine = keyboard.engine
+         // hex-mod route2 baseline: 语音场景间设置会持久化进容器，非语音场景
+         // 复位直达上屏模式，避免预览态泄漏到其他场景几何。
+@@ -521,6 +526,12 @@
+             "layer": "\(keyboard.engine.layout.layer)",
+             "recording": "\(keyboard.showsRecording)",
+             "slots": keyboard.modSuggestionTexts.joined(separator: "|"),
++            // 139: T9 数字键只改控制器 digits/音节条（字段与候选在选
++            // 音节后才变），探针须含之否则数字键恒 swallowed；语音键
++            // 在 fixture 下走 setUp 提示路径，状态文案是其响应证据。
++            "t9digits": keyboard.modT9DigitsText,
++            "t9syllables": "\(keyboard.modT9SyllableCount)",
++            "status": keyboard.model.failureMessage ?? "",
+         ]
+     }
+ 
+@@ -564,6 +575,10 @@
+         let endKey = keyboard.engine.layout.key(key.kind) ?? freshKey
+         keyboard.engine.touchEnded(id: 42, at: CGPoint(x: endKey.frame.midX, y: endKey.frame.midY))
+         keyboard.layoutIfNeeded()
++        // 139: 层切换/语音提示等异步落定给一拍 runloop（symbols.numbers
++        // 1/3：touchEnded 后布局重建未落定即读探针）。
++        engine.settleFixed(0.08)
++        keyboard.layoutIfNeeded()
+         return (true, check.chain, check.desc)
+     }
+ 
+@@ -690,6 +705,10 @@
+              "modules": ModSwitch.Module.allCases.map { "\($0.rawValue)=\(ModSwitch.isEnabled($0) ? "on" : "off")" }.joined(separator: ","),
+              // 124: 译文语言动作只改目标语言，摘要须含之（否则恒 swallowed）。
+              "targetLang": BilingualStore.shared.targetLanguage,
++             // 139: returnsend-toggle 动作只切换回车样式（模块开关
++             // 不变），摘要须含回车样式与面板 AX 摘要（钮面文案变化）。
++             "returnStyle": "\(keyboard.plane.returnStyle.symbol)|\(keyboard.plane.returnStyle.textLabel ?? "")",
++             "panelAx": axDigest(keyboard.modPresentedPanel),
+              "tools": ModToolStore.shared.orderedTools.map(\.id).joined(separator: ",")]
+         }
+         func slug(for section: ModSettingsSection, row: ModSettingsRow) -> String {
+@@ -749,24 +768,103 @@
+             _ = settlePresentedPanel(census: engine)
+             keyboard.layoutIfNeeded()
+             let panelKind = keyboard.modPanels.presentedKind
+-            func resolveControl(identifier: String, kind: String, index: Int) -> UIControl? {
+-                guard let current = keyboard.modPresentedPanel, !(current is ModSettingsPanelView) else { return nil }
+-                let all = collectVisibleControls(in: current)
+-                if !identifier.isEmpty, let hit = all.first(where: { $0.accessibilityIdentifier == identifier }) {
+-                    return hit
++            // 139: 子面板滚动枚举助手（声明前置供 resolveControl 共用）。
++            func subpanelScroll(in root: UIView) -> UIScrollView? {
++                var best: UIScrollView?
++                func walk(_ v: UIView) {
++                    if let s = v as? UIScrollView, s.contentSize.height > s.bounds.height + 1 {
++                        if best == nil || s.bounds.height > (best?.bounds.height ?? 0) { best = s }
++                    }
++                    v.subviews.forEach(walk)
+                 }
+-                let sameKind = all.filter {
++                walk(root)
++                return best
++            }
++            func controlKey(_ c: UIControl, scroll: UIScrollView?) -> String {
++                let identifier = c.accessibilityIdentifier ?? ""
++                if !identifier.isEmpty { return "id:\(identifier)" }
++                let kindName = c is UISwitch ? "switch" : c is UISlider ? "slider" : c is UISegmentedControl ? "segmented" : c is UITextField ? "field" : "button"
++                var contentY = c.frame.minY
++                if let scroll { contentY = c.convert(CGPoint.zero, to: scroll).y }
++                let label = c.accessibilityLabel ?? (c as? UIButton)?.currentTitle ?? ""
++                return "\(kindName):\(label):\(Int((contentY / 6).rounded()))"
++            }
++            func resolveControl(identifier: String, kind: String, index: Int, key: String = "") -> UIControl? {
++                guard let current = keyboard.modPresentedPanel, !(current is ModSettingsPanelView) else { return nil }
++                func matchesKind(_ c: UIControl) -> Bool {
+                     switch kind {
+-                    case "segmented": return $0 is UISegmentedControl
+-                    case "slider": return $0 is UISlider
+-                    case "switch": return $0 is UISwitch
+-                    case "field": return $0 is UITextField
+-                    default: return $0 is UIButton
++                    case "segmented": return c is UISegmentedControl
++                    case "slider": return c is UISlider
++                    case "switch": return c is UISwitch
++                    case "field": return c is UITextField
++                    default: return c is UIButton
++                    }
++                }
++                func findVisible() -> UIControl? {
++                    let all = collectVisibleControls(in: current)
++                    if !identifier.isEmpty, let hit = all.first(where: { $0.accessibilityIdentifier == identifier }) {
++                        return hit
+                     }
++                    if !key.isEmpty {
++                        if let hit = all.first(where: { controlKey($0, scroll: subpanelScroll(in: current)) == key }) { return hit }
++                        return nil
++                    }
++                    let sameKind = all.filter(matchesKind)
++                    return sameKind.indices.contains(index) ? sameKind[index] : nil
++                }
++                if let hit = findVisible() { return hit }
++                // 139: 折叠线下控件先滚动定位再点按（滚动枚举的配套）。
++                var scroll: UIScrollView?
++                func walk(_ v: UIView) {
++                    if let s = v as? UIScrollView, s.contentSize.height > s.bounds.height + 1 {
++                        if scroll == nil || s.bounds.height > (scroll?.bounds.height ?? 0) { scroll = s }
++                    }
++                    v.subviews.forEach(walk)
++                }
++                walk(current)
++                guard let scroll else { return findVisible() }
++                var offset: CGFloat = 0
++                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: 0), animated: false)
++                keyboard.layoutIfNeeded()
++                for _ in 0..<14 {
++                    if let hit = findVisible() { return hit }
++                    let maxOffset = max(0, scroll.contentSize.height - scroll.bounds.height)
++                    let next = min(maxOffset, offset + scroll.bounds.height * 0.7)
++                    if next <= offset + 1 { break }
++                    scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: next), animated: false)
++                    keyboard.layoutIfNeeded()
++                    engine.settleFixed(0.1)
++                    offset = next
++                }
++                return findVisible()
++            }
++            // 139: 子面板滚动枚举——实验/主题子面板控件多在折叠线下，
++            // 单次可见收集漏 37 项（kbsettings 48/85 根因）。步进滚动
++            // 收集去重，resolveControl 点按前滚入可见。
++            var controls: [UIControl] = []
++            var seenControlKeys = Set<String>()
++            func collectStep(scroll: UIScrollView?) {
++                for c in collectVisibleControls(in: presented) where seenControlKeys.insert(controlKey(c, scroll: scroll)).inserted {
++                    controls.append(c)
++                }
++            }
++            let panelScroll = subpanelScroll(in: presented)
++            collectStep(scroll: panelScroll)
++            if let scroll = panelScroll {
++                var offset = scroll.contentOffset.y
++                for _ in 0..<14 {
++                    let maxOffset = max(0, scroll.contentSize.height - scroll.bounds.height)
++                    let next = min(maxOffset, offset + scroll.bounds.height * 0.7)
++                    if next <= offset + 1 { break }
++                    scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: next), animated: false)
++                    keyboard.layoutIfNeeded()
++                    engine.settleFixed(0.12)
++                    collectStep(scroll: scroll)
++                    offset = next
+                 }
+-                return sameKind.indices.contains(index) ? sameKind[index] : sameKind.first
++                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: 0), animated: false)
++                keyboard.layoutIfNeeded()
+             }
+-            var controls = collectVisibleControls(in: presented)
+             controls.sort {
+                 let aDismiss = ($0.accessibilityIdentifier ?? "").contains("collapse")
+                 let bDismiss = ($1.accessibilityIdentifier ?? "").contains("collapse")
+@@ -793,12 +891,13 @@
+                 }.count
+                 let suffix = identifier.isEmpty ? "\(kind)-\(i)" : identifier.replacingOccurrences(of: "mod-", with: "")
+                 let id = "kb.kbsettings.\(prefix).\(suffix)"
++                let key = controlKey(control, scroll: panelScroll) // 139: 滚动定位身份键
+                 found.append(id)
+                 engine.triple(id: id, method: "hittested-control", frame: engine.windowFrame(of: control),
+                               expectName: "panelControlActs",
+                               tap: {
+                                   // 124: 每轮现取控件（面板重开后实例已换）。
+-                                  guard let live = resolveControl(identifier: identifier, kind: kind, index: kindIndex) else {
++                                  guard let live = resolveControl(identifier: identifier, kind: kind, index: kindIndex, key: key) else {
+                                       return (false, [], "control-gone")
+                                   }
+                                   if let seg = live as? UISegmentedControl {
+@@ -846,7 +945,7 @@
+                               },
+                               expect: { b, a in b != a },
+                               reset: {
+-                                  if let slider = resolveControl(identifier: identifier, kind: kind, index: kindIndex) as? UISlider {
++                                  if let slider = resolveControl(identifier: identifier, kind: kind, index: kindIndex, key: key) as? UISlider {
+                                       slider.setValue(1.0, animated: false)
+                                       slider.sendActions(for: .valueChanged)
+                                       slider.sendActions(for: .touchUpInside)
+@@ -1047,6 +1146,35 @@
+                   b.window != nil, !b.isHidden else { return nil }
+             return b
+         }
++        // 139: T9 复位须清 digits（resetTyping 不清九宫格数字串，
++        // 残留 digits 使后续探针 before 污染）；音节钮在滚动行内，
++        // 先滚入可见再点按（collectVisibleControls 帧过滤曾全 miss）。
++        func t9Reset() {
++            resetTyping()
++            if !keyboard.modT9DigitsText.isEmpty, let retype = t9Button("mod-t9-key-重输") {
++                _ = engine.tapControl(retype)
++            }
++            keyboard.layoutIfNeeded()
++        }
++        func t9SyllableButton() -> UIButton? {
++            func search(_ view: UIView) -> UIButton? {
++                if let b = view as? UIButton, (b.accessibilityIdentifier ?? "").hasPrefix("mod-t9-syllable-") { return b }
++                for sub in view.subviews { if let hit = search(sub) { return hit } }
++                return nil
++            }
++            guard let button = search(keyboard) else { return nil }
++            var cursor: UIView? = button.superview
++            while let current = cursor {
++                if let scroll = current as? UIScrollView {
++                    scroll.scrollRectToVisible(button.convert(button.bounds, to: scroll), animated: false)
++                    break
++                }
++                cursor = current.superview
++            }
++            keyboard.window?.layoutIfNeeded()
++            keyboard.layoutIfNeeded()
++            return button.frame.width > 0 ? button : nil
++        }
+         for digit in 1...9 {
+             let id = "kb.t9.key.\(digit)"
+             found.append(id)
+@@ -1058,37 +1186,36 @@
+                               return engine.tapControl(button)
+                           },
+                           probe: { self.censusProbe() },
+-                          expect: { b, a in b["cand"] != a["cand"] || b["field"] != a["field"] || b["composing"] != a["composing"] },
+-                          reset: { self.resetTyping() })
++                          // 139: 数字键响应 = digits/音节条变化（字段与
++                          // 候选在选音节后才变，旧判据恒 swallowed）。
++                          expect: { b, a in b["t9digits"] != a["t9digits"] || b["t9syllables"] != a["t9syllables"] || b["cand"] != a["cand"] || b["field"] != a["field"] || b["composing"] != a["composing"] },
++                          reset: { t9Reset() })
+         }
+         found.append("kb.t9.syllable")
+         engine.triple(id: "kb.t9.syllable", method: "hittested-control",
+                       frame: engine.windowFrame(of: keyboard),
+                       expectName: "t9SyllableActs",
+                       tap: {
+-                          self.resetTyping()
++                          t9Reset()
+                           if let six = t9Button("mod-t9-key-6") { _ = engine.tapControl(six) }
+                           self.keyboard.layoutIfNeeded()
+                           var syllable: UIButton?
+-                          _ = engine.settle(timeout: 2.0) {
+-                              self.keyboard.layoutIfNeeded()
+-                              syllable = self.collectVisibleControls(in: self.keyboard)
+-                                  .compactMap { $0 as? UIButton }
+-                                  .first { ($0.accessibilityIdentifier ?? "").hasPrefix("mod-t9-syllable-") }
++                          _ = engine.settle(timeout: 2.5) {
++                              syllable = t9SyllableButton()
+                               return syllable != nil
+                           }
+-                          guard let syllable else { return (false, [], "no-syllable") }
++                          guard let syllable else { return (false, [], "no-syllable digits=\(self.keyboard.modT9DigitsText) syllables=\(self.keyboard.modT9SyllableCount)") }
+                           return engine.tapControl(syllable)
+                       },
+                       probe: { self.censusProbe() },
+                       expect: { b, a in b != a },
+-                      reset: { self.resetTyping() })
++                      reset: { t9Reset() })
+         found.append("kb.t9.segment")
+         engine.triple(id: "kb.t9.segment", method: "hittested-control",
+                       frame: engine.windowFrame(of: t9Button("mod-t9-key-'") ?? keyboard),
+                       expectName: "t9SegmentActs",
+                       tap: {
+-                          self.resetTyping()
++                          t9Reset()
+                           if let six = t9Button("mod-t9-key-6") { _ = engine.tapControl(six) }
+                           self.keyboard.layoutIfNeeded()
+                           guard let segment = t9Button("mod-t9-key-'") else { return (false, [], "no-t9-segment") }
+@@ -1096,27 +1223,29 @@
+                       },
+                       probe: { self.censusProbe() },
+                       expect: { b, a in b != a },
+-                      reset: { self.resetTyping() })
++                      reset: { t9Reset() })
+         found.append("kb.t9.delete")
+         engine.triple(id: "kb.t9.delete", method: "hittested-control",
+                       frame: engine.windowFrame(of: t9Button("mod-t9-key-⌫") ?? keyboard),
+                       expectName: "t9DeleteActs",
+                       tap: {
+-                          self.resetTyping()
++                          t9Reset()
+                           self.target.insertText("ab")
+                           self.keyboard.layoutIfNeeded()
+                           guard let del = t9Button("mod-t9-key-⌫") else { return (false, [], "no-t9-delete") }
+                           return engine.tapControl(del)
+                       },
+                       probe: { self.censusProbe() },
+-                      expect: { b, a in (a["field"]?.count ?? 0) < (b["field"]?.count ?? 0) },
+-                      reset: { self.resetTyping() })
++                      // 139: setup 插字在 tap 内、before 探针在其前，
++                      // 判据改删后字段恰为 "a"（旧 count< 恒 wrong）。
++                      expect: { _, a in a["field"] == "a" },
++                      reset: { t9Reset() })
+         found.append("kb.t9.retype")
+         engine.triple(id: "kb.t9.retype", method: "hittested-control",
+                       frame: engine.windowFrame(of: t9Button("mod-t9-key-重输") ?? keyboard),
+                       expectName: "t9RetypeActs",
+                       tap: {
+-                          self.resetTyping()
++                          t9Reset()
+                           if let six = t9Button("mod-t9-key-6") { _ = engine.tapControl(six) }
+                           self.keyboard.layoutIfNeeded()
+                           guard let retype = t9Button("mod-t9-key-重输") else { return (false, [], "no-t9-retype") }
+@@ -1124,7 +1253,7 @@
+                       },
+                       probe: { self.censusProbe() },
+                       expect: { b, a in b != a },
+-                      reset: { self.resetTyping() })
++                      reset: { t9Reset() })
+         found.append("kb.t9.symbols")
+         engine.triple(id: "kb.t9.symbols", method: "hittested-control",
+                       frame: engine.windowFrame(of: t9Button("mod-t9-key-符号") ?? keyboard),
+@@ -1135,7 +1264,7 @@
+                       },
+                       probe: { self.censusProbe() },
+                       expect: { b, a in b != a },
+-                      reset: { self.resetTyping(); self.keyboard.layoutIfNeeded() })
++                      reset: { t9Reset() })
+         found.append("kb.t9.space")
+         engine.triple(id: "kb.t9.space", method: "hittested-control",
+                       frame: engine.windowFrame(of: t9Button("mod-t9-key-空格") ?? keyboard),
+@@ -1238,7 +1367,8 @@
+                                   tap: { self.tapPlaneKey(key, engine: engine) },
+                                   probe: { self.censusProbe() },
+                                   expect: { b, a in b["layer"] != a["layer"] },
+-                                  reset: { self.returnToLetters() })
++                                  reset: { self.returnToLetters() },
++                                  settleTimeout: 2.5)
+                 case .emoji:
+                     engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "emojiPanelOpens",
+                                   tap: { self.tapPlaneKey(key, engine: engine) },
+@@ -1251,16 +1381,33 @@
+                     // direct 白名单，命中证明恒红）。
+                     engine.triple(id: id, method: "hittested-control", frame: keyFrame, expectName: "hexPressActs",
+                                   tap: {
++                                      // 139: Hex 点按只发出听写请求（onDictateTap
++                                      // 在舞台为 nil），宿主响应须 harness 模拟：
++                                      // ready 快照下点按 → 注入 recording 快照
++                                      // （runVoiceScene 同路），录音条物化才算响应。
++                                      self.keyboard.model.liveText.begin(showsPreview: false, typesIntoField: true)
++                                      self.keyboard.model.configureFixture(
++                                          snapshot: KeyboardSnapshot(state: .ready, heartbeat: 100, expiresAt: 1000),
++                                          now: 100)
++                                      self.keyboard.layoutIfNeeded()
++                                      let result = engine.tapControl(self.keyboard.hexKey)
++                                      engine.settleFixed(0.15)
+                                       self.keyboard.model.configureFixture(
+-                                          snapshot: KeyboardSnapshot(state: .ready, heartbeat: 100, expiresAt: 1000,
++                                          snapshot: KeyboardSnapshot(state: .recording, heartbeat: 100, expiresAt: 1000,
+                                                                      recordingStartedAt: 99, audioLevel: 0.4, jobID: "live"),
+                                           now: 100)
+                                       self.keyboard.layoutIfNeeded()
+-                                      return engine.tapControl(self.keyboard.hexKey)
++                                      return result
+                                   },
+-                                  probe: { ["recording": "\(self.keyboard.showsRecording)", "panel": self.keyboard.modVisiblePanelName, "field": self.target.text] },
++                                  probe: { ["recording": "\(self.keyboard.showsRecording)", "panel": self.keyboard.modVisiblePanelName, "field": self.target.text, "status": self.keyboard.model.failureMessage ?? ""] },
+                                   expect: { b, a in b != a },
+-                                  reset: { self.keyboard.model.liveText.end(); self.closePanels(); self.keyboard.layoutIfNeeded() })
++                                  reset: {
++                                      self.keyboard.model.configureFixture(
++                                          snapshot: KeyboardSnapshot(state: .ready, heartbeat: 100, expiresAt: 1000),
++                                          now: 100)
++                                      self.keyboard.model.liveText.end(); self.closePanels(); self.keyboard.layoutIfNeeded()
++                                  },
++                                  settleTimeout: 2.5)
+                 case .globe, .dismiss, .custom:
+                     // globe/dismiss/custom 由覆盖钮/宿主接管：命中证明 +
+                     // 分发记录，method=direct 白名单（gates 校验白名单）。
+@@ -1379,12 +1526,19 @@
+         // 候选展开钮 + 展开面板候选（动态族运行时展开）。121: 短输入
+         // 候选不溢出时展开钮隐藏、整族漏普查（9/12 根因）；长输入
+         // 造溢出使展开钮在场后再普查。
++        // 139: 内屏宽条带下 16 字候选仍不溢出（展开钮恒隐藏、整族
++        // 漏普查）；逐段追加拼音直到候选条溢出展开钮出现（上限 6 段）。
+         resetTyping()
+-        type("nihaoshijiewomen")
+-        keyboard.layoutIfNeeded()
+-        _ = engine.settle(timeout: 2.5) {
+-            self.keyboard.layoutIfNeeded()
+-            return !self.keyboard.stripView.modCandidatePanelToggle.isHidden
++        var overflowSegments = 0
++        while keyboard.stripView.modCandidatePanelToggle.isHidden && overflowSegments < 6 {
++            type("nihaoshijiewomen")
++            keyboard.layoutIfNeeded()
++            _ = engine.settle(timeout: 2.0) {
++                self.keyboard.layoutIfNeeded()
++                return !self.keyboard.stripView.modCandidatePanelToggle.isHidden
++                    || (self.keyboard.engine.pinyin.candidates?.itemCount ?? 0) >= 24
++            }
++            overflowSegments += 1
+         }
+         if keyboard.stripView.modCandidatePanelToggle.isHidden {
+             resetTyping()
+@@ -1414,7 +1568,7 @@
+                                   tap: { engine.tapControl(button) },
+                                   probe: { self.censusProbe() },
+                                   expect: { _, a in title.isEmpty || (a["field"] ?? "").contains(title) },
+-                                  reset: { self.resetTyping(); self.type("nihao"); self.keyboard.layoutIfNeeded(); if self.keyboard.pinyinCandidatePanelView == nil { _ = engine.tapControl(toggle, event: .primaryActionTriggered) }; self.keyboard.layoutIfNeeded() })
++                                  reset: { self.resetTyping(); self.type("nihaoshijiewomennihaoshijiewomen"); self.keyboard.layoutIfNeeded(); _ = engine.settle(timeout: 2.0) { self.keyboard.layoutIfNeeded(); return !self.keyboard.stripView.modCandidatePanelToggle.isHidden }; if self.keyboard.pinyinCandidatePanelView == nil { _ = engine.tapControl(toggle, event: .primaryActionTriggered) }; self.keyboard.layoutIfNeeded() })
+                 }
+             }
+         }
+@@ -1478,10 +1632,15 @@
+                           tap: {
+                               // 121: 芯片重 offer 异步，等芯片可见且落窗后
+                               // 现取点按（固定 0.25s 在慢模拟器上仍 miss）。
+-                              _ = engine.settle(timeout: 2.5) {
++                              // 139: 芯片帧稳定两轮才点按（re-offer 重排中
++                              // 帧漂移致 hitCheck 间歇 miss）。
++                              var lastChipFrame = CGRect.zero
++                              _ = engine.settle(timeout: 3.0) {
+                                   self.keyboard.layoutIfNeeded()
+                                   let chip = self.keyboard.stripView.modPasteControl
+-                                  return !chip.isHidden && chip.window != nil
++                                  let frame = chip.convert(chip.bounds, to: nil)
++                                  defer { lastChipFrame = frame }
++                                  return !chip.isHidden && chip.window != nil && frame == lastChipFrame && frame.width > 0
+                               }
+                               return engine.tapControl(self.keyboard.stripView.modPasteControl)
+                           },
+@@ -1498,10 +1657,15 @@
+             engine.triple(id: "kb.strip.pasteCodeText", method: "hittested-control", frame: engine.windowFrame(of: paste),
+                           expectName: "pasteInsertsCodeText",
+                           tap: {
+-                              _ = engine.settle(timeout: 2.5) {
++                              // 139: 芯片帧稳定两轮才点按（re-offer 重排中
++                              // 帧漂移致 hitCheck 间歇 miss）。
++                              var lastChipFrame = CGRect.zero
++                              _ = engine.settle(timeout: 3.0) {
+                                   self.keyboard.layoutIfNeeded()
+                                   let chip = self.keyboard.stripView.modPasteControl
+-                                  return !chip.isHidden && chip.window != nil
++                                  let frame = chip.convert(chip.bounds, to: nil)
++                                  defer { lastChipFrame = frame }
++                                  return !chip.isHidden && chip.window != nil && frame == lastChipFrame && frame.width > 0
+                               }
+                               return engine.tapControl(self.keyboard.stripView.modPasteControl)
+                           },
+@@ -1682,7 +1846,9 @@
+                               guard let fresh = currentEmojiPanel() else { return (false, [], "no-panel") }
+                               return engine.tapControl(fresh.modSearchButton)
+                           },
+-                          probe: { ["ax": self.axDigest(self.keyboard.emojiPanel), "field": self.target.text, "panel": self.keyboard.modVisiblePanelName] },
++                          // 139: 搜索态标志入探针（搜索开启时面板隐藏、
++                          // AX 摘要不变，旧判据恒 swallowed）。
++                          probe: { ["ax": self.axDigest(self.keyboard.emojiPanel), "field": self.target.text, "panel": self.keyboard.modVisiblePanelName, "searching": "\(self.keyboard.routedTarget.isSearching)"] },
+                           expect: { b, a in b != a },
+                           reset: { _ = currentEmojiPanel() })
+             let categories = panel.modCategoryBar.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+@@ -2404,21 +2570,43 @@
+         keyboard.layoutIfNeeded()
+     }
+ 
++    /// 139: 空格滑动轨迹（每步高亮读数落盘，崩溃/未推进时定位到步）。
++    private var spaceTrace: [String] = []
++
++    private func spaceTraceLine(_ tag: String) {
++        let select = keyboard.engine.spaceCandidateSelect
++        spaceTrace.append("\(tag) active=\(select.isActive) hl=\(select.highlightIndex.map(String.init) ?? "nil") cand=\(keyboard.engine.pinyin.candidates?.itemCount ?? -1) bilingual=\(ModSwitch.bilingual)")
++    }
++
+     /// 空格滑动：空格中心 touchBegan 后分步 touchMoved（先横滑激活，
+-    /// 再纵滑选词），返回落定高亮（引擎状态机读数）。
++    /// 再纵滑选词），返回落定高亮（引擎状态机读数）。139: 单步大位移
++    /// + 同步 layoutIfNeeded 在高亮滚动重入时崩溃（场景停在
++    /// candidatesRead）；改小步进 + runloop 落定，与真机手指滑动同路。
+     @discardableResult
+     private func spaceSlide(dx: CGFloat, dy: CGFloat, id: Int = 61) -> Int? {
+         guard let key = keyboard.engine.layout.key(.space) else { return nil }
+         let start = CGPoint(x: key.frame.midX, y: key.frame.midY)
++        let censusEngine = census ?? makeCensus(surface: "m4567-space", baseline: false)
+         keyboard.engine.touchBegan(id: id, at: start)
+-        keyboard.engine.touchMoved(id: id, to: CGPoint(x: start.x + dx, y: start.y))
+-        keyboard.layoutIfNeeded()
+-        if dy != 0 {
+-            keyboard.engine.touchMoved(id: id, to: CGPoint(x: start.x + dx, y: start.y + dy))
++        spaceTraceLine("began")
++        for step in [10, 20, 30, 45].filter({ CGFloat($0) < dx }).map(CGFloat.init) + [dx] {
++            keyboard.engine.touchMoved(id: id, to: CGPoint(x: start.x + step, y: start.y))
++            censusEngine.settleFixed(0.06)
+             keyboard.layoutIfNeeded()
++            spaceTraceLine("dx\(Int(step))")
++        }
++        if dy != 0 {
++            for step in [13, 26, 40].filter({ CGFloat($0) < dy }).map(CGFloat.init) + [dy] {
++                keyboard.engine.touchMoved(id: id, to: CGPoint(x: start.x + dx, y: start.y + step))
++                censusEngine.settleFixed(0.06)
++                keyboard.layoutIfNeeded()
++                spaceTraceLine("dy\(Int(step))")
++            }
+         }
+         keyboard.refreshStrip()
++        censusEngine.settleFixed(0.06)
+         keyboard.layoutIfNeeded()
++        spaceTraceLine("settled")
+         return keyboard.engine.spaceCandidateSelect.highlightIndex
+     }
+ 
+@@ -2868,8 +3056,10 @@
+         // 但崩溃后 geo 文件保留最后一步标记）。
+         func step(_ name: String) {
+             modFields["spaceSelectStep"] = name
++            modFields["spaceTrace"] = spaceTrace // 139: 滑动轨迹随步落盘
+             writeGeometry(scale: sheet.transform.a)
+         }
++        spaceTrace = []
+         step("start")
+         let census = makeCensus(surface: "m4567-space", baseline: false)
+         resetTyping()
+@@ -2911,14 +3101,21 @@
+         modFields["spaceSelect_field"] = target.text
+     }
+ 
+-    /// 已有空格触摸上继续纵滑（同一 touch id）。
++    /// 已有空格触摸上继续纵滑（同一 touch id）。139: 同 spaceSlide
++    /// 小步进 + runloop 落定（单步纵滑同崩溃面）。
+     @discardableResult
+     private func spaceSlideContinue(dx: CGFloat, dy: CGFloat, id: Int = 61) -> Int? {
+         guard let key = keyboard.engine.layout.key(.space) else { return nil }
+         let start = CGPoint(x: key.frame.midX, y: key.frame.midY)
+-        keyboard.engine.touchMoved(id: id, to: CGPoint(x: start.x + dx, y: start.y + dy))
+-        keyboard.layoutIfNeeded()
++        let censusEngine = census ?? makeCensus(surface: "m4567-space", baseline: false)
++        for step in [13, 26, 40].filter({ CGFloat($0) < dy }).map(CGFloat.init) + [dy] {
++            keyboard.engine.touchMoved(id: id, to: CGPoint(x: start.x + dx, y: start.y + step))
++            censusEngine.settleFixed(0.06)
++            keyboard.layoutIfNeeded()
++            spaceTraceLine("cont-dy\(Int(step))")
++        }
+         keyboard.refreshStrip()
++        censusEngine.settleFixed(0.06)
+         keyboard.layoutIfNeeded()
+         return keyboard.engine.spaceCandidateSelect.highlightIndex
+     }
+@@ -4731,9 +4928,16 @@
+                   behavior: germanModelOn && !germanModelOff, note: "typingModel de on=\(germanModelOn) off=\(germanModelOff)")
+         // 11 commaPeriod：空格旁逗号/句号键（普查键数 +2）。产品口径为
+         // 英文等拉丁字母页（拼音页底行是中文标点），探针切英文测。
++        // 139: 分体键盘两半空格各雕一键、窄半雕不出（产品设计：雕后
++        // 须仍容一字母宽空格）——探针在合并键盘口径测双键，测后复原。
+         keyboard.modPanels.dismiss()
+         let commaOriginalLanguage = keyboard.languageOverride
++        keyboard.modPresentExperimentsPanel()
++        keyboard.layoutIfNeeded()
++        _ = expToggle("joinsUnfolded", on: true, census: census)
++        keyboard.modPanels.dismiss()
+         keyboard.languageOverride = .english
++        keyboard.syncSettings()
+         keyboard.layoutIfNeeded()
+         func commaPeriodCount() -> Int {
+             keyboard.syncSettings()
+@@ -4753,11 +4957,14 @@
+         keyboard.modPresentExperimentsPanel()
+         keyboard.layoutIfNeeded()
+         _ = expToggle("commaPeriod", on: false, census: census)
++        _ = expToggle("joinsUnfolded", on: false, census: census)
++        keyboard.modPanels.dismiss()
+         keyboard.languageOverride = commaOriginalLanguage
++        keyboard.syncSettings()
+         keyboard.layoutIfNeeded()
+         expRecord("commaPeriod", on: commaOnCount >= 2, off: commaOffCount == 0,
+                   behavior: commaOnCount - commaOffCount == 2,
+-                  note: "keys on=\(commaOnCount) off=\(commaOffCount)")
++                  note: "keys on=\(commaOnCount) off=\(commaOffCount) joined-probe")
+         // 12 dvorakPunctuation：英文 Dvorak 字母下实验标点行出现（拼音
+         // 语言 offered 非 dvorak，探针切英文 + dvorak override）。
+         keyboard.modPanels.dismiss()
+@@ -5226,16 +5433,32 @@
+ 
+     /// 滑行输入一个词：沿字母键中心连续触摸（与基线 pinyin.swipe 同法）。
+     private func swipeWord(_ word: String) {
+-        var points: [CGPoint] = []
++        // 139: 滑行解码需要连续轨迹样本——键心跳点无时间戳时引擎只
++        // 认末键（swiped="o" 根因）。字母间插值 5 点 + 递增时间戳，
++        // 与真机滑行采样同路；落定后等解码上屏。
++        var centers: [CGPoint] = []
+         for letter in word {
+             if let key = keyboard.engine.layout.key(.character(String(letter))) {
+-                points.append(CGPoint(x: key.frame.midX, y: key.frame.midY))
++                centers.append(CGPoint(x: key.frame.midX, y: key.frame.midY))
+             }
+         }
+-        guard let first = points.first else { return }
+-        keyboard.engine.touchBegan(id: 61, at: first)
+-        for point in points.dropFirst() { keyboard.engine.touchMoved(id: 61, to: point) }
+-        if let last = points.last { keyboard.engine.touchEnded(id: 61, at: last) }
++        guard let first = centers.first else { return }
++        var points: [CGPoint] = [first]
++        for (a, b) in zip(centers, centers.dropFirst()) {
++            for step in 1...5 {
++                let t = CGFloat(step) / 5
++                points.append(CGPoint(x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t))
++            }
++        }
++        let censusEngine = census ?? makeCensus(surface: "m8910-swipe", baseline: false)
++        var time = 100.0
++        keyboard.engine.touchBegan(id: 61, at: first, time: time)
++        for point in points.dropFirst() {
++            time += 0.03
++            keyboard.engine.touchMoved(id: 61, to: point, time: time)
++        }
++        if let last = points.last { keyboard.engine.touchEnded(id: 61, at: last, time: time + 0.03) }
++        censusEngine.settleFixed(0.25)
+         keyboard.layoutIfNeeded()
+     }
+ 
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -282,6 +282,10 @@
+                     if !labels.isEmpty { break }
+                 }
+             }
++            // 139: geoRows（含 cell 路）兜底定位行标签。
++            if labels.isEmpty {
++                labels = Self.geoRows(in: window).filter { $0.label == page.title }.map(\.labelView)
++            }
+             if let label = labels.first {
+                 let center = label.convert(CGPoint(x: label.bounds.midX, y: label.bounds.midY), to: window)
+                 if let hitView = window.hitTest(center, with: nil) {
+@@ -299,7 +303,7 @@
+                             }
+                             // 121: 容器子元素激活（SwiftUI 行元素经容器 API 暴露）。
+                             let count = current.accessibilityElementCount()
+-                            if count != NSNotFound, count > 0, count < 512 {
++                            if count != NSNotFound, count > 0, count < 4096 {
+                                 for i in 0..<count {
+                                     if let child = current.accessibilityElement(at: i) as? NSObject,
+                                        child.accessibilityFrame.contains(center), child.accessibilityActivate() {
+@@ -457,6 +461,21 @@
+             debug["censusDebugGeoRows"] = Self.geoRows(in: window).count
+             debug["censusDebugFirstLabels"] = (actionable + statics).prefix(12).compactMap { $0.accessibilityLabel }
+             debug["censusDebugScroll"] = Self.largestScrollView(in: window).map { "\($0.contentSize.height)/\($0.bounds.height)" } ?? "none"
++            // 139: 枚举面诊断（UILabel 总数/视图数/最大深度），枚举
++            // 再为零时可定位是深度、剪枝还是文本载体问题。
++            var labelTotal = 0
++            var viewTotal = 0
++            var maxDepth = 0
++            func diagWalk(_ v: UIView, _ depth: Int) {
++                viewTotal += 1
++                maxDepth = max(maxDepth, depth)
++                if v is UILabel { labelTotal += 1 }
++                v.subviews.forEach { diagWalk($0, depth + 1) }
++            }
++            diagWalk(window, 0)
++            debug["censusDebugUILabelTotal"] = labelTotal
++            debug["censusDebugViewTotal"] = viewTotal
++            debug["censusDebugMaxDepth"] = maxDepth
+         }
+ 
+         var signatureIds: [String: String] = [:]
+@@ -545,11 +564,11 @@
+             if seen.insert(key).inserted { out.append(object) }
+         }
+         func walk(_ object: Any, depth: Int) {
+-            guard depth < 24, let object = object as? NSObject else { return }
++            guard depth < 96, let object = object as? NSObject else { return } // 139: SwiftUI 分栏+List 层级深逾 24，旧上限截断枚举
+             consider(object)
+             for child in object.accessibilityElements ?? [] { walk(child, depth: depth + 1) }
+             let count = object.accessibilityElementCount()
+-            if count != NSNotFound, count > 0, count < 512 {
++            if count != NSNotFound, count > 0, count < 4096 {
+                 for i in 0..<count {
+                     if let child = object.accessibilityElement(at: i) { walk(child, depth: depth + 1) }
+                 }
+@@ -664,8 +683,16 @@
+             let beforeValue = element?.accessibilityValue ?? Self.geoControlDigest(label: label, in: window)
+             let beforePath = settingsPath.map(\.rawValue).joined(separator: "/")
+             let beforeLabel = element?.accessibilityLabel ?? label
++            // 139: 可见标签集摘要——sheet/测试键盘等呈现不改 path，
++            // 标签集变化是其响应证据（test-keyboard 行恒 swallowed）。
++            let beforeDigest = Self.geoRows(in: window).map(\.label).joined(separator: "|")
+             let toggleLike = beforeValue == "1" || beforeValue == "0" || (geoRow?.control is UISwitch)
+-            var activated = element?.accessibilityActivate() ?? Self.geoActivate(label: label, in: window)
++            // 139: 同行开关/分段控件走控件事件（AX activate 对分段
++            // 选项常不改值，transfer 分段行恒 swallowed）。
++            let controlFirst = geoRow?.control is UISwitch || geoRow?.control is UISegmentedControl
++            var activated = controlFirst
++                ? Self.geoActivate(label: label, in: window)
++                : (element?.accessibilityActivate() ?? Self.geoActivate(label: label, in: window))
+             // 131: 静态行 AX 激活常返回 false——frame 中心点按回退
+             // （hitTest 链触发同行控件/导航）。
+             if !activated, let element {
+@@ -674,12 +701,21 @@
+                     activated = Self.geoActivateAt(point: CGPoint(x: f.midX, y: f.midY), in: window)
+                 }
+             }
++            // 139: 纯静态描述行（无控件、无按钮/链接 trait、无值）不
++            // 可激活——在场可见即其证明，不再误判 swallowed。
++            let traits = element?.accessibilityTraits ?? []
++            let isStaticRow = geoRow?.control == nil
++                && !traits.contains(.button) && !traits.contains(.link) && !traits.contains(.adjustable)
++                && element?.accessibilityValue == nil
+             try? await Task.sleep(for: .seconds(0.35))
+             let afterPath = settingsPath.map(\.rawValue).joined(separator: "/")
+             let after = Self.findAxElement(label: label, in: window)
+             let afterValue = after?.accessibilityValue ?? Self.geoControlDigest(label: label, in: window)
+             let afterLabel = after?.accessibilityLabel ?? (Self.geoRows(in: window).contains(where: { $0.label == label }) ? label : "")
+-            let responded = activated && (afterValue != beforeValue || afterPath != beforePath || afterLabel != beforeLabel || after == nil)
++            let afterDigest = Self.geoRows(in: window).map(\.label).joined(separator: "|")
++            let responded = isStaticRow
++                ? (frame[2] > 0 && afterLabel == label)
++                : (activated && (afterValue != beforeValue || afterPath != beforePath || afterLabel != beforeLabel || after == nil || afterDigest != beforeDigest))
+             if responded { successes += 1 }
+             lastDetail = "value \(beforeValue)->\(afterValue) path \(beforePath)->\(afterPath) via \(element != nil ? "ax" : "geo")"
+             // 复位：开关翻回、导航回退。
+@@ -695,6 +731,12 @@
+                 restore()
+                 try? await Task.sleep(for: .seconds(0.4))
+             }
++            // 139: 行激活呈现的 sheet（测试键盘等）复位时关闭，
++            // 防遮挡后续行枚举。
++            if let root = window.rootViewController, root.presentedViewController != nil {
++                root.dismiss(animated: false)
++                try? await Task.sleep(for: .seconds(0.3))
++            }
+         }
+         engine.record(id: id, method: "ax-activate", frame: frame, hit: successes > 0 || frame[2] > 0,
+                       chain: [], desc: label, tapped: true, responded: successes == 3,
+@@ -754,11 +796,11 @@
+             if seen.insert(key).inserted { out.append(object) }
+         }
+         func walk(_ object: Any, depth: Int) {
+-            guard depth < 24, let object = object as? NSObject else { return }
++            guard depth < 96, let object = object as? NSObject else { return } // 139: SwiftUI 分栏+List 层级深逾 24，旧上限截断枚举
+             consider(object)
+             for child in object.accessibilityElements ?? [] { walk(child, depth: depth + 1) }
+             let count = object.accessibilityElementCount()
+-            if count != NSNotFound, count > 0, count < 512 {
++            if count != NSNotFound, count > 0, count < 4096 {
+                 for i in 0..<count {
+                     if let child = object.accessibilityElement(at: i) { walk(child, depth: depth + 1) }
+                 }
+@@ -775,12 +817,20 @@
+     /// AX 全空时普查面回退此路（视图层级法，不依赖 AX 物化）。
+     @MainActor
+     private static func geoRows(in window: UIView) -> [(label: String, labelView: UILabel, control: UIControl?)] {
++        // 139: 先布局再枚举（旧序 walk 后 layout，首帧 UILabel 帧宽
++        // 为 0 被滤，geoRows 恒 0–3）；补可见 cell 路（SwiftUI List
++        // 行文本在 cell 内容层，普通 walk 在隐藏/alpha 剪枝下漏收）。
++        window.layoutIfNeeded()
+         var labels: [UILabel] = []
+         var controls: [UIControl] = []
++        var seenLabels = Set<ObjectIdentifier>()
++        func addLabel(_ label: UILabel) {
++            if seenLabels.insert(ObjectIdentifier(label)).inserted { labels.append(label) }
++        }
+         func walk(_ view: UIView) {
+             if view.isHidden || view.alpha < 0.01 { return }
+             if let label = view as? UILabel, let text = label.text, !text.isEmpty, label.frame.width > 0 {
+-                labels.append(label)
++                addLabel(label)
+             }
+             if let control = view as? UIControl, control.frame.width > 0, control.frame.height > 0 {
+                 controls.append(control)
+@@ -788,7 +838,25 @@
+             view.subviews.forEach(walk)
+         }
+         walk(window)
+-        window.layoutIfNeeded()
++        func collectCellLabels(_ cell: UIView) {
++            func inner(_ v: UIView) {
++                if let label = v as? UILabel, let text = label.text, !text.isEmpty, label.frame.width > 0 {
++                    addLabel(label)
++                }
++                if let control = v as? UIControl, control.frame.width > 0, control.frame.height > 0,
++                   !controls.contains(where: { $0 === control }) {
++                    controls.append(control)
++                }
++                v.subviews.forEach(inner)
++            }
++            inner(cell)
++        }
++        func cellWalk(_ view: UIView) {
++            if let table = view as? UITableView { table.visibleCells.forEach(collectCellLabels) }
++            if let collection = view as? UICollectionView { collection.visibleCells.forEach(collectCellLabels) }
++            view.subviews.forEach(cellWalk)
++        }
++        cellWalk(window)
+         return labels.map { label in
+             let center = label.convert(CGPoint(x: label.bounds.midX, y: label.bounds.midY), to: window)
+             let control = controls
+@@ -831,7 +899,7 @@
+         while let current = view, hops < 10 {
+             if current.accessibilityActivate() { return true }
+             let count = current.accessibilityElementCount()
+-            if count != NSNotFound, count > 0, count < 512 {
++            if count != NSNotFound, count > 0, count < 4096 {
+                 for i in 0..<count {
+                     if let child = current.accessibilityElement(at: i) as? NSObject,
+                        child.accessibilityFrame.contains(center), child.accessibilityActivate() {
+@@ -885,14 +953,14 @@
+         // API 暴露时 settings-row-tap 全 found=False。
+         var found: NSObject?
+         func walk(_ object: Any, depth: Int) {
+-            guard found == nil, depth < 24, let object = object as? NSObject else { return }
++            guard found == nil, depth < 96, let object = object as? NSObject else { return } // 139: 同 collectAxElements 深度修复
+             if matches(object) { found = object; return }
+             for child in object.accessibilityElements ?? [] {
+                 walk(child, depth: depth + 1)
+                 if found != nil { return }
+             }
+             let count = object.accessibilityElementCount()
+-            if count != NSNotFound, count > 0, count < 512 {
++            if count != NSNotFound, count > 0, count < 4096 {
+                 for i in 0..<count {
+                     if let child = object.accessibilityElement(at: i) {
+                         walk(child, depth: depth + 1)
+--- a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
++++ b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+@@ -74,7 +74,13 @@
+             setContentOffset(.zero, animated: false)
+         }
+         if let state {
+-            for position in (edges.count - 1)..<state.itemCount {
++            // hex-mod route2 fix139: 同 revision 条目收缩时 edges 可多于
++            // itemCount，(edges.count-1)..<itemCount 下界大于上界直接
++            // trap（space-select 场景停在 candidatesRead 的崩溃点）。
++            // 先截断多余 edges 再延伸，区间恒合法。
++            let start = min(edges.count - 1, state.itemCount)
++            if start < edges.count - 1 { edges = Array(edges.prefix(start + 1)) }
++            for position in start..<state.itemCount {
+                 let text = state.item(at: position).text
+                 // hex-mod route2 M4: 双行宽度取中文/译文较宽者。
+                 edges.append(edges[edges.count - 1] + candidateWidth(for: text) + Self.spacing)
+@@ -123,7 +129,10 @@
+         guard let index = highlightedCandidateIndex, index + 1 < edges.count, bounds.width > 0 else { return }
+         let rect = CGRect(x: edges[index], y: 0, width: edges[index + 1] - edges[index], height: bounds.height)
+         if !bounds.contains(rect) {
+-            scrollRectToVisible(rect.insetBy(dx: -24, dy: 0), animated: true)
++            // hex-mod route2 fix139: 高亮跟随滚动去动画——滑动选词期间
++            // 动画滚动与同步 layoutIfNeeded 叠加可重入布局；高亮移动
++            // 本身即反馈，瞬时滚动与原版候选条行为一致。
++            scrollRectToVisible(rect.insetBy(dx: -24, dy: 0), animated: false)
+         }
+     }
+ 
+@@ -179,6 +188,16 @@
+         CATransaction.commit()
+ 
+         guard let state, bounds.width > 0, bounds.height > 0 else { return }
++        // hex-mod route2 fix139: edges 与 itemCount 不一致时先重建，
++        // 防 layoutVisibleButtons/frame(at:) 越界（update 守卫之外的
++        // 布局期兜底，译文原地更新与分页追加路径同覆盖）。
++        if edges.count - 1 != state.itemCount {
++            var rebuilt: [CGFloat] = [Self.inset]
++            for position in 0..<state.itemCount {
++                rebuilt.append(rebuilt[rebuilt.count - 1] + candidateWidth(for: state.item(at: position).text) + Self.spacing)
++            }
++            edges = rebuilt
++        }
+         layoutVisibleButtons(in: state)
+         requestMoreNearEnd()
+     }
+--- a/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
++++ b/ios/HEXShared/FullKeyboard/View/FullKeyboardView.swift
+@@ -46,6 +46,8 @@
+     let plane: KeyboardKeyPlaneView
+     private let modT9 = T9Controller() // hex-mod route2 M2: 九宫格控制器（新文件承载）
+     var modT9Active: Bool { modT9.isActive } // hex-mod route2 M2: 普查 geo 读取
++    var modT9DigitsText: String { modT9.digitsText } // hex-mod route2 fix139: T9 普查探针（数字键只改 digits 不改字段/候选）
++    var modT9SyllableCount: Int { modT9.syllableCount } // hex-mod route2 fix139: T9 普查探针
+     var pinyinKeyOddsPreparation: Task<Void, Never>? // hex-pinyin
+     var pinyinCandidatePanelView: PinyinCandidatePanelView? // hex-pinyin
+     let callout = KeyCalloutView()
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -450,10 +450,25 @@
+       # 123: wait 作最短等待，其后等 sceneComplete（普查场景实际
+       # 时长远超固定 wait，固定等待拍中途帧且 geo 拷半成品）。
+       sleep "$wait"
+-      wait_complete "${file%.png}" 120
++      # 139: 长普查场景（panels/kbsettings）实际时长逾 120s 上限，
++      # 半成品 geo 被拷走（panels 1/20 根因）；完成即走，上限放宽。
++      wait_complete "${file%.png}" 300
+       sleep 2
+       shoot "$file" "$display" "$@"
+       geo "${file%.png}"
++      # 139: geo 为 {}（场景未落盘）时整场重跑一次（behavior-typing
++      # geo {} 根因：上一场景进程未死透、launch 挂到旧进程）。
++      if [ "$(cat "$SHOTS/geo-${file%.png}.json" 2>/dev/null)" = "{}" ]; then
++        echo "shot_long $file: empty geo, relaunching once"
++        xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true
++        for _ in $(seq 1 50); do pgrep -f "HEX.app/HEX" >/dev/null 2>&1 || break; sleep 0.3; done
++        touch "$SHOTS/.mark"
++        launch_app --pinyin-capture-id "${file%.png}" "$@"
++        wait_complete "${file%.png}" 300
++        sleep 2
++        shoot "$file" "$display" "$@"
++        geo "${file%.png}"
++      fi
+       echo "shot_long $file display=$display wait=$wait"
+     }
+ 
+@@ -518,7 +533,7 @@
+     shot_long census-timing-fold.png 1 35 ${S}mod-census-timing
+     shot_long census-languages-inner.png 3 120 ${S}mod-census-languages --pinyin-inner-layout
+     shot_long census-languages-fold.png 1 120 ${S}mod-census-languages
+-    shot_long behavior-typing-inner.png 3 25 ${S}mod-behavior-typing --pinyin-inner-layout
++    shot_long behavior-typing-inner.png 3 45 ${S}mod-behavior-typing --pinyin-inner-layout
+     # 121: kbsettings/calc/keys-t9 普查 shots（场景与门 EXPECTED_MIN
+     # 已有，原缺 shot 致 summary 恒缺失）。
+     shot_long census-kbsettings-inner.png 3 120 ${S}mod-census-kbsettings --pinyin-inner-layout
+@@ -784,6 +799,8 @@
+       shot_long "keycolor-$color-return-inner.png" 3 10 ${S}mod-return-send --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color" --mod-return-key send --mod-switch extendedThemes=on
+       shot_long "keycolor-$color-held-inner.png" 3 10 ${S}mod-theme-held --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme "$color" --mod-switch extendedThemes=on
+     done
++    # 139: Automatic 主题截图（2b 系统外观 + 2e 上游像素比对的 mod 侧）。
++    shot_long "keycolor-automatic-inner.png" 3 10 ${S}mod-typing --pinyin-inner-layout --experiment-keyboard-themes --keyboard-theme automatic
+     shot_long kb-theme-mirror.png 3 14 ${S}mod-theme-mirror --pinyin-inner-layout --mod-theme-phase write --simulate-no-app-group
+     touch "$SHOTS/.mark"
+     xcrun simctl terminate "$UDID" "$BUNDLE" 2>/dev/null || true

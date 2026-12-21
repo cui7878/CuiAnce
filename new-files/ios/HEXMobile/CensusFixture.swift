@@ -134,12 +134,16 @@ final class CensusEngine {
         // 落定重试：宿主增高/面板展开未落定时落点过期或落在面板 bounds 外，
         // 轮询整窗布局至命中成立后才投递动作（动作只投递一次）。
         var lastCheck = (ok: false, chain: [String](), desc: "no-window", hit: UIView?.none)
-        let landed = settle(timeout: 2.5) {
+        // 139: 落点稳定两轮才投递——条带 re-offer/面板展开重排中帧
+        // 漂移时单轮命中成立、投递瞬间已过期（strip paste 间歇 miss）。
+        var lastPoint = CGPoint(x: -1, y: -1)
+        let landed = settle(timeout: 4.0) {
             control.window?.layoutIfNeeded()
             control.layoutIfNeeded()
             let point = self.windowPoint(of: control, fraction: fraction)
             lastCheck = self.hitCheck(target: control, point: point)
-            return lastCheck.ok
+            defer { lastPoint = point }
+            return lastCheck.ok && point == lastPoint
         }
         guard landed else { return (false, lastCheck.chain, lastCheck.desc) }
         action(control)
@@ -387,7 +391,8 @@ final class CensusEngine {
                 expect: ([String: String], [String: String]) -> Bool,
                 reset: () -> Void,
                 expectedDead: Bool = false,
-                note: String = "") {
+                note: String = "",
+                settleTimeout: TimeInterval = 1.0) {
         var successes = 0
         var lastHit = false
         var lastChain: [String] = []
@@ -403,7 +408,7 @@ final class CensusEngine {
             lastHit = result.hit
             lastChain = result.chain
             lastDesc = result.desc
-            _ = settle(timeout: 1.0) { expect(before, probe()) }
+            _ = settle(timeout: settleTimeout) { expect(before, probe()) }
             let after = probe()
             let generationAfter = layoutGeneration?() ?? -1
             if generationBefore != generationAfter { generationStable = false }

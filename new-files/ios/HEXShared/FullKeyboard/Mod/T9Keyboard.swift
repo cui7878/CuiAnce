@@ -316,6 +316,9 @@ final class T9PanelView: UIView {
 @MainActor
 final class T9Controller {
     private(set) var isActive = false
+    // hex-mod route2 fix139: 普查探针读数（数字键响应证据）。
+    var digitsText: String { digits }
+    var syllableCount: Int { T9Syllables.firstSyllableOptions(for: digits).count }
     private var panel: T9PanelView?
     private var toggleButton: UIButton?
     private var digits = ""

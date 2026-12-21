@@ -49,3 +49,4 @@
 136-build-diag3.patch
 137-build-diag4.patch
 138-fix-udid-nounset.patch
+139-harness-fix15.patch
