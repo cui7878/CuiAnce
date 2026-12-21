@@ -1,0 +1,91 @@
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -2,6 +2,43 @@
+ # Build both identity-free Release IPAs and their source catalog.
+ set -euo pipefail
+ 
++# 136: 诊断回传须在任何阶段前武装（librime/rime-data/xcodegen 失败也要回传）。
++stage_marker() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" >> "$HOME/build-marker.txt" 2>/dev/null || true; }
++push_build_error() {
++  (
++    set +e
++    [ -n "${repo:-}" ] && [ -d "$repo/../mod/.git" ] || exit 0
++    cd "$repo/../mod" || exit 0
++    git config user.email "sim-verify@github-actions"
++    git config user.name "sim-verify"
++    git checkout -B sim-shots-out-mod2 >/dev/null 2>&1
++    mkdir -p sim-shots
++    {
++      echo "build-error $(date -u +%FT%TZ) variant=${1:-unknown}"
++      echo "== stage-marker"
++      cat "$HOME/build-marker.txt" 2>/dev/null
++      echo "== stage listing"
++      [ -n "${stage:-}" ] && ls -la "$stage" 2>/dev/null | head -30
++      echo "== xtrace tail"
++      [ -n "${stage:-}" ] && tail -n 120 "$stage/xtrace.log" 2>/dev/null
++      for f in "${stage:-/nonexistent}"/xcodebuild-*.log; do
++        [ -f "$f" ] || continue
++        echo "== $f errors"
++        grep -E "error:|BUILD FAILED|The following build commands failed|warning: .*error" "$f" | head -80
++        echo "== $f tail"
++        tail -n 60 "$f"
++      done
++    } > sim-shots/build-error.txt 2>/dev/null
++    git add sim-shots/build-error.txt >/dev/null 2>&1
++    git commit -m "build error excerpt (136)" >/dev/null 2>&1
++    git push -f origin sim-shots-out-mod2 >/dev/null 2>&1
++  ) || true
++}
++set -E
++trap 'rc=$?; if [ $rc -ne 0 ]; then push_build_error exit; fi; rm -rf "${stage:-}" "${signing:-}" 2>/dev/null || true' EXIT
++trap 'push_build_error trap' ERR
++stage_marker "early-trap-armed"
++
+ repo="$(cd "$(dirname "$0")/../.." && pwd -P)"
+ scripts="$repo/pinyin/scripts"
+ dist="$repo/../dist"
+@@ -45,6 +82,7 @@
+   contents="$(LC_ALL=C strings -a "$1")" || exit 1
+   [[ "$contents" == *"/Users/"* || "$contents" == *"/home/"* ]]
+ }
++stage_marker "librime-check"
+ if [[ ! -f "$rime/ios-arm64/libHexRime.a" || ! -f "$rime/ios-arm64-simulator/libHexRime.a" ]] ||
+    ! has_current_librime_stamp "$rime" ||
+    contains_home_path "$rime/ios-arm64/libHexRime.a"; then
+@@ -92,8 +130,10 @@
+ trap 'rm -rf "$stage"' EXIT
+ signing="$(mktemp -d "$derived/.signing.XXXXXX")"
+ trap 'rm -rf "$stage" "$signing"' EXIT
++stage_marker "rime-data-ok"
+ cd "$repo/ios"
+ xcodegen generate --quiet
++stage_marker "xcodegen-ok"
+ resolved="HEXMobile.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"
+ mkdir -p "$(dirname "$resolved")"
+ cp Package.resolved "$resolved"
+@@ -111,7 +151,7 @@
+     {
+       echo "build-error $(date -u +%FT%TZ) variant=${1:-unknown}"
+       echo "== stage-marker"
+-      cat "$stage/stage-marker.txt" 2>/dev/null
++      cat "$HOME/build-marker.txt" 2>/dev/null
+       echo "== stage listing"
+       ls -la "$stage" 2>/dev/null | head -30
+       echo "== xtrace tail"
+@@ -132,11 +172,15 @@
+ 
+ # 135: ERR trap 须 errtrace 才进函数；加阶段标记与 xtrace 定位失败命令。
+ set -E
+-stage_marker() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" >> "$stage/stage-marker.txt" 2>/dev/null || true; }
++stage_marker() { printf '%s %s\n' "$(date -u +%FT%TZ)" "$1" >> "$HOME/build-marker.txt" 2>/dev/null || true; }
+ exec 9>"$stage/xtrace.log" 2>/dev/null || true
+ export BASH_XTRACEFD=9
+ set -x
+ trap 'push_build_error trap' ERR
++# 136: exit 1 路径不触发 ERR trap；EXIT trap 兜底回传（覆盖旧 EXIT trap，
++# 清理逻辑并入）。
++trap 'rc=$?; if [ $rc -ne 0 ]; then push_build_error exit; fi; rm -rf "${stage:-}" "${signing:-}" 2>/dev/null || true' EXIT
++stage_marker "trap-armed"
+ 
+ sign_variant() {
+   local app="$1" bundle_prefix="$2"
