@@ -1,0 +1,40 @@
+--- a/pinyin/scripts/package.sh
++++ b/pinyin/scripts/package.sh
+@@ -21,6 +21,12 @@
+       [ -n "${stage:-}" ] && ls -la "$stage" 2>/dev/null | head -30
+       echo "== xtrace tail"
+       [ -n "${stage:-}" ] && tail -n 120 "$stage/xtrace.log" 2>/dev/null
++      echo "== sim-verify.log errors"
++      grep -E "error:|BUILD FAILED|The following build commands failed|exit|FAIL" "$repo/../sim-verify.log" 2>/dev/null | head -60
++      echo "== sim-verify.log tail"
++      tail -n 120 "$repo/../sim-verify.log" 2>/dev/null
++      echo "== sim-shots listing"
++      ls -la "$repo/../sim-shots" 2>/dev/null | head -40
+       for f in "${stage:-/nonexistent}"/xcodebuild-*.log; do
+         [ -f "$f" ] || continue
+         echo "== $f errors"
+@@ -1031,8 +1037,10 @@
+     sleep 10
+     sim_waited=$((sim_waited + 10))
+   done
++  stage_marker "sim-started pid=$sim_pid"
+   wait "$sim_pid" 2>/dev/null
+   sim_rc=$?
++  stage_marker "sim-wait-done rc=$sim_rc"
+   if [ "$sim_rc" -eq 0 ]; then sim_status="OK"; fi
+   echo "sim-verify rc=$sim_rc status=$sim_status"
+   # 132: 崩溃日志回收——space-select 等场景 App 崩溃时此前只有
+@@ -1063,10 +1071,12 @@
+       ls -lh sim-shots/ >> sim-shots/sim-status.txt
+       git add sim-shots
+       git commit -m "sim-verify route2 baseline ($sim_status)" || true
+-      git push -f origin sim-shots-out-mod2
++      git push -f origin sim-shots-out-mod2 >> "$HOME/build-marker.txt" 2>&1
++      stage_marker "sim-push rc=$?"
+     ) || echo "sim-shots push failed"
+   else
+     echo "mod checkout not found; screenshots left on runner only"
+   fi
++  stage_marker "sim-block-end"
+   true
+ )
