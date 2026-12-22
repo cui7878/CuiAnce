@@ -1,1 +1,2 @@
 144 ci retry: run 51035265519 cancelled while queued (no steps), retrigger same tree 9066155f
+seg2 ci retry: run 51067809777 sim trap 13:55Z build-error only, retrigger scene-half=2
