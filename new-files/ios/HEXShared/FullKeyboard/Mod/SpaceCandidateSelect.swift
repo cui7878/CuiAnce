@@ -44,7 +44,11 @@ struct SpaceCandidateSelect {
         let next = min(max(stepped, 0), conversionCount - 1)
         if next != highlightIndex {
             highlightIndex = next
-            engine.onChange?()
+            // 142: 高亮通知延到下一 runloop——同步 onChange 在
+            // touchMoved 内重入 refreshStrip/layout，场景在 dx20
+            // 激活步挂死（141 rearm 守卫后仍停 dx20-preMove）。
+            // 真机手指滑动同理：高亮下一帧同步即可。
+            DispatchQueue.main.async { engine.onChange?() }
         }
         if dy >= Self.translationSelectDistance, let index = highlightIndex,
            let action = Self.action(forConversion: index, in: candidates) {
@@ -80,7 +84,7 @@ struct SpaceCandidateSelect {
     private mutating func finish(engine: FullKeyboardEngine) {
         didSelect = true
         reset()
-        engine.onChange?()
+        DispatchQueue.main.async { engine.onChange?() }
     }
 
     mutating func clearDidSelect() {
