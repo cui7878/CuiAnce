@@ -567,7 +567,20 @@
      }
  
      /// 空格滑动：空格中心 touchBegan 后分步 touchMoved（先横滑激活，
-@@ -5995,6 +6088,10 @@
+@@ -2590,8 +2683,12 @@
+         keyboard.engine.touchBegan(id: id, at: start)
+         spaceTraceLine("began")
+         for step in [10, 20, 30, 45].filter({ CGFloat($0) < dx }).map(CGFloat.init) + [dx] {
++            // 141: 步内细粒度落盘定位挂死点（touchMoved/settle/layout）。
++            spaceTraceLine("dx\(Int(step))-preMove")
+             keyboard.engine.touchMoved(id: id, to: CGPoint(x: start.x + step, y: start.y))
++            spaceTraceLine("dx\(Int(step))-postMove")
+             censusEngine.settleFixed(0.06)
++            spaceTraceLine("dx\(Int(step))-postSettle")
+             keyboard.layoutIfNeeded()
+             spaceTraceLine("dx\(Int(step))")
+         }
+@@ -5995,6 +6092,10 @@
          var found: [String] = []
          func behavior(_ id: String, _ expectName: String, run: () -> [String: String], expect: ([String: String]) -> Bool) {
              found.append(id)
@@ -578,7 +591,7 @@
              let result = run()
              let ok = expect(result)
              engine.record(id: id, method: "engine-touch", frame: engine.windowFrame(of: keyboard.plane),
-@@ -6002,6 +6099,8 @@
+@@ -6002,6 +6103,8 @@
                            responded: ok, expectName: expectName,
                            detail: result.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " "),
                            attempts: 1, successes: ok ? 1 : 0, failKind: ok ? nil : "wrong")
@@ -587,3 +600,18 @@
          }
          behavior("behavior.autocorrect", "tehBecomesThe") {
              self.resetTyping(); self.type("teh"); self.tap(.space); self.keyboard.layoutIfNeeded()
+--- a/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
++++ b/ios/HEXShared/FullKeyboard/PinyinCandidateScrollView.swift
+@@ -62,7 +62,11 @@
+     func update(_ state: PinyinCandidates?, palette: FullKeyboardPalette) {
+         let revisionChanged = state?.revision != self.state?.revision
+         let paletteChanged = palette != self.palette
+-        rearmPageRequest()
++        // 141: 同 revision 的 refreshStrip 更新不得 rearm 分页请求——
++        // rearm 清 requestedPage 并 setNeedsLayout，layout 又请求下一页、
++        // loadMore 触发 onChange 再 refresh，形成分页自激循环（空格
++        // 滑选高亮 onChange 后场景挂死、trace 停在 dx10 的根因）。
++        if revisionChanged { rearmPageRequest() }
+         guard state != self.state || paletteChanged else { return }
+         self.state = state
+         self.palette = palette
