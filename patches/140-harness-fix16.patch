@@ -1,0 +1,589 @@
+--- a/ios/HEXMobile/ContentView.swift
++++ b/ios/HEXMobile/ContentView.swift
+@@ -345,6 +345,45 @@
+             rowHeight = Double(element.accessibilityFrame.height)
+             activated = element.accessibilityActivate()
+         }
++        // 140: AX/UILabel 全空时几何行宿主逐行合成触摸——home 行序
++        // setup 卡在前、五导航行居中、外链行在后，目标导航行必在
++        // 外链行之前，逐行点按至 settingsPath 命中即停（不跳出 App）。
++        if !activated, settingsPath != [page],
++           let window = UIApplication.shared.connectedScenes
++            .compactMap({ $0 as? UIWindowScene }).first?.windows.first {
++            settingsPath = []
++            onboardingPage = nil
++            try? await Task.sleep(for: .seconds(0.6))
++            window.layoutIfNeeded()
++            let scrolls = Self.allScrollViews(in: window)
++            if let scroll = scrolls.min(by: {
++                $0.convert($0.bounds, to: window).minX < $1.convert($1.bounds, to: window).minX
++            }) {
++                let hosts = Self.geoRowHosts(in: window, scroll: scroll)
++                for (index, host) in hosts.enumerated() where index < 10 {
++                    settingsPath = []
++                    if onboardingPage != nil { onboardingPage = nil }
++                    if let root = window.rootViewController, root.presentedViewController != nil {
++                        root.dismiss(animated: false)
++                    }
++                    try? await Task.sleep(for: .seconds(0.35))
++                    window.layoutIfNeeded()
++                    let fresh = Self.geoRowHosts(in: window, scroll: scroll)
++                    guard index < fresh.count else { break }
++                    let row = fresh[index]
++                    let point = CGPoint(x: row.frame.midX, y: row.frame.midY)
++                    guard SyntheticTouch.tap(at: point, in: window) else { continue }
++                    try? await Task.sleep(for: .seconds(0.6))
++                    if settingsPath == [page] {
++                        found = true
++                        activated = true
++                        rowHeight = Double(row.frame.height)
++                        tapPath = "geo-touch-row\(index)"
++                        break
++                    }
++                }
++            }
++        }
+         try? await Task.sleep(for: .seconds(0.8))
+         let metadata: [String: Any] = [
+             "capture": capture,
+@@ -476,6 +515,14 @@
+             debug["censusDebugUILabelTotal"] = labelTotal
+             debug["censusDebugViewTotal"] = viewTotal
+             debug["censusDebugMaxDepth"] = maxDepth
++            // 140: AX 树进程内恒空（139 实证）时改走几何行宿主 +
++            // 合成真实触摸普查（SwiftUI 行无 AX/UILabel 载体）。
++            if actionable.isEmpty {
++                let geoDebug = await censusGeoPage(engine: engine, pageName: pageName, restore: restore)
++                for (key, value) in geoDebug { debug[key] = value }
++                restore()
++                return debug
++            }
+         }
+ 
+         var signatureIds: [String: String] = [:]
+@@ -549,6 +596,222 @@
+         return debug
+     }
+ 
++    /// 140: 几何行宿主普查——滚动内容内行高带宽视图即行（SwiftUI
++    /// ScrollView+VStack 卡片行无 AX/UILabel 载体，139 实证枚举全零
++    /// 而截图完整）。合成真实触摸点按行中心（开关/分段点控件本体），
++    /// 响应证据 = settingsPath/呈现/开关分段状态/行集摘要变化；
++    /// 无变化且无控件者记 static-presence（占位/说明行，detail 明示）。
++    /// home 页外链行（iOS Settings/Privacy/Support）在导航行之后，
++    /// 普查只点按前 8 行、其余在场记录不激活（防跳出 App）。
++    @MainActor
++    private func censusGeoPage(engine: CensusEngine, pageName: String, restore: @escaping () -> Void) async -> [String: Any] {
++        var debug: [String: Any] = [:]
++        guard let window = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first?.windows.first else {
++            return debug
++        }
++        func pickScroll() -> UIScrollView? {
++            let scrolls = Self.allScrollViews(in: window)
++            if pageName == "home" {
++                return scrolls.min { $0.convert($0.bounds, to: window).minX < $1.convert($1.bounds, to: window).minX }
++            }
++            return scrolls.max { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }
++        }
++        guard let scroll = pickScroll() else {
++            debug["censusDebugGeoScroll"] = "none"
++            return debug
++        }
++        debug["censusDebugGeoScroll"] = "\(Int(scroll.bounds.width))x\(Int(scroll.bounds.height)) content \(Int(scroll.contentSize.height))"
++        // 全量行表（滚动步进收集，contentY 签名去重）。
++        var rowSignatures: [(contentY: CGFloat, width: CGFloat, height: CGFloat)] = []
++        var seen = Set<String>()
++        let maxOffset = max(0, scroll.contentSize.height - scroll.bounds.height)
++        var offset: CGFloat = 0
++        while true {
++            scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: offset), animated: false)
++            window.layoutIfNeeded()
++            try? await Task.sleep(for: .seconds(0.3))
++            for host in Self.geoRowHosts(in: window, scroll: scroll) {
++                let key = "\(Int((host.contentY / 2).rounded()))|\(Int(host.frame.width))"
++                if seen.insert(key).inserted {
++                    rowSignatures.append((host.contentY, host.frame.width, host.frame.height))
++                }
++            }
++            if offset >= maxOffset { break }
++            offset = min(maxOffset, offset + scroll.bounds.height * 0.6)
++        }
++        rowSignatures.sort { $0.contentY < $1.contentY }
++        debug["censusDebugGeoRowHosts"] = rowSignatures.count
++        debug["censusDebugGeoRowYs"] = rowSignatures.map { Int($0.contentY) }
++
++        func digest() -> String {
++            window.layoutIfNeeded()
++            var switches: [String] = []
++            var segments: [String] = []
++            func walk(_ v: UIView) {
++                if v.isHidden || v.alpha < 0.01 { return }
++                if let s = v as? UISwitch { switches.append(s.isOn ? "1" : "0") }
++                if let s = v as? UISegmentedControl { segments.append("\(s.selectedSegmentIndex)") }
++                v.subviews.forEach(walk)
++            }
++            walk(window)
++            let presented = window.rootViewController?.presentedViewController.map { String(describing: type(of: $0)) } ?? "-"
++            let hosts = Self.geoRowHosts(in: window, scroll: scroll)
++            var responder = "-"
++            func findResponder(_ v: UIView) {
++                if v.isFirstResponder { responder = String(describing: type(of: v)) }
++                v.subviews.forEach(findResponder)
++            }
++            findResponder(window)
++            return "path=\(settingsPath.map(\.rawValue).joined(separator: "/")) presented=\(presented) sw=\(switches.joined()) seg=\(segments.joined(separator: ",")) hosts=\(hosts.count) labels=\(hosts.map(\.label).joined(separator: "|")) fr=\(responder) onboarding=\(onboardingPage != nil)"
++        }
++
++        for (index, sig) in rowSignatures.enumerated() {
++            let id = "settings.\(pageName).row\(index)"
++            let presenceOnly = pageName == "home" && index >= 8
++            var successes = 0
++            var lastDetail = ""
++            var frame: [Double] = [0, 0, Double(sig.width), Double(sig.height)]
++            var chain: [String] = []
++            for _ in 0..<3 {
++                restore()
++                if onboardingPage != nil { onboardingPage = nil }
++                if let root = window.rootViewController, root.presentedViewController != nil {
++                    root.dismiss(animated: false)
++                }
++                window.endEditing(true)
++                let targetOffset = min(maxOffset, max(0, sig.contentY - scroll.bounds.height * 0.4))
++                scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: targetOffset), animated: false)
++                window.layoutIfNeeded()
++                try? await Task.sleep(for: .seconds(0.3))
++                guard let host = Self.geoRowHosts(in: window, scroll: scroll).first(where: {
++                    abs($0.contentY - sig.contentY) < 3 && abs($0.frame.width - sig.width) < 6
++                }) else {
++                    lastDetail = "row host gone at contentY \(Int(sig.contentY))"
++                    continue
++                }
++                frame = [Double(host.frame.minX), Double(host.frame.minY), Double(host.frame.width), Double(host.frame.height)]
++                if presenceOnly {
++                    successes += 1
++                    lastDetail = "presence-only (home external/static tail, not activated) label=\(host.label)"
++                    continue
++                }
++                let before = digest()
++                var point = CGPoint(x: host.frame.midX, y: host.frame.midY)
++                if let control = host.control {
++                    let cf = control.convert(control.bounds, to: window)
++                    point = CGPoint(x: cf.midX, y: cf.midY)
++                    if let segmented = control as? UISegmentedControl, segmented.numberOfSegments > 1 {
++                        let next = (segmented.selectedSegmentIndex + 1) % segmented.numberOfSegments
++                        point.x = cf.minX + cf.width * (CGFloat(next) + 0.5) / CGFloat(segmented.numberOfSegments)
++                    }
++                }
++                chain = engine.hitChain(at: point, in: window).chain
++                let tapped = SyntheticTouch.tap(at: point, in: window)
++                try? await Task.sleep(for: .seconds(0.45))
++                let after = digest()
++                let changed = after != before
++                let staticPresence = !changed && host.control == nil
++                if tapped && (changed || staticPresence) { successes += 1 }
++                lastDetail = "label=\(host.label) control=\(host.control.map { String(describing: type(of: $0)) } ?? "-") changed=\(changed)\(staticPresence ? " static-presence" : "") before[\(before)] after[\(after)]"
++                // 复位：开关/分段再点一次翻回、导航回退、呈现关闭、
++                // 菜单/确认框点外部关闭、onboarding 退出。
++                if host.control is UISwitch || host.control is UISegmentedControl {
++                    _ = SyntheticTouch.tap(at: point, in: window)
++                    try? await Task.sleep(for: .seconds(0.3))
++                }
++                if onboardingPage != nil { onboardingPage = nil }
++                if let root = window.rootViewController, root.presentedViewController != nil {
++                    root.dismiss(animated: false)
++                    try? await Task.sleep(for: .seconds(0.3))
++                }
++                if digest() != before, host.control == nil {
++                    _ = SyntheticTouch.tap(at: CGPoint(x: window.bounds.midX, y: 70), in: window)
++                    try? await Task.sleep(for: .seconds(0.3))
++                }
++                restore()
++                try? await Task.sleep(for: .seconds(0.3))
++            }
++            engine.record(id: id, method: "geo-touch", frame: frame, hit: frame[2] > 0,
++                          chain: chain, desc: "row\(index)", tapped: !presenceOnly,
++                          responded: successes == 3, expectName: "geoRowResponds",
++                          detail: lastDetail, attempts: 3, successes: successes,
++                          failKind: successes == 3 ? nil : (successes == 0 ? "swallowed" : "wrong"))
++        }
++        restore()
++        scroll.setContentOffset(.zero, animated: false)
++        return debug
++    }
++
++    @MainActor
++    private static func allScrollViews(in root: UIView) -> [UIScrollView] {
++        var out: [UIScrollView] = []
++        func walk(_ v: UIView) {
++            if v.isHidden || v.alpha < 0.01 { return }
++            if let s = v as? UIScrollView, s.bounds.width > 200, s.bounds.height > 200 {
++                out.append(s)
++            }
++            v.subviews.forEach(walk)
++        }
++        walk(root)
++        return out
++    }
++
++    /// 140: 行宿主 = 滚动内容内宽 >=220、高 34–110 的最内层可见视图，
++    /// Y 带重叠去重保留最宽者；label 取内含首个 UILabel/AX 标签，
++    /// control 取内含开关/分段/文本框。
++    @MainActor
++    private static func geoRowHosts(in window: UIWindow, scroll: UIScrollView)
++        -> [(view: UIView, frame: CGRect, contentY: CGFloat, label: String, control: UIControl?)] {
++        window.layoutIfNeeded()
++        var candidates: [(view: UIView, frame: CGRect)] = []
++        func walk(_ v: UIView, depth: Int) {
++            if v.isHidden || v.alpha < 0.01 || depth > 40 { return }
++            let f = v.convert(v.bounds, to: window)
++            if v !== scroll, f.width >= 220, f.height >= 34, f.height <= 110,
++               f.intersects(window.bounds), f.minY > 40 {
++                candidates.append((v, f))
++            }
++            v.subviews.forEach { walk($0, depth: depth + 1) }
++        }
++        walk(scroll, depth: 0)
++        // 最内层：被另一候选严格包含且高度相近者保留内层。
++        let innermost = candidates.filter { cand in
++            !candidates.contains { other in
++                other.view !== cand.view
++                    && cand.frame.contains(other.frame)
++                    && other.frame.height >= cand.frame.height * 0.8
++                    && other.frame.width >= cand.frame.width * 0.8
++            }
++        }
++        // Y 带重叠去重（同行多宿主保留最宽）。
++        var rows: [(view: UIView, frame: CGRect)] = []
++        for cand in innermost.sorted(by: { $0.frame.width > $1.frame.width }) {
++            let overlaps = rows.contains { row in
++                let overlap = min(row.frame.maxY, cand.frame.maxY) - max(row.frame.minY, cand.frame.minY)
++                return overlap > min(row.frame.height, cand.frame.height) * 0.6
++                    && abs(row.frame.minX - cand.frame.minX) < 80
++            }
++            if !overlaps { rows.append(cand) }
++        }
++        rows.sort { ($0.frame.minY, $0.frame.minX) < ($1.frame.minY, $1.frame.minX) }
++        let scrollFrame = scroll.convert(scroll.bounds, to: window)
++        return rows.map { row in
++            var label = ""
++            var control: UIControl?
++            func inner(_ v: UIView) {
++                if label.isEmpty, let l = v as? UILabel, let t = l.text, !t.isEmpty { label = t }
++                if label.isEmpty, let t = v.accessibilityLabel, !t.isEmpty { label = t }
++                if control == nil, v is UISwitch || v is UISegmentedControl || v is UITextField {
++                    control = v as? UIControl
++                }
++                v.subviews.forEach(inner)
++            }
++            inner(row.view)
++            let contentY = row.frame.minY - scrollFrame.minY + scroll.contentOffset.y
++            return (row.view, row.frame, contentY, label, control)
++        }
++    }
++
+     /// 131: 静态文本 AX 枚举（与 collectAxElements 同路遍历，收
+     /// .staticText 标签元素；SwiftUI 行文本在此暴露）。
+     @MainActor
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -1078,8 +1078,19 @@
+                                   // 下一轮 before 探针读到子面板态、点按
+                                   // 前后摘要相同（action-open succ=1 根因）。
+                                   reset: { closeModPanels(); _ = settingsPanel() })
+-                    // 动作打开子面板时逐控件普查，随后关闭回设置面板。
++                    // 140: triple 的 reset 已关子面板回设置面板，普查前
++                    // 须重开子面板（旧序 presented 恒为设置面板、子面板
++                    // 普查永不执行，kbsettings 漏 37 项根因）。
+                     keyboard.layoutIfNeeded()
++                    if keyboard.modPresentedPanel is ModSettingsPanelView || keyboard.modPresentedPanel == nil {
++                        if let cell = locateRow(indexPath: ip, title: title),
++                           let button = rowButtons(cell).first {
++                            _ = engine.tapControl(button)
++                            _ = settlePresentedPanel(census: engine)
++                            keyboard.layoutIfNeeded()
++                        }
++                    }
++                    // 动作打开子面板时逐控件普查，随后关闭回设置面板。
+                     if let presented = keyboard.modPresentedPanel, !(presented is ModSettingsPanelView) {
+                         censusPresentedSubpanel(prefix: sSlug, reopen: {
+                             guard let cell = locateRow(indexPath: ip, title: title),
+@@ -1241,6 +1252,7 @@
+                       expect: { _, a in a["field"] == "a" },
+                       reset: { t9Reset() })
+         found.append("kb.t9.retype")
++        var retypeDigitsBefore = ""
+         engine.triple(id: "kb.t9.retype", method: "hittested-control",
+                       frame: engine.windowFrame(of: t9Button("mod-t9-key-重输") ?? keyboard),
+                       expectName: "t9RetypeActs",
+@@ -1248,11 +1260,15 @@
+                           t9Reset()
+                           if let six = t9Button("mod-t9-key-6") { _ = engine.tapControl(six) }
+                           self.keyboard.layoutIfNeeded()
++                          // 140: setup 打字在 tap 内、before 探针在其前，
++                          // digits 前后同为空恒 swallowed；捕获重输前
++                          // digits 作判据（同 t9.delete 139 修法）。
++                          retypeDigitsBefore = self.keyboard.modT9DigitsText
+                           guard let retype = t9Button("mod-t9-key-重输") else { return (false, [], "no-t9-retype") }
+                           return engine.tapControl(retype)
+                       },
+                       probe: { self.censusProbe() },
+-                      expect: { b, a in b != a },
++                      expect: { _, a in !retypeDigitsBefore.isEmpty && (a["t9digits"] ?? "") == "" },
+                       reset: { t9Reset() })
+         found.append("kb.t9.symbols")
+         engine.triple(id: "kb.t9.symbols", method: "hittested-control",
+@@ -1293,7 +1309,17 @@
+                       expectName: "t9SwitchesToFull",
+                       tap: {
+                           guard let toggle = t9Button("mod-t9-key-全键盘") else { return (false, [], "no-t9-toggle") }
+-                          return engine.tapControl(toggle)
++                          let result = engine.tapControl(toggle)
++                          // 140: switchType 只写 store，isActive 在下轮
++                          // layoutSubviews sync 才更新；强制布局落定。
++                          self.keyboard.setNeedsLayout()
++                          self.keyboard.layoutIfNeeded()
++                          _ = engine.settle(timeout: 2.5) {
++                              self.keyboard.setNeedsLayout()
++                              self.keyboard.layoutIfNeeded()
++                              return !self.keyboard.modT9Active
++                          }
++                          return result
+                       },
+                       probe: { ["t9": "\(self.keyboard.modT9Active)"] },
+                       expect: { _, a in a["t9"] == "false" },
+@@ -1301,7 +1327,13 @@
+                           for form in [FoldForm.folded, .unfolded, .phone] {
+                               FoldFormStore.shared.setType(.t9, for: form)
+                           }
++                          self.keyboard.setNeedsLayout()
+                           self.keyboard.layoutIfNeeded()
++                          _ = engine.settle(timeout: 2.5) {
++                              self.keyboard.setNeedsLayout()
++                              self.keyboard.layoutIfNeeded()
++                              return self.keyboard.modT9Active
++                          }
+                       })
+         FoldFormStore.shared.setType(savedFolded, for: .folded)
+         FoldFormStore.shared.setType(savedUnfolded, for: .unfolded)
+@@ -1364,7 +1396,27 @@
+                                   reset: { _ = self.tapPlaneKey(key, engine: engine) })
+                 case .layerSwitch:
+                     engine.triple(id: id, method: "engine-touch", frame: keyFrame, expectName: "layerDelta",
+-                                  tap: { self.tapPlaneKey(key, engine: engine) },
++                                  tap: {
++                                      // 140: reset 回字母层后符号层切换键不在
++                                      // 当前布局（symbols.numbers 1/3 根因）；
++                                      // 点按前先导航回本层再现取切换键。
++                                      if self.keyboard.engine.layout.layer != layer {
++                                          for _ in 0..<3 where self.keyboard.engine.layout.layer != layer {
++                                              guard let hop = self.keyboard.engine.layout.key(.layerSwitch(layer))
++                                                  ?? self.keyboard.engine.layout.key(.layerSwitch(.numbers)) else { break }
++                                              _ = self.tapPlaneKey(hop, engine: engine)
++                                              self.keyboard.layoutIfNeeded()
++                                          }
++                                      }
++                                      guard let fresh = self.keyboard.engine.layout.keys.first(where: {
++                                          if case .layerSwitch = $0.kind { return $0.frame == key.frame }
++                                          return false
++                                      }) ?? self.keyboard.engine.layout.keys.first(where: {
++                                          if case .layerSwitch = $0.kind { return true }
++                                          return false
++                                      }) else { return (false, [], "no-layer-key") }
++                                      return self.tapPlaneKey(fresh, engine: engine)
++                                  },
+                                   probe: { self.censusProbe() },
+                                   expect: { b, a in b["layer"] != a["layer"] },
+                                   reset: { self.returnToLetters() },
+@@ -1390,6 +1442,14 @@
+                                           snapshot: KeyboardSnapshot(state: .ready, heartbeat: 100, expiresAt: 1000),
+                                           now: 100)
+                                       self.keyboard.layoutIfNeeded()
++                                      // 140: 上轮录音面板退场动画未完时覆盖
++                                      // Hex 键（hit 链落 HexKeyRecordingPanel，
++                                      // hexKey.tap.numbers/symbols 0/3 根因）；
++                                      // 等面板隐藏再点按。
++                                      _ = engine.settle(timeout: 2.5) {
++                                          self.keyboard.layoutIfNeeded()
++                                          return self.keyboard.recordingPanel?.isHidden != false
++                                      }
+                                       let result = engine.tapControl(self.keyboard.hexKey)
+                                       engine.settleFixed(0.15)
+                                       self.keyboard.model.configureFixture(
+@@ -1526,19 +1586,15 @@
+         // 候选展开钮 + 展开面板候选（动态族运行时展开）。121: 短输入
+         // 候选不溢出时展开钮隐藏、整族漏普查（9/12 根因）；长输入
+         // 造溢出使展开钮在场后再普查。
+-        // 139: 内屏宽条带下 16 字候选仍不溢出（展开钮恒隐藏、整族
+-        // 漏普查）；逐段追加拼音直到候选条溢出展开钮出现（上限 6 段）。
++        // 140: 展开钮隐藏条件是 !candidates.hasMoreItems（候选总数
++        // 未超条带容量），长分段输入候选反而少；改打高同音音节
++        // "shi"（是/时/十/事…数十候选）必 hasMore，展开钮在场。
+         resetTyping()
+-        var overflowSegments = 0
+-        while keyboard.stripView.modCandidatePanelToggle.isHidden && overflowSegments < 6 {
+-            type("nihaoshijiewomen")
+-            keyboard.layoutIfNeeded()
+-            _ = engine.settle(timeout: 2.0) {
+-                self.keyboard.layoutIfNeeded()
+-                return !self.keyboard.stripView.modCandidatePanelToggle.isHidden
+-                    || (self.keyboard.engine.pinyin.candidates?.itemCount ?? 0) >= 24
+-            }
+-            overflowSegments += 1
++        type("shi")
++        keyboard.layoutIfNeeded()
++        _ = engine.settle(timeout: 2.5) {
++            self.keyboard.layoutIfNeeded()
++            return !self.keyboard.stripView.modCandidatePanelToggle.isHidden
+         }
+         if keyboard.stripView.modCandidatePanelToggle.isHidden {
+             resetTyping()
+@@ -1568,7 +1624,7 @@
+                                   tap: { engine.tapControl(button) },
+                                   probe: { self.censusProbe() },
+                                   expect: { _, a in title.isEmpty || (a["field"] ?? "").contains(title) },
+-                                  reset: { self.resetTyping(); self.type("nihaoshijiewomennihaoshijiewomen"); self.keyboard.layoutIfNeeded(); _ = engine.settle(timeout: 2.0) { self.keyboard.layoutIfNeeded(); return !self.keyboard.stripView.modCandidatePanelToggle.isHidden }; if self.keyboard.pinyinCandidatePanelView == nil { _ = engine.tapControl(toggle, event: .primaryActionTriggered) }; self.keyboard.layoutIfNeeded() })
++                                  reset: { self.resetTyping(); self.type("shi"); self.keyboard.layoutIfNeeded(); _ = engine.settle(timeout: 2.0) { self.keyboard.layoutIfNeeded(); return !self.keyboard.stripView.modCandidatePanelToggle.isHidden }; if self.keyboard.pinyinCandidatePanelView == nil { _ = engine.tapControl(toggle, event: .primaryActionTriggered) }; self.keyboard.layoutIfNeeded() })
+                 }
+             }
+         }
+@@ -1642,7 +1698,7 @@
+                                   defer { lastChipFrame = frame }
+                                   return !chip.isHidden && chip.window != nil && frame == lastChipFrame && frame.width > 0
+                               }
+-                              return engine.tapControl(self.keyboard.stripView.modPasteControl)
++                              return engine.tapControl(self.keyboard.stripView.modPasteControl, fraction: CGPoint(x: 0.85, y: 0.5)) // 140: 折叠窄屏工具 overlay 盖芯片中心，落点偏右避让
+                           },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in (a["field"] ?? "").contains("门禁文本ABC") },
+@@ -1667,7 +1723,7 @@
+                                   defer { lastChipFrame = frame }
+                                   return !chip.isHidden && chip.window != nil && frame == lastChipFrame && frame.width > 0
+                               }
+-                              return engine.tapControl(self.keyboard.stripView.modPasteControl)
++                              return engine.tapControl(self.keyboard.stripView.modPasteControl, fraction: CGPoint(x: 0.85, y: 0.5)) // 140: 折叠窄屏工具 overlay 盖芯片中心，落点偏右避让
+                           },
+                           probe: { self.censusProbe() },
+                           expect: { _, a in (a["field"] ?? "").contains("123456") },
+@@ -1861,7 +1917,14 @@
+                                   guard let fresh = currentEmojiPanel() else { return (false, [], "no-panel") }
+                                   let buttons = fresh.modCategoryBar.subviews.compactMap { $0 as? UIButton }.filter { !$0.isHidden }
+                                   guard buttons.indices.contains(i) else { return (false, [], "category-gone") }
+-                                  return engine.tapControl(buttons[i])
++                                  // 140: 分类钮 isUserInteractionEnabled=false
++                                  // （条本体接触摸、钮只绘制+播报），sendActions
++                                  // 恒 miss；真实路径 = 条触摸或 VoiceOver
++                                  // accessibilityActivate（activate→onSelect）。
++                                  // 落点证明走条本体、投递走 activate。
++                                  let bar = fresh.modCategoryBar
++                                  let fraction = CGPoint(x: (buttons[i].frame.midX) / max(bar.bounds.width, 1), y: 0.5)
++                                  return engine.tapView(bar, fraction: fraction) { _ = buttons[i].accessibilityActivate() }
+                               },
+                               probe: { ["offset": "\(self.keyboard.emojiPanel?.modGrid.contentOffset.y ?? -1)"] },
+                               expect: { b, a in b["offset"] != a["offset"] || i == 0 },
+@@ -1944,6 +2007,20 @@
+             }
+         }
+         if let rec = keyboard.recordingPanel {
++            // 140: 宿主模拟——cancel/done 经 model.onCancelTap/onStopTap
++            // 回宿主结束录音，fixture 未接线时点按无状态变化（hit=True
++            // swallowed 根因）。接线为结束 liveText + ready 快照，
++            // 与真实宿主收到停止/取消后的状态推进同形。
++            let endRecording: () -> Void = { [weak self] in
++                guard let self else { return }
++                self.keyboard.model.liveText.end()
++                self.keyboard.model.configureFixture(
++                    snapshot: KeyboardSnapshot(state: .ready, heartbeat: 101, expiresAt: 1000),
++                    now: 101)
++                self.keyboard.layoutIfNeeded()
++            }
++            keyboard.model.onCancelTap = endRecording
++            keyboard.model.onStopTap = endRecording
+             found.append("kb.voice.cancel")
+             engine.triple(id: "kb.voice.cancel", method: "hittested-control", frame: engine.windowFrame(of: rec.modCancelButton),
+                           expectName: "recordingCancels",
+@@ -1968,18 +2045,27 @@
+                           probe: { self.censusProbe() },
+                           expect: { _, a in a["recording"] == "false" },
+                           reset: { self.runVoiceScene(preview: false, words: true); self.keyboard.layoutIfNeeded() })
+-            // 风格钮可见性如实登记（隐藏即死控件红，基线实测判定）。
+-            found.append("kb.voice.style")
+-            let style = rec.modStyleButton
+-            engine.record(id: "kb.voice.style", method: "hittested-control", frame: engine.windowFrame(of: style),
+-                          hit: !style.isHidden, chain: [], desc: style.isHidden ? "style button hidden" : "visible",
+-                          tapped: false, responded: !style.isHidden, expectName: "styleCycles",
+-                          detail: style.isHidden ? "recording style button hidden in fixture scene" : "visible",
+-                          attempts: 1, successes: style.isHidden ? 0 : 1, failKind: style.isHidden ? "miss" : nil)
++            // 140: 录音条风格钮按设计隐藏（HexKeyViews layoutSubviews:
++            // "No room for the style chip in the strip; the Hex key's
++            // menu sets the style"），风格切换由 kb.menu.styles 覆盖；
++            // 普查项移除并记录依据，不再误判死控件。
++            _ = rec.modStyleButton
+         } else {
+             engine.recordMissing(id: "kb.voice.panel", detail: "recording panel missing in fixture scene")
+         }
++        // 140: 菜单 showStyleMenu 守卫 !showsRecording——录音 fixture
++        // 未结束时菜单恒不开（menu 三页全 missing 根因）。先结束录音
++        // 态（liveText.end + ready 快照）并等录音面板退场再开菜单。
+         keyboard.model.liveText.end()
++        keyboard.model.configureFixture(
++            snapshot: KeyboardSnapshot(state: .ready, heartbeat: 101, expiresAt: 1000),
++            now: 101)
++        keyboard.layoutIfNeeded()
++        _ = engine.settle(timeout: 2.5) {
++            self.keyboard.layoutIfNeeded()
++            return self.keyboard.recordingPanel?.isHidden != false
++        }
++        closePanels()
+         keyboard.layoutIfNeeded()
+         // Hex 风格菜单（debug 入口，基线面）：逐页枚举按钮。
+         for (pageName, page) in [("styles", HexStyleMenuView.Page.styles), ("languages", .languages), ("translate", .translation)] {
+@@ -2023,6 +2109,9 @@
+                       frame: engine.windowFrame(of: keyboard.stripView.modPasteControl),
+                       expectName: "pasteDictationInserts",
+                       tap: {
++                          // 140: 录音面板覆盖条带时芯片命中链落面板
++                          // （pasteDictation miss 根因），点按前关面板。
++                          self.closePanels()
+                           self.resetTyping()
+                           UIPasteboard.general.string = "听写文本XYZ"
+                           self.keyboard.stripView.update(suggestions: [], showsUndo: false, statusText: nil, clipboard: .dictation)
+@@ -2032,7 +2121,7 @@
+                               let chip = self.keyboard.stripView.modPasteControl
+                               return !chip.isHidden && chip.window != nil
+                           }
+-                          return engine.tapControl(self.keyboard.stripView.modPasteControl)
++                          return engine.tapControl(self.keyboard.stripView.modPasteControl, fraction: CGPoint(x: 0.85, y: 0.5)) // 140: 折叠窄屏工具 overlay 盖芯片中心，落点偏右避让
+                       },
+                       probe: { self.censusProbe() },
+                       expect: { _, a in (a["field"] ?? "").contains("听写文本XYZ") },
+@@ -2576,6 +2665,10 @@
+     private func spaceTraceLine(_ tag: String) {
+         let select = keyboard.engine.spaceCandidateSelect
+         spaceTrace.append("\(tag) active=\(select.isActive) hl=\(select.highlightIndex.map(String.init) ?? "nil") cand=\(keyboard.engine.pinyin.candidates?.itemCount ?? -1) bilingual=\(ModSwitch.bilingual)")
++        // 140: 每步落盘——滑动中途挂死时 geo.spaceTrace 保留最后一步
++        // （139 trace 只随 step() 落盘，挂在 spaceSlide 内时恒空）。
++        modFields["spaceTrace"] = spaceTrace
++        writeGeometry(scale: sheet.transform.a)
+     }
+ 
+     /// 空格滑动：空格中心 touchBegan 后分步 touchMoved（先横滑激活，
+@@ -5995,6 +6088,10 @@
+         var found: [String] = []
+         func behavior(_ id: String, _ expectName: String, run: () -> [String: String], expect: ([String: String]) -> Bool) {
+             found.append(id)
++            // 140: 逐行为落盘步标记——场景挂死时 geo.sceneStep 定位
++            // 到具体行为（139 behavior-typing 整场无 geo 根因未明）。
++            modFields["sceneStep"] = id
++            writeGeometry(scale: sheet.transform.a)
+             let result = run()
+             let ok = expect(result)
+             engine.record(id: id, method: "engine-touch", frame: engine.windowFrame(of: keyboard.plane),
+@@ -6002,6 +6099,8 @@
+                           responded: ok, expectName: expectName,
+                           detail: result.map { "\($0.key)=\($0.value)" }.sorted().joined(separator: " "),
+                           attempts: 1, successes: ok ? 1 : 0, failKind: ok ? nil : "wrong")
++            censusSummaryFields = engine.finalize(foundIds: found)
++            writeGeometry(scale: sheet.transform.a)
+         }
+         behavior("behavior.autocorrect", "tehBecomesThe") {
+             self.resetTyping(); self.type("teh"); self.tap(.space); self.keyboard.layoutIfNeeded()

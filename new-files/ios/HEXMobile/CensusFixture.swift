@@ -613,4 +613,55 @@ final class CensusEngine {
         return out.isEmpty ? "row" : out
     }
 }
+
+/// 140: 合成真实触摸（KIF 路）——SwiftUI 设置行进程内 AX 树恒空
+/// （139 实证 AxActionable/AxStatic/UILabel 全 0 而截图完整），
+/// accessibilityActivate 与控件事件两路对 SwiftUI Button/Toggle/
+/// NavigationLink 均无载体；唯一真实路径是向 window 投递 UITouch
+/// 事件，SwiftUI 手势系统与真手指同路响应。仅模拟器普查夹具使用，
+/// 私有选择器经 responds 检查、缺失即如实返回 false 不伪造。
+@MainActor
+enum SyntheticTouch {
+    static func tap(at point: CGPoint, in window: UIWindow) -> Bool {
+        guard let hit = window.hitTest(point, with: nil) else { return false }
+        let touch = UITouch()
+        let setWindow = NSSelectorFromString("_setWindow:")
+        let setLocation = NSSelectorFromString("_setLocationInWindow:resetPrevious:")
+        let setPhase = NSSelectorFromString("_setPhaseAndUpdateTimestamp:")
+        let setFirst = NSSelectorFromString("_setIsFirstTouchForView:")
+        guard touch.responds(to: setWindow), touch.responds(to: setLocation),
+              touch.responds(to: setPhase) else { return false }
+        typealias SetObject = @convention(c) (AnyObject, Selector, AnyObject) -> Void
+        typealias SetLocation = @convention(c) (AnyObject, Selector, CGPoint, Bool) -> Void
+        typealias SetPhase = @convention(c) (AnyObject, Selector, Int) -> Void
+        unsafeBitCast(touch.method(for: setWindow), to: SetObject.self)(touch, setWindow, window)
+        unsafeBitCast(touch.method(for: setLocation), to: SetLocation.self)(touch, setLocation, point, true)
+        if touch.responds(to: setFirst) {
+            unsafeBitCast(touch.method(for: setFirst), to: SetObject.self)(touch, setFirst, hit)
+        }
+        let app = UIApplication.shared
+        let touchesEventSel = NSSelectorFromString("_touchesEvent")
+        guard app.responds(to: touchesEventSel),
+              let event = app.perform(touchesEventSel)?.takeUnretainedValue() as? UIEvent
+        else { return false }
+        let clearSel = NSSelectorFromString("_clearTouches")
+        let addSel = NSSelectorFromString("_addTouch:forDelayedDelivery:")
+        guard event.responds(to: clearSel), event.responds(to: addSel) else { return false }
+        typealias Clear = @convention(c) (AnyObject, Selector) -> Void
+        typealias Add = @convention(c) (AnyObject, Selector, AnyObject, Bool) -> Void
+        func send(phase: Int) {
+            unsafeBitCast(touch.method(for: setPhase), to: SetPhase.self)(touch, setPhase, phase)
+            unsafeBitCast(event.method(for: clearSel), to: Clear.self)(event, clearSel)
+            unsafeBitCast(event.method(for: addSel), to: Add.self)(event, addSel, touch, false)
+            app.sendEvent(event)
+        }
+        send(phase: UITouch.Phase.began.rawValue)
+        let deadline = Date().addingTimeInterval(0.06)
+        while Date() < deadline {
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        }
+        send(phase: UITouch.Phase.ended.rawValue)
+        return true
+    }
+}
 #endif
