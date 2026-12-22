@@ -51,3 +51,4 @@
 138-fix-udid-nounset.patch
 139-harness-fix15.patch
 140-harness-fix16.patch
+144-harness-fix17.patch

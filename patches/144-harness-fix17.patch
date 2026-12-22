@@ -1,0 +1,16 @@
+--- a/ios/HEXMobile/PinyinSnapshotStage.swift
++++ b/ios/HEXMobile/PinyinSnapshotStage.swift
+@@ -3206,8 +3206,13 @@
+         let start = CGPoint(x: key.frame.midX, y: key.frame.midY)
+         let censusEngine = census ?? makeCensus(surface: "m4567-space", baseline: false)
+         for step in [13, 26, 40].filter({ CGFloat($0) < dy }).map(CGFloat.init) + [dy] {
++            // 144: cont-dy 细粒度 trace（与 spaceSlide 同式）——143 三场景
++            // 挂 dy26 步但粒度不能分 touchMoved/settle/layout。
++            spaceTraceLine("cont-dy\(Int(step))-preMove")
+             keyboard.engine.touchMoved(id: id, to: CGPoint(x: start.x + dx, y: start.y + step))
++            spaceTraceLine("cont-dy\(Int(step))-postMove")
+             censusEngine.settleFixed(0.06)
++            spaceTraceLine("cont-dy\(Int(step))-postSettle")
+             keyboard.layoutIfNeeded()
+             spaceTraceLine("cont-dy\(Int(step))")
+         }

@@ -50,21 +50,33 @@ struct SpaceCandidateSelect {
             // 真机手指滑动同理：高亮下一帧同步即可。
             DispatchQueue.main.async { engine.onChange?() }
         }
+        // 144: 下滑选词提交延到下一 runloop——143 只 defer 了 onChange，
+        // dy26 步首次同步 choosePinyinCandidate/commitPinyinTranslation
+        // 在 touchMoved 内提交并触发刷新，与 dx20 同类重入面，3 个下滑
+        // 场景挂死 dy26。先捕获 action/revision(/translation)、立即
+        // finish 复位防重入（didSelect 吞空格语义不变），再 async 提交；
+        // 真机手指下滑同理，下一帧上屏可接受。提交失败（revision 已变）
+        // 不回滚 didSelect：组字已变时空格本就不应再触发 typeSpace。
         if dy >= Self.translationSelectDistance, let index = highlightIndex,
            let action = Self.action(forConversion: index, in: candidates) {
             let text = candidates.conversion(at: index).text
-            if let translation = translations[text], !translation.isEmpty,
-               engine.commitPinyinTranslation(translation, action: action, revision: candidates.revision) {
+            if let translation = translations[text], !translation.isEmpty {
+                let revision = candidates.revision
                 finish(engine: engine)
+                DispatchQueue.main.async {
+                    _ = engine.commitPinyinTranslation(translation, action: action, revision: revision)
+                }
                 return true
             }
         }
         if dy >= Self.selectDistance, let index = highlightIndex,
            let action = Self.action(forConversion: index, in: candidates) {
-            if engine.choosePinyinCandidate(action, revision: candidates.revision) {
-                finish(engine: engine)
-                return true
+            let revision = candidates.revision
+            finish(engine: engine)
+            DispatchQueue.main.async {
+                _ = engine.choosePinyinCandidate(action, revision: revision)
             }
+            return true
         }
         return true
     }
